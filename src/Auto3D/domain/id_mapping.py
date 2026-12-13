@@ -18,8 +18,10 @@ from pathlib import Path
 from rdkit import Chem
 
 from Auto3D.foundation.exceptions import FileFormatError, InputValidationError
+from Auto3D.foundation.utils.atomic_io import atomic_write_path
 from Auto3D.foundation.utils.logging_config import get_logger
 from Auto3D.foundation.utils.output_guard import check_output_overwrite
+from Auto3D.foundation.utils.sdf_io import _managed_supplier
 from Auto3D.foundation.utils.smi_io import iter_smi_records, strip_taut_suffix
 
 logger = get_logger(__name__)
@@ -115,14 +117,19 @@ def encode_ids(
         return str(new_path), mapping
 
     else:  # "sdf" -- the only remaining possibility, checked above
-        suppl = Chem.SDMolSupplier(path, removeHs=False)
         mapping = {}
-        with Chem.SDWriter(str(new_path)) as w:
+        # Dense sequential counter incremented only for parseable mols,
+        # matching the .smi branch so unparseable records never leave index gaps.
+        encoded_idx = 0
+        with (
+            _managed_supplier(Chem.SDMolSupplier(path, removeHs=False)) as suppl,
+            Chem.SDWriter(str(new_path)) as w,
+        ):
             for i, mol in enumerate(suppl):
                 if mol is None:
-                    logger.warning(f"Skipping molecule at index {i}: failed to parse")
+                    logger.warning("Skipping molecule at index %d: failed to parse", i)
                     continue
-                id = mol.GetProp("_Name").strip()
+                id = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
                 if not id:
                     raise InputValidationError(
                         f"Molecule at index {i} has a missing or blank name."
@@ -131,9 +138,10 @@ def encode_ids(
                     raise InputValidationError(
                         f"Duplicate molecule name {id!r} at index {i}. Names must be unique."
                     )
-                mapping[id] = i
-                mol.SetProp("_Name", str(i))
+                mapping[id] = encoded_idx
+                mol.SetProp("_Name", str(encoded_idx))
                 w.write(mol)
+                encoded_idx += 1
         return str(new_path), mapping
 
 
@@ -170,15 +178,28 @@ def decode_ids(path: str, mapping: dict[str, int], *, overwrite: bool = False) -
     inverse_mapping = {v: k for k, v in mapping.items()}
     path_obj = Path(path).resolve()
     extension = path_obj.suffix[1:]
-    # Reconstruct base name: remove last two underscore-separated parts
-    stem_parts = path_obj.stem.split("_")[:-2]
-    new_stem = "_".join(stem_parts) + "_out"
-    new_path = path_obj.parent / f"{new_stem}.{extension}"
+    # Explicitly strip known pipeline suffixes instead of blindly slicing
+    # `stem.split("_")[:-2]`, which turned "encoded_3d.sdf" into "_out.sdf".
+    stem = path_obj.stem
+    base_stem = stem
+    for suffix in ("_encoded_out", "_encoded_3d", "_3d_encoded", "_3d", "_encoded"):
+        if stem.endswith(suffix) and len(stem) > len(suffix):
+            base_stem = stem[: -len(suffix)]
+            break
+    base_stem = base_stem or "decoded"
+    new_stem = f"{base_stem}_out"
+    new_path = path_obj.parent / (f"{new_stem}.{extension}" if extension else new_stem)
     # Before the supplier is opened, so a refusal costs nothing.
     check_output_overwrite(new_path, overwrite)
 
-    suppl = Chem.SDMolSupplier(path, removeHs=False)
-    with Chem.SDWriter(str(new_path)) as w:
+    # Stage through atomic_write_path so a mid-decode error never leaves a
+    # truncated output file behind. LIFO context exit guarantees both SDWriter
+    # and SDMolSupplier close before atomic_write_path performs `os.replace()`.
+    with (
+        atomic_write_path(new_path, suffix=".sdf") as tmp_path,
+        _managed_supplier(Chem.SDMolSupplier(path, removeHs=False)) as suppl,
+        Chem.SDWriter(tmp_path) as w,
+    ):
         for i, mol in enumerate(suppl):
             if mol is None:
                 logger.warning("Skipping molecule at index %d: failed to parse", i)
@@ -198,8 +219,16 @@ def decode_ids(path: str, mapping: dict[str, int], *, overwrite: bool = False) -
                 new_name = inverse_mapping[int(name)]
             mol.SetProp("_Name", new_name)
 
-            id = "_".join(mol.GetProp("ID").strip().split("_")[1:])
-            new_id = new_name + "_" + id
+            if mol.HasProp("ID"):
+                id_suffix = "_".join(mol.GetProp("ID").strip().split("_")[1:])
+                new_id = f"{new_name}_{id_suffix}" if id_suffix else new_name
+            else:
+                logger.warning(
+                    "Molecule %r at index %d has no 'ID' property; falling back to decoded name.",
+                    new_name,
+                    i,
+                )
+                new_id = new_name
             mol.SetProp("ID", new_id)
 
             w.write(mol)

@@ -213,3 +213,84 @@ class TestTautomerSelectionReadsTheSameUnit:
         rel = sorted(float(m.GetProp("E_tautomer_relative(kcal/mol)")) for m in mols)
         assert rel[0] == pytest.approx(0.0, abs=1e-9)
         assert rel[1] == pytest.approx(1.0, abs=1e-6)
+
+
+class TestEnergyFinitenessGuards:
+    """THERMO-4 / NNP-3: non-finite energy values must never poison filters or rankings."""
+
+    @staticmethod
+    def _mol(name: str, prop: str, raw_val: str) -> Chem.Mol:
+        mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        AllChem.EmbedMolecule(mol, randomSeed=42)
+        mol.SetProp("_Name", name)
+        mol.SetProp(prop, raw_val)
+        return mol
+
+    @pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf", "Infinity", "-Infinity", "1e308"])
+    def test_try_e_tot_ev_returns_none_for_non_finite_values(self, raw):
+        from Auto3D.domain.energy import try_e_tot_ev
+
+        mol = self._mol("m", E_TOT_PROP, raw)
+        assert try_e_tot_ev(mol) is None
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_try_float_prop_and_try_gibbs_ev_return_none_for_non_finite_values(self, raw):
+        from Auto3D.domain.energy import G_HARTREE_PROP, _try_float_prop, try_gibbs_ev
+
+        mol = self._mol("m", G_HARTREE_PROP, raw)
+        assert _try_float_prop(mol, G_HARTREE_PROP) is None
+        assert try_gibbs_ev(mol) is None
+
+    @pytest.mark.parametrize("bad_raw", ["nan", "inf", "-inf"])
+    def test_set_relative_energies_ignores_non_finite_records(self, bad_raw):
+        from Auto3D.domain.energy import (
+            E_REL_KCAL_PROP,
+            set_e_tot_from_ev,
+            set_relative_energies,
+        )
+
+        # Put the non-finite record FIRST to catch min([nan, ...]) / min([-inf, ...]).
+        bad = self._mol("eth", E_TOT_PROP, bad_raw)
+        bad.SetProp(E_REL_KCAL_PROP, "99.0")
+
+        low = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        AllChem.EmbedMolecule(low, randomSeed=42)
+        low.SetProp("_Name", "eth")
+        set_e_tot_from_ev(low, -10.0)
+
+        high = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        AllChem.EmbedMolecule(high, randomSeed=42)
+        high.SetProp("_Name", "eth")
+        set_e_tot_from_ev(high, -10.0 + 1.5 / EV_TO_KCAL_PER_MOL)
+
+        set_relative_energies([bad, low, high])
+
+        assert not bad.HasProp(E_REL_KCAL_PROP)
+        assert float(low.GetProp(E_REL_KCAL_PROP)) == pytest.approx(0.0, abs=1e-9)
+        assert float(high.GetProp(E_REL_KCAL_PROP)) == pytest.approx(1.5, abs=1e-6)
+
+    @pytest.mark.parametrize("bad_raw", ["nan", "inf", "-inf"])
+    def test_set_relative_gibbs_energies_ignores_non_finite_records(self, bad_raw):
+        from Auto3D.domain.energy import (
+            G_HARTREE_PROP,
+            G_REL_KCAL_PROP,
+            HARTREE_TO_KCAL_PER_MOL,
+            T_K_PROP,
+            set_relative_gibbs_energies,
+        )
+
+        bad = self._mol("eth", G_HARTREE_PROP, bad_raw)
+        bad.SetProp(T_K_PROP, "298.15")
+        bad.SetProp(G_REL_KCAL_PROP, "99.0")
+
+        low = self._mol("eth", G_HARTREE_PROP, "-155.0")
+        low.SetProp(T_K_PROP, "298.15")
+
+        high = self._mol("eth", G_HARTREE_PROP, repr(-155.0 + 2.0 / HARTREE_TO_KCAL_PER_MOL))
+        high.SetProp(T_K_PROP, "298.15")
+
+        set_relative_gibbs_energies([bad, low, high])
+
+        assert not bad.HasProp(G_REL_KCAL_PROP)
+        assert float(low.GetProp(G_REL_KCAL_PROP)) == pytest.approx(0.0, abs=1e-9)
+        assert float(high.GetProp(G_REL_KCAL_PROP)) == pytest.approx(2.0, abs=1e-6)

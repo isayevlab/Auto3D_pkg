@@ -27,10 +27,36 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 __all__ = ["atomic_write_path"]
+
+_UMASK_LOCK = threading.Lock()
+
+
+def _current_umask() -> int:
+    """Return the process umask without mutating global state when possible.
+
+    On Linux (>= 4.7), ``/proc/self/status`` exposes the process ``Umask:``
+    directly, so reading it avoids the thread-unsafe ``os.umask(0)`` /
+    restore race that temporarily exposes 0666/0777 permissions to concurrent
+    file creations in other threads. On platforms where ``/proc/self/status``
+    is unavailable or lacks a ``Umask:`` entry, fall back to a lock-serialized
+    ``os.umask(0)`` / restore pair.
+    """
+    try:
+        with open("/proc/self/status", "rb") as status_file:
+            for line in status_file:
+                if line.startswith(b"Umask:"):
+                    return int(line.split(b":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    with _UMASK_LOCK:
+        current_umask = os.umask(0)
+        os.umask(current_umask)
+    return current_umask
 
 
 @contextmanager
@@ -88,7 +114,8 @@ def atomic_write_path(
         The path of the temp file to write. It exists and is empty.
     """
     target_path = os.fspath(target)
-    directory = os.path.realpath(os.path.dirname(os.path.abspath(target_path)))
+    parent = os.path.dirname(target_path) or "."
+    directory = os.path.realpath(parent)
     fd, tmp_path = tempfile.mkstemp(suffix=suffix, dir=directory)
     os.close(fd)
     try:
@@ -97,15 +124,8 @@ def atomic_write_path(
         # `target` does not exist yet: give the temp file (and so, on
         # replace, `target`) the mode a plain `open()` would have given a
         # new file -- `0o666` masked by the process umask -- rather than
-        # leaving it at `mkstemp`'s 0600. `os.umask` has no "read only" mode,
-        # so the current mask is read by setting it to 0 and immediately
-        # restoring what was there. This is safe only as long as no other
-        # thread in this process creates a file or forks during the window
-        # between the two calls -- a precondition on the caller, not a
-        # property this function can guarantee by itself.
-        current_umask = os.umask(0)
-        os.umask(current_umask)
-        mode = 0o666 & ~current_umask
+        # leaving it at `mkstemp`'s 0600.
+        mode = 0o666 & ~_current_umask()
     except OSError:
         # `target`'s mode could not be read for some other reason. Not a
         # reason to refuse the rewrite -- fall back to whatever `mkstemp`

@@ -11,10 +11,30 @@ from __future__ import annotations
 
 import os
 
+from Auto3D.foundation.constants import MODEL_AIMNET, MODEL_ANI2X, MODEL_ANI2XT
+
 __all__ = ["default_output_path"]
 
+_BUILTIN_MODEL_NAMES = frozenset(
+    {
+        MODEL_AIMNET.upper(),
+        MODEL_ANI2X.upper(),
+        MODEL_ANI2XT.upper(),
+    }
+)
 
-def default_output_path(input_path: str, model_name: str, tag: str) -> str:
+
+def _is_builtin_model_name(model_name: str) -> bool:
+    """Return True for built-in model aliases and ``aimnet2*`` registry names."""
+    return model_name.upper() in _BUILTIN_MODEL_NAMES or model_name.lower().startswith("aimnet2")
+
+
+def default_output_path(
+    input_path: str,
+    model_name: str,
+    tag: str,
+    is_custom_path: bool | None = None,
+) -> str:
     """Return ``"<input_stem>_<engine-or-userNNP>_<tag>.sdf"`` next to the input.
 
     Reproduces exactly what ``calc_spe``, ``opt_geometry`` and ``calc_thermo``
@@ -28,17 +48,28 @@ def default_output_path(input_path: str, model_name: str, tag: str) -> str:
         input_path: Path to the SDF the caller is reading. Only its directory
             and stem are used; the file itself is not touched.
         model_name: The engine name or model path passed to the calculator.
-            When ``Path(model_name).exists()`` -- i.e. it names a real file on
-            disk, a custom NNP -- the output is tagged ``userNNP`` rather than
-            with the (meaningless, filesystem-specific) literal path.
+            When ``is_custom_path`` is ``None``, built-in names (``AIMNET``,
+            ``ANI2x``, ``ANI2xt``) and ``aimnet2*`` registry names are always
+            treated as engine names even if a same-named file or directory
+            exists in the working directory; otherwise ``os.path.isfile``
+            identifies a custom NNP file on disk and tags the output
+            ``userNNP`` rather than embedding a filesystem-specific path.
         tag: The calculator's own suffix: ``"E"`` for ``calc_spe``, ``"opt"``
             for ``opt_geometry``, ``"G"`` for ``calc_thermo``.
+        is_custom_path: Optional explicit override indicating whether
+            ``model_name`` refers to a custom model path (``True`` ->
+            ``userNNP``) or a named engine (``False`` -> ``model_name``).
+            When ``None`` (default), inferred without importing ``engines/``.
 
     Returns:
         The derived output path, as a string.
     """
     directory = os.path.dirname(input_path)
     stem = os.path.splitext(os.path.basename(input_path))[0]
-    engine = "userNNP" if os.path.exists(model_name) else model_name
+    if is_custom_path is None:
+        use_custom = not _is_builtin_model_name(model_name) and os.path.isfile(model_name)
+    else:
+        use_custom = bool(is_custom_path)
+    engine = "userNNP" if use_custom else model_name
     basename = f"{stem}_{engine}_{tag}.sdf"
     return os.path.join(directory, basename)

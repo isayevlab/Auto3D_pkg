@@ -443,6 +443,58 @@ class TestIterSmiRecords:
         with pytest.raises(ValueError, match="on_malformed"):
             list(iter_smi_records(str(p), on_malformed="bogus"))
 
+    def test_streams_lines_without_calling_readlines(self, tmp_path, monkeypatch):
+        """ARCH-8: ``iter_smi_records`` must stream line-by-line instead of
+        buffering the entire file with ``f.readlines()``."""
+        import builtins
+
+        p = tmp_path / "stream.smi"
+        p.write_text("CCO mol1\nCCC mol2\nCCCC mol3\n")
+
+        real_open = builtins.open
+
+        class _NoReadlinesWrapper:
+            def __init__(self, fh):
+                self._fh = fh
+                self.lines_read = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self._fh.__exit__(*args)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                line = next(self._fh)
+                self.lines_read += 1
+                return line
+
+            def readlines(self, *args, **kwargs):
+                raise AssertionError("iter_smi_records must stream instead of calling readlines()")
+
+        wrappers: list[_NoReadlinesWrapper] = []
+
+        def _spy_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            if str(file) == str(p):
+                wrapper = _NoReadlinesWrapper(fh)
+                wrappers.append(wrapper)
+                return wrapper
+            return fh
+
+        monkeypatch.setattr(builtins, "open", _spy_open)
+
+        gen = iter_smi_records(str(p))
+        first = next(gen)
+        assert first == (1, "CCO", "mol1")
+        assert wrappers and wrappers[0].lines_read == 1
+        rest = list(gen)
+        assert rest == [(2, "CCC", "mol2"), (3, "CCCC", "mol3")]
+        assert wrappers[0].lines_read == 3
+
 
 class TestWriteSmiRecords:
     """The writer side of ``iter_smi_records``."""

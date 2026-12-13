@@ -98,6 +98,86 @@ class TestAtomicWritePathHelper:
 
         assert (real_dir / "out.sdf").read_text() == "new\n"
 
+    def test_symlink_parent_dotdot_stages_in_real_target_dir(self, tmp_path):
+        """ARCH-3: ``scratch/link/../out.sdf`` where ``link -> other_dir/sub``
+        must stage the temp file in ``other_dir``, NOT ``scratch``.
+
+        Calling ``os.path.abspath(target)`` first lexically collapses
+        ``link/..`` to ``scratch``, picking the wrong parent directory (and on
+        separate mounts causing EXDEV on ``os.replace``).
+        """
+        other_dir = tmp_path / "other_dir"
+        sub = other_dir / "sub"
+        sub.mkdir(parents=True)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        link = scratch / "link"
+        link.symlink_to(sub, target_is_directory=True)
+
+        target = link / ".." / "out.sdf"
+        with atomic_write_path(str(target)) as tmp:
+            assert Path(tmp).parent == Path(os.path.realpath(str(other_dir)))
+            assert Path(tmp).parent != Path(os.path.realpath(str(scratch)))
+            Path(tmp).write_text("staged-in-other-dir\n")
+
+        assert (other_dir / "out.sdf").read_text() == "staged-in-other-dir\n"
+        assert not (scratch / "out.sdf").exists()
+
+    def test_fresh_target_reads_proc_umask_without_mutating_os_umask_on_linux(
+        self, tmp_path, monkeypatch
+    ):
+        """ARCH-3: on Linux, fresh targets read ``/proc/self/status`` Umask
+        instead of racing process-globally with ``os.umask(0)``."""
+        import Auto3D.foundation.utils.atomic_io as atomic_io
+
+        if not Path("/proc/self/status").exists():
+            pytest.skip("/proc/self/status unavailable on this platform")
+
+        expected_umask = atomic_io._current_umask()
+
+        def _forbid_umask(_mask):
+            raise AssertionError("os.umask must not be called when /proc/self/status is readable")
+
+        monkeypatch.setattr(atomic_io.os, "umask", _forbid_umask)
+
+        target = tmp_path / "fresh_linux.sdf"
+        with atomic_write_path(target) as tmp:
+            Path(tmp).write_text("ok\n")
+
+        assert _mode(target) == (0o666 & ~expected_umask)
+
+    def test_current_umask_falls_back_when_proc_unavailable(self, monkeypatch):
+        """Fallback path still returns and restores the umask when
+        ``/proc/self/status`` cannot be opened."""
+        import builtins
+
+        import Auto3D.foundation.utils.atomic_io as atomic_io
+
+        real_open = builtins.open
+
+        def _no_proc_open(file, *args, **kwargs):
+            if file == "/proc/self/status":
+                raise FileNotFoundError(file)
+            return real_open(file, *args, **kwargs)
+
+        seen_calls: list[int] = []
+        real_umask = os.umask
+
+        def _spy_umask(mask: int) -> int:
+            seen_calls.append(mask)
+            return real_umask(mask)
+
+        monkeypatch.setattr(builtins, "open", _no_proc_open)
+        monkeypatch.setattr(atomic_io.os, "umask", _spy_umask)
+
+        expected = real_umask(0)
+        real_umask(expected)
+        seen_calls.clear()
+
+        result = atomic_io._current_umask()
+        assert result == expected
+        assert seen_calls == [0, expected]
+
     @pytest.mark.parametrize("mode", [0o600, 0o644, 0o640])
     def test_target_mode_is_preserved(self, tmp_path, mode):
         """Neither tightened to mkstemp's 0600 nor loosened to the umask."""
@@ -344,3 +424,31 @@ class TestRankedOutputPreservesMode:
         umask = os.umask(0)
         os.umask(umask)
         assert _mode(out_path) == (0o666 & ~umask)
+
+
+class TestDecodeIdsAtomicWrite:
+    """ARCH-3: ``decode_ids`` stages its output SDF through ``atomic_write_path``."""
+
+    def test_failed_decode_leaves_existing_output_intact_and_no_stray_temp(self, tmp_path):
+        from Auto3D.domain.id_mapping import decode_ids
+
+        sdf = tmp_path / "mols_encoded_3d.sdf"
+        with _real_sdwriter(str(sdf)) as w:
+            for name in ("0", "99"):  # 99 is missing from mapping -> raises KeyError mid-write
+                mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+                AllChem.EmbedMolecule(mol, randomSeed=42)
+                mol.SetProp("_Name", name)
+                mol.SetProp("ID", f"{name}_0")
+                w.write(mol)
+
+        out = tmp_path / "mols_out.sdf"
+        out.write_text("ORIGINAL CONTENT\n")
+        os.chmod(out, 0o600)
+
+        with pytest.raises(KeyError):
+            decode_ids(str(sdf), {"mol_a": 0}, overwrite=True)
+
+        assert out.read_text() == "ORIGINAL CONTENT\n"
+        assert _mode(out) == 0o600
+        leftovers = [p.name for p in tmp_path.iterdir() if p.name not in {sdf.name, out.name}]
+        assert not leftovers, f"temp files left behind after failed decode_ids: {leftovers}"

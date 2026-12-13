@@ -60,6 +60,12 @@ class TestGuessFileType:
         """Test hidden files with extension."""
         assert guess_file_type(".hidden.sdf") == "sdf"
 
+    def test_uppercase_extensions_are_casefolded(self):
+        """ARCH-8: uppercase/mixed-case extensions normalize to lowercase."""
+        assert guess_file_type("MOLECULES.SDF") == "sdf"
+        assert guess_file_type("/path/to/INPUT.SMI") == "smi"
+        assert guess_file_type("sample.Mol2") == "mol2"
+
 
 class TestSDF2chunks:
     """Tests for SDF2chunks function."""
@@ -227,6 +233,81 @@ class TestReorderSdf:
 
         assert result is None
         assert "Unsupported file format" in caplog.text
+
+    def test_reorder_sdf_accepts_uppercase_source_extensions(self, tmp_path):
+        """ARCH-8: .SMI and .SDF source files work directly in reorder_sdf."""
+        smi_file = tmp_path / "SOURCE.SMI"
+        smi_file.write_text("CCO mol_b\nCC mol_a\n")
+
+        sdf_file = tmp_path / "mols.sdf"
+        with Chem.SDWriter(str(sdf_file)) as w:
+            for name in ("mol_a", "mol_b"):
+                w.write(_make_mol(name))
+
+        result = reorder_sdf(str(sdf_file), str(smi_file))
+        assert [m.GetProp("_Name") for m in result] == ["mol_b", "mol_a"]
+
+        source_sdf = tmp_path / "SOURCE.SDF"
+        with Chem.SDWriter(str(source_sdf)) as w:
+            for name in ("mol_a", "mol_b"):
+                w.write(_make_mol(name))
+
+        result2 = reorder_sdf(str(sdf_file), str(source_sdf))
+        assert [m.GetProp("_Name") for m in result2] == ["mol_a", "mol_b"]
+
+    def test_reorder_sdf_strips_whitespace_before_taut_suffix(self, tmp_path, monkeypatch):
+        """ARCH-4: trailing whitespace after ``@tautN`` must be stripped before
+        matching against source IDs so records stay ordered, not appended as unmatched."""
+        import Auto3D.foundation.utils.sdf_io as sdf_io
+
+        smi_file = tmp_path / "source.smi"
+        smi_file.write_text("CCO mol1\nCC mol2\n")
+
+        m2 = _make_mol("mol2@taut1  ")
+        m1 = _make_mol(" mol1@taut2 ")
+        monkeypatch.setattr(sdf_io.Chem, "SDMolSupplier", lambda *a, **k: [m2, m1])
+
+        sdf_file = tmp_path / "mols.sdf"
+        sdf_file.write_text("placeholder")
+
+        result = reorder_sdf(str(sdf_file), str(smi_file))
+        assert [m.GetProp("_Name").strip() for m in result] == ["mol1@taut2", "mol2@taut1"]
+
+    def test_suppliers_closed_via_context_manager(self, tmp_path, monkeypatch):
+        """ARCH-8: classify_records and reorder_sdf exit SDMolSupplier cleanly."""
+        import Auto3D.foundation.utils.sdf_io as sdf_io
+        from Auto3D.foundation.utils.sdf_io import classify_records
+
+        exits: list[str] = []
+
+        class _TrackingSupplier:
+            def __init__(self, path, *a, **k):
+                self._path = str(path)
+                self._items = [_make_mol("mol_a")]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                exits.append(self._path)
+                return False
+
+            def __iter__(self):
+                return iter(self._items)
+
+        monkeypatch.setattr(sdf_io.Chem, "SDMolSupplier", _TrackingSupplier)
+
+        src_sdf = tmp_path / "src.sdf"
+        tgt_sdf = tmp_path / "tgt.sdf"
+        src_sdf.write_text("p")
+        tgt_sdf.write_text("p")
+
+        classify_records(str(tgt_sdf))
+        assert exits == [str(tgt_sdf)]
+
+        exits.clear()
+        reorder_sdf(str(tgt_sdf), str(src_sdf))
+        assert exits == [str(src_sdf), str(tgt_sdf)]
 
 
 class TestNoneMolHardening:

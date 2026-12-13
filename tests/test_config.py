@@ -355,3 +355,102 @@ def test_require_selector_rejects_neither_and_both_with_one_wording_each():
         require_selector(None, None)
     with pytest.raises(ConfigurationError, match="Only one of k or window"):
         require_selector(1, 2.0)
+
+
+def test_self_kwarg_raises_configuration_error_not_type_error():
+    """API-5: positional-only ``self`` in ``Auto3DOptions.__init__`` and ``replace``."""
+    with pytest.raises(ConfigurationError, match="self"):
+        Auto3DOptions(**{"self": 1})
+
+    cfg = Auto3DOptions(path="in.smi", k=1)
+    with pytest.raises(ConfigurationError, match="self"):
+        cfg.replace(**{"self": 1})
+
+
+@pytest.mark.parametrize(
+    "bad_gpu_idx",
+    [True, False, [], -1, "-1", "0,-1", [0, -1], [True], [0, False], "", "0,", 1.5, None],
+)
+def test_gpu_idx_rejects_bools_empty_lists_and_negatives(bad_gpu_idx):
+    """ARCH-5: reject bool, empty list, negative ints, and malformed gpu_idx values."""
+    with pytest.raises(ConfigurationError, match="gpu_idx"):
+        Auto3DOptions(gpu_idx=bad_gpu_idx)
+
+
+@pytest.mark.parametrize(
+    "bad_job_name",
+    [
+        "..",
+        "../escape",
+        "a/../b",
+        "sub/dir",
+        "sub\\dir",
+        "..\\escape",
+        "bad\x00name",
+        "bad\nname",
+        "bad\rname",
+        "bad\tname",
+        "bad\x1fname",
+    ],
+)
+def test_job_name_forbids_separators_traversal_and_control_chars(bad_job_name):
+    """API-7: reject path separators, '..' traversal, and control chars in job_name."""
+    with pytest.raises(ConfigurationError, match="job_name"):
+        Auto3DOptions(job_name=bad_job_name)
+
+
+@pytest.mark.parametrize("ok_job_name", ["", "test_job", "run.1", "20261212-164603-000001"])
+def test_job_name_allows_empty_and_safe_names(ok_job_name):
+    assert Auto3DOptions(job_name=ok_job_name).job_name == ok_job_name
+
+
+def test_optimization_config_validates_all_numeric_fields_and_rejects_bools():
+    """API-9: OptimizationConfig.__post_init__ validates opt_steps >= 1,
+    finite convergence_threshold > 0, patience >= 1, batchsize_atoms >= 1,
+    and rejects bools."""
+    from Auto3D.foundation.config import OptimizationConfig
+
+    # Floor for opt_steps is 1 (not 10) for direct/single-step callers.
+    cfg = OptimizationConfig(opt_steps=1, convergence_threshold=1e-4, patience=1, batchsize_atoms=1)
+    assert cfg.opt_steps == 1
+
+    for bad_kwargs in (
+        {"opt_steps": 0},
+        {"opt_steps": -1},
+        {"opt_steps": True},
+        {"opt_steps": False},
+        {"opt_steps": 1.5},
+        {"convergence_threshold": 0},
+        {"convergence_threshold": -0.01},
+        {"convergence_threshold": float("nan")},
+        {"convergence_threshold": float("inf")},
+        {"convergence_threshold": float("-inf")},
+        {"convergence_threshold": True},
+        {"convergence_threshold": False},
+        {"convergence_threshold": "0.01"},
+        {"patience": 0},
+        {"patience": -1},
+        {"patience": True},
+        {"patience": False},
+        {"patience": 1.5},
+        {"batchsize_atoms": 0},
+        {"batchsize_atoms": -10},
+        {"batchsize_atoms": True},
+        {"batchsize_atoms": False},
+        {"batchsize_atoms": 1024.5},
+    ):
+        with pytest.raises(ConfigurationError):
+            OptimizationConfig(**bad_kwargs)
+
+
+def test_batchsize_atoms_docstring_mentions_cgroup_clamped_available_ram():
+    """Stale 'total RAM' comment was replaced with 'available RAM clamped by cgroup limit'."""
+    from pathlib import Path
+
+    import Auto3D.foundation.config as config_mod
+
+    source = Path(config_mod.__file__).read_text()
+    assert "total RAM" not in source
+    assert "available\n    RAM clamped by cgroup limit" in source or (
+        "available RAM clamped by cgroup limit" in source
+    )

@@ -67,27 +67,26 @@ def iter_smi_records(path, *, on_malformed="skip"):
     if on_malformed not in ("skip", "raise"):
         raise ValueError(f"on_malformed must be 'skip' or 'raise', got: {on_malformed!r}")
     with open(path) as f:
-        data = f.readlines()
-    for line_no, line in enumerate(data, start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("#"):
-            continue
-        parts = stripped.split()
-        if len(parts) < 2:
-            if on_malformed == "raise":
-                raise InputValidationError(
-                    f"Line {line_no} is missing a molecule ID "
-                    f"(expected 'SMILES ID'): {line.strip()!r}"
+        for line_no, line in enumerate(f, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) < 2:
+                if on_malformed == "raise":
+                    raise InputValidationError(
+                        f"Line {line_no} is missing a molecule ID "
+                        f"(expected 'SMILES ID'): {line.strip()!r}"
+                    )
+                logger.warning(
+                    f"Skipping molecule at line {line_no}: failed to parse "
+                    f"(need 'SMILES ID', got: {line.strip()!r})"
                 )
-            logger.warning(
-                f"Skipping molecule at line {line_no}: failed to parse "
-                f"(need 'SMILES ID', got: {line.strip()!r})"
-            )
-            continue
-        # Lenient parsing: ignore any extra whitespace-separated columns.
-        yield line_no, parts[0], parts[1]
+                continue
+            # Lenient parsing: ignore any extra whitespace-separated columns.
+            yield line_no, parts[0], parts[1]
 
 
 def write_smi_records(path: str | os.PathLike[str], records: Iterable[tuple[str, str]]) -> None:

@@ -40,9 +40,10 @@ the callers named above, or this paragraph has drifted from them again.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rdkit import Chem
 
@@ -57,27 +58,43 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _managed_supplier(supplier: Any) -> AbstractContextManager[Any]:
+    """Return ``supplier`` as a context manager when supported, else a no-op wrapper.
+
+    RDKit's ``SDMolSupplier`` implements ``__enter__``/``__exit__`` so wrapping
+    it in a ``with`` block releases its C++ file handle deterministically on exit
+    or exception. Falling back to ``nullcontext`` only when an object lacks
+    context-manager hooks keeps lightweight test stubs (e.g. plain ``list``
+    fakes) working without weakening real handle cleanup.
+    """
+    if hasattr(supplier, "__enter__") and hasattr(supplier, "__exit__"):
+        return supplier
+    return nullcontext(supplier)
+
+
 def guess_file_type(filename: str) -> str:
-    """Return the file extension for a given filename.
+    """Return the normalized lowercase file extension for a given filename.
 
     Determines the file type based on the extension of the provided filename.
-    The extension is returned without the leading dot.
+    The extension is returned without the leading dot and casefolded so
+    uppercase extensions such as ``.SDF`` or ``.SMI`` match cleanly.
 
     Args:
         filename: Path or filename to analyze.
 
     Returns:
-        The file extension without the leading dot (e.g., 'smi', 'sdf', 'xyz').
+        The casefolded file extension without the leading dot (e.g., 'smi',
+        'sdf', 'xyz').
 
     Example:
         >>> guess_file_type("molecules.sdf")
         'sdf'
-        >>> guess_file_type("/path/to/input.smi")
+        >>> guess_file_type("/path/to/input.SMI")
         'smi'
         >>> guess_file_type("file.mol2")
         'mol2'
     """
-    return Path(filename).suffix[1:]
+    return Path(filename).suffix[1:].casefold()
 
 
 def SDF2chunks(sdf: str) -> list[list[str]]:
@@ -368,17 +385,18 @@ def classify_records(path: str, keep: tuple[str, ...] = ()) -> ClassifiedRecords
     skipped: list[tuple[Chem.Mol, str]] = []
     unparseable: list[int] = []
     parsed: list[Chem.Mol] = []
-    for position, mol in enumerate(Chem.SDMolSupplier(path, removeHs=False)):
-        reason = record_skip_reason(mol)
-        if reason == "unparseable":
-            # Nothing to keep: the position is all an unreadable record has.
-            unparseable.append(position)
-            continue
-        parsed.append(mol)
-        if reason is None or reason in keep:
-            kept.append(mol)
-        else:
-            skipped.append((mol, reason))
+    with _managed_supplier(Chem.SDMolSupplier(path, removeHs=False)) as suppl:
+        for position, mol in enumerate(suppl):
+            reason = record_skip_reason(mol)
+            if reason == "unparseable":
+                # Nothing to keep: the position is all an unreadable record has.
+                unparseable.append(position)
+                continue
+            parsed.append(mol)
+            if reason is None or reason in keep:
+                kept.append(mol)
+            else:
+                skipped.append((mol, reason))
     return ClassifiedRecords(kept=kept, skipped=skipped, unparseable=unparseable, parsed=parsed)
 
 
@@ -448,36 +466,34 @@ def reorder_sdf(sdf: str, source: str) -> list[Chem.Mol]:
         for _line_no, _smiles, mol_id in iter_smi_records(source, on_malformed="skip"):
             ids.append(mol_id)
     elif format == "sdf":
-        supp = Chem.SDMolSupplier(source, removeHs=False)
-        for i, mol in enumerate(supp):
-            if mol is None:
-                logger.warning("Skipping molecule at index %d: failed to parse", i)
-                continue
-            ids.append(mol.GetProp("_Name"))
+        with _managed_supplier(Chem.SDMolSupplier(source, removeHs=False)) as supp:
+            for i, mol in enumerate(supp):
+                if mol is None:
+                    logger.warning("Skipping molecule at index %d: failed to parse", i)
+                    continue
+                ids.append(mol.GetProp("_Name").strip())
     else:
         logger.warning("Unsupported file format: %s" % format)
         return None  # type: ignore
 
     # convert sdf to a Dict[id, List[mols]], preserving discovery order so any
     # molecule whose id is not in `source` can still be appended (no data loss).
+    # Reading inside a `with` block guarantees the supplier releases its file
+    # handle before `atomic_write_path(sdf)` calls `os.replace()` (critical on
+    # Windows, where an open handle causes WinError 5).
     id_mols: dict[str, list[Chem.Mol]] = defaultdict(lambda: [])
     discovery_order: list[str] = []
-    supp = Chem.SDMolSupplier(sdf, removeHs=False)
-    for i, mol in enumerate(supp):
-        if mol is None:
-            logger.warning("Skipping molecule at index %d: failed to parse", i)
-            continue
-        # strip_taut_suffix is the single owner of the "@tautN" parse; it is a
-        # no-op (returns the id unchanged) when the id carries no such suffix.
-        id = strip_taut_suffix(mol.GetProp("_Name"))
-        if id not in id_mols:
-            discovery_order.append(id)
-        id_mols[id].append(mol)
-
-    # Release the RDKit supplier's file handle before overwriting `sdf`.
-    # On Windows an open handle makes the later os.replace() fail with
-    # "Access is denied" (WinError 5); on POSIX the replace would succeed.
-    del supp
+    with _managed_supplier(Chem.SDMolSupplier(sdf, removeHs=False)) as supp:
+        for i, mol in enumerate(supp):
+            if mol is None:
+                logger.warning("Skipping molecule at index %d: failed to parse", i)
+                continue
+            # Always `.strip()` BEFORE `strip_taut_suffix`: the regex is
+            # end-anchored, so trailing whitespace would stop it from matching.
+            id = strip_taut_suffix(mol.GetProp("_Name").strip())
+            if id not in id_mols:
+                discovery_order.append(id)
+            id_mols[id].append(mol)
 
     # Order: ids present in `source` first (in source order), then any
     # unmatched molecules appended in their original order so nothing is lost.
