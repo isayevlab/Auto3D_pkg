@@ -60,7 +60,23 @@ class _DropOnFullQueueHandler(QueueHandler):
     and makes the drop itself -- not a wall of tracebacks about the drop --
     the only visible symptom, which is exactly what a full queue already
     means.
+
+    When ``file_only=True`` (used by the parent process's run-log handlers,
+    whose records already reach parent stderr via ``configure_logging``),
+    prepared records are tagged with ``_auto3d_file_only = True`` so
+    ``logger_process`` writes them to ``Auto3D.log`` without duplicating them
+    to stderr.
     """
+
+    def __init__(self, queue: Queue[LogRecord | None], *, file_only: bool = False) -> None:
+        super().__init__(queue)
+        self._file_only = file_only
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        record = super().prepare(record)
+        if self._file_only:
+            record._auto3d_file_only = True
+        return record
 
     def enqueue(self, record: logging.LogRecord) -> None:
         try:
@@ -87,6 +103,7 @@ class RunLoggingMixin:
     _logger_p: BaseProcess | None
     _logging_manager: SyncManager | None
     _log_handler: _DropOnFullQueueHandler | None
+    _auto3d_log_handler: _DropOnFullQueueHandler | None
     config: Auto3DOptions
 
     def _shutdown_logging(self) -> None:
@@ -124,11 +141,17 @@ class RunLoggingMixin:
                 # under a still-running logger process.
                 self._logger_p.terminate()
                 self._logger_p.join(timeout=5)
+                if self._logger_p.is_alive():
+                    self._logger_p.kill()
+                    self._logger_p.join(timeout=5)
             self._logger_p = None
 
         if self._log_handler is not None and self.logger is not None:
             self.logger.removeHandler(self._log_handler)
             self._log_handler = None
+        if getattr(self, "_auto3d_log_handler", None) is not None:
+            logging.getLogger("Auto3D").removeHandler(self._auto3d_log_handler)
+            self._auto3d_log_handler = None
         if self._logging_manager is not None:
             try:
                 self._logging_manager.shutdown()
@@ -183,5 +206,9 @@ class RunLoggingMixin:
         """
         lvl = level if level is not None else (logging.WARNING if warning else logging.INFO)
         logger.log(lvl, msg)
-        if self.logger:
+        # When _setup_logging has attached _auto3d_log_handler to the "Auto3D"
+        # tree, logger.log(lvl, msg) already routes to Auto3D.log as well as
+        # console stderr; only emit to self.logger ("auto3d") directly when
+        # that bridge is not active (e.g. unit tests injecting orch.logger).
+        if self.logger and getattr(self, "_auto3d_log_handler", None) is None:
             self.logger.log(lvl, msg)

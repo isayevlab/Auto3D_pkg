@@ -120,9 +120,9 @@ class TestModelFactory:
         assert aimnet_model.model_name == "aimnet2"
 
     @patch.object(Path, "stat")
-    @patch.object(Path, "exists")
+    @patch.object(Path, "is_file")
     @patch.object(torch.jit, "load")
-    def test_create_custom_model_from_path(self, mock_load, mock_exists, mock_stat):
+    def test_create_custom_model_from_path(self, mock_load, mock_is_file, mock_stat):
         """Test that custom model paths are loaded correctly."""
         from Auto3D.engines.models.adapter import CustomModelAdapter
 
@@ -130,7 +130,7 @@ class TestModelFactory:
         # path string; another test in this module uses the identical one, so
         # clear any stale entry before it has a chance to be returned here.
         ModelFactory.clear_cache()
-        mock_exists.return_value = True
+        mock_is_file.return_value = True
         # The custom-path cache key reads the file's mtime; the path
         # does not really exist, so Path.stat() must be stubbed too.
         mock_stat.return_value.st_mtime_ns = 0
@@ -262,9 +262,9 @@ class TestFactoryReturnsAdapter:
         assert model.species_pad == -1
 
     @patch.object(Path, "stat")
-    @patch.object(Path, "exists")
+    @patch.object(Path, "is_file")
     @patch.object(torch.jit, "load")
-    def test_factory_returns_custom_adapter(self, mock_load, mock_exists, mock_stat):
+    def test_factory_returns_custom_adapter(self, mock_load, mock_is_file, mock_stat):
         """Factory should return CustomModelAdapter for custom model paths."""
         from Auto3D.engines.models.adapter import CustomModelAdapter
 
@@ -272,7 +272,7 @@ class TestFactoryReturnsAdapter:
         # path string; another test in this module uses the identical one, so
         # clear any stale entry before it has a chance to be returned here.
         ModelFactory.clear_cache()
-        mock_exists.return_value = True
+        mock_is_file.return_value = True
         # The custom-path cache key reads the file's mtime; the path
         # does not really exist, so Path.stat() must be stubbed too.
         mock_stat.return_value.st_mtime_ns = 0
@@ -504,3 +504,132 @@ def test_the_compile_probes_own_frames_are_excluded_from_later_warnings(
     with caplog.at_level(logging.WARNING, logger="Auto3D"):
         adapter.forward(coords, species, charges)
     assert "fell back to eager" in caplog.text
+
+
+class _OnlyMetalNNP(torch.nn.Module):
+    """Custom NNP rejecting H/C/O probe molecules with ValueError."""
+
+    def __init__(self):
+        super().__init__()
+        self.coord_pad = 0.0
+        self.species_pad = -1
+
+    def forward(self, species, coords, charges):
+        if bool(((species == 8) | (species == 6)).any()):
+            raise ValueError("Only metal species (Z=26) are supported by this custom NNP")
+        return coords.pow(2).sum(dim=(1, 2))
+
+
+class _LinearDoubleProbeNNP(torch.nn.Module):
+    """Custom NNP with a real fp32/fp64 linear layer for double+compile verification."""
+
+    def __init__(self):
+        super().__init__()
+        self.coord_pad = 0.0
+        self.species_pad = -1
+        self.proj = torch.nn.Linear(3, 1)
+
+    def forward(self, species, coords, charges):
+        return self.proj(coords).squeeze(-1).sum(dim=1)
+
+
+def test_case_folding_of_aimnet2_registry_names(monkeypatch):
+    """NNP-4: Mixed/uppercase AIMNet2 registry names are case-folded to lowercase."""
+    from Auto3D.engines import model_factory
+
+    captured: list[str] = []
+
+    class _FakeAIMNet2Adapter:
+        def __init__(self, model_name, device, **kw):
+            captured.append(model_name)
+
+    monkeypatch.setattr(model_factory, "AIMNet2Adapter", _FakeAIMNet2Adapter)
+    ModelFactory.clear_cache()
+
+    for name, expected in (
+        ("AIMNET2-2025", "aimnet2-2025"),
+        ("AIMNet2-NSE", "aimnet2-nse"),
+        ("AIMNET2-PD", "aimnet2-pd"),
+        ("AIMNET2-RXN", "aimnet2-rxn"),
+    ):
+        captured.clear()
+        ModelFactory.create(name, device=torch.device("cpu"), use_cache=False)
+        assert captured == [expected]
+
+
+def test_alias_and_cuda_device_cache_key_normalization(monkeypatch):
+    """NNP-4: Aliases and unindexed cuda vs cuda:0 share one cache entry."""
+    from Auto3D.engines import model_factory
+
+    created: list[tuple[str, torch.device]] = []
+
+    class _FakeAIMNet2Adapter:
+        def __init__(self, model_name, device, **kw):
+            created.append((model_name, device))
+            self.model_name = model_name
+            self.device = device
+
+    monkeypatch.setattr(model_factory, "AIMNet2Adapter", _FakeAIMNet2Adapter)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    ModelFactory.clear_cache()
+
+    a1 = ModelFactory.create("AIMNET", device=torch.device("cuda"))
+    a2 = ModelFactory.create("aimnet2", device=torch.device("cuda:0"))
+    a3 = ModelFactory.create("aimnet2-wb97m-d3_0", device=torch.device("cuda"))
+    assert a1 is a2 is a3
+    assert len(created) == 1
+    assert created[0][1] == torch.device("cuda:0")
+
+    b1 = ModelFactory.create("AIMNET2-2025", device=torch.device("cuda"))
+    b2 = ModelFactory.create("aimnet2-2025", device=torch.device("cuda:0"))
+    assert b1 is b2
+    assert len(created) == 2
+
+
+def test_double_runs_before_compile_probe(tmp_path, monkeypatch):
+    """NNP-7: adapter.to_double() runs BEFORE _verify_compiled_adapter."""
+    from Auto3D.engines import model_factory
+
+    path = tmp_path / "lin_double.pt"
+    torch.save(_LinearDoubleProbeNNP(), str(path))
+
+    events: list[str] = []
+    real_verify = model_factory._verify_compiled_adapter
+
+    def _spy_verify(compiled, eager, device):
+        events.append(f"verify:{compiled._dtype}:{eager._dtype}")
+        assert next(compiled.model.parameters()).dtype == torch.float64
+        assert next(eager.model.parameters()).dtype == torch.float64
+        return real_verify(compiled, eager, device)
+
+    monkeypatch.setattr(torch, "compile", lambda obj, **kw: obj)
+    monkeypatch.setattr(model_factory, "_verify_compiled_adapter", _spy_verify)
+    ModelFactory.clear_cache()
+
+    adapter = create_model(
+        str(path), torch.device("cpu"), compile_model=True, double=True, use_cache=False
+    )
+    assert events == ["verify:torch.float64:torch.float64"]
+    coords = torch.randn(1, 3, 3, dtype=torch.float64)
+    species = torch.tensor([[1, 6, 8]])
+    charges = torch.zeros(1, dtype=torch.float64)
+    e, f = adapter.forward(coords, species, charges)
+    assert e.dtype == torch.float64 and f.dtype == torch.float64
+
+
+def test_compile_probe_gracefully_skips_specialized_custom_nnp(tmp_path, monkeypatch, caplog):
+    """NNP-7: Custom NNP rejecting the H/C/O probe does not crash compile_model=True."""
+    import logging
+
+    path = tmp_path / "metal_only.pt"
+    torch.save(_OnlyMetalNNP(), str(path))
+    monkeypatch.setattr(torch, "compile", lambda obj, **kw: obj)
+    ModelFactory.clear_cache()
+
+    with caplog.at_level(logging.WARNING, logger="Auto3D"):
+        adapter = create_model(str(path), torch.device("cpu"), compile_model=True, use_cache=False)
+    assert "skipping compiled-vs-eager probe" in caplog.text.lower()
+    # And the returned adapter works on its actual supported species (Fe, Z=26).
+    e, f = adapter.forward(torch.randn(1, 2, 3), torch.tensor([[26, 26]]), torch.zeros(1))
+    assert torch.isfinite(e).all() and torch.isfinite(f).all()

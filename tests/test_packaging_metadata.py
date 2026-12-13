@@ -250,3 +250,12 @@ def test_installation_yml_caps_python_below_an_unsupported_version():
     python = next(d for d in deps if isinstance(d, str) and d.startswith("python"))
     spec = python.replace(" ", "")
     assert ">=3.11" in spec and ",<3." in spec, python
+
+
+def test_send2trash_removed_from_dependencies_and_conda_recipe():
+    """Send2Trash is no longer a runtime dependency in pyproject.toml or conda-recipe/meta.yaml."""
+    deps = _pyproject()["project"]["dependencies"]
+    assert not any("send2trash" in d.lower() for d in deps), deps
+
+    meta_text = (ROOT / "conda-recipe" / "meta.yaml").read_text()
+    assert "send2trash" not in meta_text.lower(), meta_text

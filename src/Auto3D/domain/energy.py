@@ -30,6 +30,7 @@ sibling, so a file states its own unit.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from rdkit import Chem
@@ -141,15 +142,17 @@ def e_tot_ev(mol: Chem.Mol) -> float:
 
 
 def try_e_tot_ev(mol: Chem.Mol) -> float | None:
-    """``e_tot_ev`` for callers that treat a missing/garbled energy as absent.
+    """``e_tot_ev`` for callers that treat a missing/garbled/non-finite energy as absent.
 
-    Returns None instead of raising, which the duplicate-conformer energy
-    guard uses to mean "no usable energy, fall back to RMSD only".
+    Returns None instead of raising (or instead of propagating NaN/±inf),
+    which the duplicate-conformer energy guard uses to mean "no usable energy,
+    fall back to RMSD only".
     """
     try:
-        return e_tot_ev(mol)
+        value = e_tot_ev(mol)
     except (KeyError, ValueError):
         return None
+    return value if math.isfinite(value) else None
 
 
 def try_gibbs_ev(mol: Chem.Mol) -> float | None:
@@ -162,7 +165,10 @@ def try_gibbs_ev(mol: Chem.Mol) -> float | None:
     the underlying property.
     """
     value = _try_float_prop(mol, G_HARTREE_PROP)
-    return None if value is None else value * HARTREE_TO_EV
+    if value is None:
+        return None
+    ev = value * HARTREE_TO_EV
+    return ev if math.isfinite(ev) else None
 
 
 def gibbs_hartree(mol: Chem.Mol) -> float:
@@ -235,7 +241,11 @@ def set_relative_energies(mols: Sequence[Chem.Mol]) -> None:
         # difference a few hundredths of an eV).
         reference = min(e for _, e in usable)
         for mol, energy in usable:
-            mol.SetProp(E_REL_KCAL_PROP, str((energy - reference) * HARTREE_TO_KCAL_PER_MOL))
+            rel = (energy - reference) * HARTREE_TO_KCAL_PER_MOL
+            if math.isfinite(rel):
+                mol.SetProp(E_REL_KCAL_PROP, str(rel))
+            else:
+                _clear_prop((mol,), E_REL_KCAL_PROP)
 
 
 def set_relative_gibbs_energies(mols: Sequence[Chem.Mol]) -> None:
@@ -296,7 +306,11 @@ def set_relative_gibbs_energies(mols: Sequence[Chem.Mol]) -> None:
 
         reference = min(g for _, g in usable)
         for mol, gibbs in usable:
-            mol.SetProp(G_REL_KCAL_PROP, str((gibbs - reference) * HARTREE_TO_KCAL_PER_MOL))
+            rel = (gibbs - reference) * HARTREE_TO_KCAL_PER_MOL
+            if math.isfinite(rel):
+                mol.SetProp(G_REL_KCAL_PROP, str(rel))
+            else:
+                _clear_prop((mol,), G_REL_KCAL_PROP)
 
 
 def _group_name(group: Sequence[Chem.Mol]) -> str:
@@ -309,9 +323,10 @@ def _group_name(group: Sequence[Chem.Mol]) -> str:
 
 def _try_float_prop(mol: Chem.Mol, prop: str) -> float | None:
     try:
-        return float(mol.GetProp(prop))
+        value = float(mol.GetProp(prop))
     except (KeyError, ValueError):
         return None
+    return value if math.isfinite(value) else None
 
 
 def _comparable_groups(mols: Sequence[Chem.Mol], prop: str) -> Iterator[list[Chem.Mol]]:

@@ -13,8 +13,10 @@ from rdkit.Chem.EnumerateStereoisomers import (
 )
 from tqdm import tqdm
 
+from Auto3D.domain.clash_relief import relieve_clash
 from Auto3D.domain.conformer_budget import calculate_conformer_count
 from Auto3D.domain.embedding import embed_with_retry
+from Auto3D.domain.stereo_check import _assign_pnictogen_tags
 from Auto3D.domain.stereochemistry import (
     count_unspecified_stereo as _count_unspecified_stereo,
 )
@@ -148,6 +150,12 @@ class RDKitSdfIsomer:
         with Chem.SDWriter(self.enumerated_sdf) as writer:
             for mol in tqdm(classified.kept, disable=should_disable_progress_bars()):
                 name = mol.GetProp("_Name")
+                # RDKit's SDF parser perceives 3D carbon/tetrahedral stereocenters
+                # but clears/ignores pyramidal trivalent P(III)/As(III) centers.
+                # Tagging them from the 3D conformer preserves specified pnictogen
+                # stereocenters instead of re-enumerating both epimers.
+                if mol.GetNumConformers() > 0 and mol.GetConformer().Is3D():
+                    _assign_pnictogen_tags(mol)
                 for isomer_idx, isomer in enumerate(self.stereoisomers(mol, name)):
                     mol2 = Chem.AddHs(isomer)
                     if self.n_conformers is None:
@@ -175,9 +183,18 @@ class RDKitSdfIsomer:
                         continue
                     # Three name components (species _ isomer _ conformer) match
                     # the SMILES path, whose consumers group on the first one.
+                    n_written = 0
                     for conf_idx, conf in enumerate(mol2.GetConformers()):
-                        conf_name = f"{name}_{isomer_idx}_{conf_idx}"
-                        mol2.SetProp("_Name", conf_name)
-                        mol2.SetProp("ID", conf_name)
-                        writer.write(mol2, confId=conf.GetId())
+                        if relieve_clash(mol2, conf.GetId()):
+                            conf_name = f"{name}_{isomer_idx}_{conf_idx}"
+                            mol2.SetProp("_Name", conf_name)
+                            mol2.SetProp("ID", conf_name)
+                            writer.write(mol2, confId=conf.GetId())
+                            n_written += 1
+                    if n_written == 0:
+                        logger.warning(
+                            f"Stereoisomer {isomer_idx} of {name!r} produced no "
+                            "conformers after clash relief; this species is "
+                            "absent from the output."
+                        )
         return self.enumerated_sdf

@@ -8,6 +8,7 @@ progress events while they run. ``WorkflowOrchestrator`` composes
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from Auto3D.foundation.utils.logging_config import get_logger
@@ -54,6 +55,12 @@ class SupervisorMixin:
 
     config: Auto3DOptions
     progress_callback: Callable[[ProgressEvent], None] | None
+
+    if TYPE_CHECKING:
+
+        def _log_both(
+            self, msg: str, *, warning: bool = False, level: int | None = None
+        ) -> None: ...
 
     def _ensure_done_sentinels(
         self, p1_exitcode: int | None, chunk_queue: Queue[tuple[str, str, str, int] | str]
@@ -104,6 +111,17 @@ class SupervisorMixin:
         """
         return p1_exitcode is not None and p1_exitcode < 0
 
+    @staticmethod
+    def _terminate_process(proc: BaseProcess, *, timeout: float = 5.0) -> None:
+        """Terminate ``proc`` and escalate to SIGKILL if it ignores SIGTERM."""
+        proc.terminate()
+        proc.join(timeout=timeout)
+        if proc.is_alive():
+            kill = getattr(proc, "kill", None)
+            if kill is not None:
+                kill()
+                proc.join(timeout=timeout)
+
     def _join_optimizer_bounded(self, p2: BaseProcess) -> None:
         """Join one optimizer worker, backstopped by a bounded timeout.
 
@@ -121,8 +139,7 @@ class SupervisorMixin:
                 "terminating it.",
                 level=logging.ERROR,
             )
-            p2.terminate()
-            p2.join()
+            self._terminate_process(p2, timeout=5.0)
 
     def _check_exit(self, proc: BaseProcess, label: str) -> None:
         """Log a worker's abnormal exit to both the console and the run log."""
@@ -139,25 +156,53 @@ class SupervisorMixin:
         chunk_queue: Queue[tuple[str, str, str, int] | str],
         *,
         top_up_sentinels: bool,
+        skip_join_p2s: frozenset[int] = frozenset(),
+        skip_join_p1: bool = False,
     ) -> None:
         """Join the isomer worker, then every optimizer worker, degrading to a bounded
         join when the isomer worker was killed by a signal.
+
+        When all optimizer workers exit while the isomer worker is still alive,
+        the isomer worker is terminated promptly rather than generating isomers
+        for hours into an unconsumed queue.
 
         ``top_up_sentinels`` is True from ``_run_pipeline``'s plain path, which has not
         yet replaced the "Done" sentinels a signal-killed isomer worker never sent;
         ``_supervise_with_progress`` already did that inside its drain loop and passes
         False, so the queue does not receive a second, never-consumed sentinel.
         """
-        p1.join()
+        aborted_isomer = False
+        if not skip_join_p1:
+            if p2s:
+                joined_once = False
+                while p1.is_alive():
+                    if all(not p2.is_alive() for p2 in p2s):
+                        self._log_both(
+                            "All optimization worker processes have exited while isomer "
+                            f"generation (pid={p1.pid}) is still running; "
+                            "terminating isomer worker.",
+                            level=logging.ERROR,
+                        )
+                        self._terminate_process(p1, timeout=5.0)
+                        aborted_isomer = True
+                        joined_once = True
+                        break
+                    p1.join(timeout=0.5)
+                    joined_once = True
+                if not joined_once:
+                    p1.join()
+            else:
+                p1.join()
         self._check_exit(p1, "Isomer generation")
-        if top_up_sentinels:
+        if top_up_sentinels and not aborted_isomer:
             self._ensure_done_sentinels(p1.exitcode, chunk_queue)
         degraded = self._isomer_worker_was_signal_killed(p1.exitcode)
-        for p2 in p2s:
-            if degraded:
-                self._join_optimizer_bounded(p2)
-            else:
-                p2.join()
+        for i, p2 in enumerate(p2s):
+            if i not in skip_join_p2s:
+                if degraded:
+                    self._join_optimizer_bounded(p2)
+                else:
+                    p2.join()
             self._check_exit(p2, "Optimization")
 
     def _supervise_with_progress(
@@ -179,24 +224,72 @@ class SupervisorMixin:
         same hang `_run_pipeline`'s two-layer comment describes: if the isomer
         worker (`p1`) dies without running its `finally`, every optimizer
         blocks on `queue.get()` forever, so `p1` is the only process that ever
-        goes not-alive and this loop never exits. Layer two therefore has to
-        run from *inside* the loop here, the moment `p1` is seen to have
-        exited -- not after it, the way the non-progress path can afford to.
+        goes not-alive and this loop never exits. Layer two therefore runs from
+        *inside* the loop here, the moment `p1` is seen to have exited, and
+        arms a deadline (`_ABNORMAL_EXIT_JOIN_TIMEOUT`) when `p1` was killed by
+        a signal so wedged optimizers are terminated/killed instead of hanging
+        this loop forever. Conversely, if all optimizers exit while `p1` is
+        still running, `p1` is terminated promptly instead of filling a dead
+        queue.
         """
         import queue as _queue
 
         procs = [p1, *p2s]
         sentinels_checked = False
+        abnormal_deadline: float | None = None
+        isomer_aborted = False
+        terminated_p2s: set[int] = set()
+
         while any(p.is_alive() for p in procs):
+            if (
+                p2s
+                and not isomer_aborted
+                and p1.is_alive()
+                and all(not p2.is_alive() for p2 in p2s)
+            ):
+                self._log_both(
+                    "All optimization worker processes have exited while isomer "
+                    f"generation (pid={p1.pid}) is still running; "
+                    "terminating isomer worker.",
+                    level=logging.ERROR,
+                )
+                self._terminate_process(p1, timeout=5.0)
+                isomer_aborted = True
+                if p1.is_alive():
+                    break
+                continue
+
             if not sentinels_checked and not p1.is_alive():
                 self._ensure_done_sentinels(p1.exitcode, chunk_queue)
                 sentinels_checked = True
+                if self._isomer_worker_was_signal_killed(p1.exitcode):
+                    abnormal_deadline = time.monotonic() + _ABNORMAL_EXIT_JOIN_TIMEOUT
+
+            if abnormal_deadline is not None and time.monotonic() >= abnormal_deadline:
+                for i, p2 in enumerate(p2s):
+                    if p2.is_alive():
+                        self._log_both(
+                            f"Optimization process (pid={p2.pid}) did not exit within "
+                            f"{_ABNORMAL_EXIT_JOIN_TIMEOUT}s of the isomer worker's "
+                            "abnormal exit; terminating it.",
+                            level=logging.ERROR,
+                        )
+                        self._terminate_process(p2, timeout=5.0)
+                        terminated_p2s.add(i)
+                break
+
+            get_timeout = (
+                0.2
+                if abnormal_deadline is None
+                else max(0.0, min(0.2, abnormal_deadline - time.monotonic()))
+            )
             try:
-                event = progress_queue.get(timeout=0.2)
+                event = progress_queue.get(timeout=get_timeout)
             except _queue.Empty:
                 continue
             self._emit_progress(event)
-        if not sentinels_checked:
+
+        if not sentinels_checked and not isomer_aborted:
             # Every process (including p1) was already done by the time the
             # while-condition above was first evaluated.
             self._ensure_done_sentinels(p1.exitcode, chunk_queue)
@@ -208,7 +301,14 @@ class SupervisorMixin:
                 break
             self._emit_progress(event)
 
-        self._join_workers(p1, p2s, chunk_queue, top_up_sentinels=False)
+        self._join_workers(
+            p1,
+            p2s,
+            chunk_queue,
+            top_up_sentinels=False,
+            skip_join_p2s=frozenset(terminated_p2s),
+            skip_join_p1=isomer_aborted,
+        )
 
     def _emit_progress(self, event: ProgressEvent) -> None:
         """Forward one progress event to the callback; never raise."""

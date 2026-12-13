@@ -85,9 +85,9 @@ class CustomModelAdapter(BaseModelAdapter):
         )
 
     def _model_inputs(self, coords, charges):
-        # Documented downcast for float32 custom models; an fp64 model upcasts
-        # internally (class docstring). energy() does not pass through here.
-        return coords.float(), charges.float()
+        # Match the wrapped model's active weight dtype (float32 by default,
+        # float64 after to_double()); energy() bypasses this hook.
+        return coords.to(self._dtype), charges.to(self._dtype)
 
     def _energy_graph(self, coords, species, charges, atom_mask=None, mults=None):
         """The published contract is ``forward(species, coords, charges)`` -- species FIRST;

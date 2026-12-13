@@ -14,8 +14,10 @@ import sys
 from typing import IO, TYPE_CHECKING, Any
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -221,23 +223,31 @@ def print_banner(input_path: str, engine: str, gpu_info: str, output_info: str) 
     grid.add_column(style="bold")
     grid.add_column()
 
-    grid.add_row("Input:", f"[cyan]{input_path}[/cyan]")
-    grid.add_row("Engine:", engine)
-    grid.add_row("GPU:", gpu_info)
-    grid.add_row("Output:", output_info)
+    grid.add_row("Input:", f"[cyan]{escape_markup(input_path)}[/cyan]")
+    grid.add_row("Engine:", escape_markup(engine))
+    grid.add_row("GPU:", escape_markup(gpu_info))
+    grid.add_row("Output:", escape_markup(output_info))
 
     console.print(
-        Panel(grid, title=f"[bold]Auto3D v{Auto3D.__version__}[/bold]", border_style="blue")
+        Panel(
+            grid,
+            title=f"[bold]Auto3D v{escape_markup(str(Auto3D.__version__))}[/bold]",
+            border_style="blue",
+        )
     )
 
 
-def print_success(message: str) -> None:
+def print_success(message: str | Text) -> None:
     """Print a success message with green checkmark.
 
     Args:
-        message: Success message to display.
+        message: Success message to display. Plain strings are Rich-escaped so
+            literal brackets in paths or SMILES are never interpreted as markup.
     """
-    console.print(f"[green]✓[/green] {message}")
+    if isinstance(message, Text):
+        console.print(Text.assemble(("✓ ", "green"), message))
+    else:
+        console.print(f"[green]✓[/green] {escape_markup(message)}")
 
 
 def print_warning(message: str) -> None:
@@ -246,7 +256,7 @@ def print_warning(message: str) -> None:
     Args:
         message: Warning message to display.
     """
-    error_console.print(f"[yellow]⚠[/yellow] {message}")
+    error_console.print(f"[yellow]⚠[/yellow] {escape_markup(message)}")
 
 
 def print_error(message: str, hint: str | None = None) -> None:
@@ -256,9 +266,9 @@ def print_error(message: str, hint: str | None = None) -> None:
         message: Error message to display.
         hint: Optional hint for resolving the error.
     """
-    content = f"[red]{message}[/red]"
+    content = f"[red]{escape_markup(message)}[/red]"
     if hint:
-        content += f"\n\n[dim]{hint}[/dim]"
+        content += f"\n\n[dim]{escape_markup(hint)}[/dim]"
 
     panel = Panel(
         content,

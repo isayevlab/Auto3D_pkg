@@ -219,5 +219,141 @@ class TestNoneMolHardening:
         assert written == 1
 
 
+class TestEncodeDecodeHardening:
+    """ARCH-3, ARCH-8, and THERMO-8 regressions for id_mapping."""
+
+    def test_encode_sdf_uses_dense_counter_when_unparseable_records_exist(
+        self, tmp_path, monkeypatch
+    ):
+        """THERMO-8: SDF branch uses a dense counter incremented only for
+        parseable molecules, matching the .smi branch."""
+        from rdkit.Chem import AllChem
+
+        import Auto3D.domain.id_mapping as id_mapping
+
+        def _mol(name: str):
+            m = Chem.AddHs(Chem.MolFromSmiles("C"))
+            AllChem.EmbedMolecule(m, randomSeed=1)
+            m.SetProp("_Name", name)
+            return m
+
+        m_a = _mol("mol_a")
+        m_b = _mol("mol_b")
+        monkeypatch.setattr(id_mapping.Chem, "SDMolSupplier", lambda *a, **k: [m_a, None, m_b])
+
+        src = tmp_path / "in.sdf"
+        src.write_text("placeholder")
+
+        new_path, mapping = encode_ids(str(src))
+        assert mapping == {"mol_a": 0, "mol_b": 1}
+
+        # Restore real supplier to inspect written file
+        monkeypatch.undo()
+        written = [m.GetProp("_Name") for m in Chem.SDMolSupplier(new_path, removeHs=False) if m]
+        assert written == ["0", "1"]
+
+    @pytest.mark.parametrize(
+        ("input_name", "expected_output_name"),
+        [
+            ("encoded_3d.sdf", "encoded_out.sdf"),
+            ("mols_encoded_3d.sdf", "mols_out.sdf"),
+            ("mols_encoded_out.sdf", "mols_out.sdf"),
+            ("mols_3d_encoded.sdf", "mols_out.sdf"),
+            ("mols_3d.sdf", "mols_out.sdf"),
+            ("plain.sdf", "plain_out.sdf"),
+            ("_3d.sdf", "_3d_out.sdf"),
+        ],
+    )
+    def test_decode_ids_stem_slicing_never_produces_empty_stem(
+        self, tmp_path, input_name, expected_output_name
+    ):
+        """ARCH-8: explicit suffix stripping avoids turning 'encoded_3d.sdf' into '_out.sdf'."""
+        from rdkit.Chem import AllChem
+
+        sdf = tmp_path / input_name
+        with Chem.SDWriter(str(sdf)) as w:
+            m = Chem.AddHs(Chem.MolFromSmiles("C"))
+            AllChem.EmbedMolecule(m, randomSeed=1)
+            m.SetProp("_Name", "0")
+            m.SetProp("ID", "0_0")
+            w.write(m)
+
+        out = decode_ids(str(sdf), {"mol_a": 0})
+        assert Path(out).name == expected_output_name
+        assert not Path(out).name.startswith("_out.")
+
+    def test_decode_ids_handles_missing_id_property_without_keyerror(self, tmp_path, caplog):
+        """ARCH-8: missing 'ID' property falls back cleanly instead of bare RDKit KeyError."""
+        import logging
+
+        from rdkit.Chem import AllChem
+
+        sdf = tmp_path / "mols_encoded_3d.sdf"
+        with Chem.SDWriter(str(sdf)) as w:
+            m = Chem.AddHs(Chem.MolFromSmiles("C"))
+            AllChem.EmbedMolecule(m, randomSeed=1)
+            m.SetProp("_Name", "0")
+            # Deliberately omit the 'ID' property.
+            w.write(m)
+
+        with caplog.at_level(logging.WARNING, logger="Auto3D.domain.id_mapping"):
+            out = decode_ids(str(sdf), {"mol_a": 0})
+
+        mols = [m for m in Chem.SDMolSupplier(out, removeHs=False) if m is not None]
+        assert len(mols) == 1
+        assert mols[0].GetProp("_Name") == "mol_a"
+        assert mols[0].GetProp("ID") == "mol_a"
+        assert any("ID" in r.message for r in caplog.records)
+
+    def test_encode_and_decode_close_suppliers_via_context_manager(self, tmp_path, monkeypatch):
+        """ARCH-8: both encode_ids (SDF) and decode_ids exit SDMolSupplier."""
+        from rdkit.Chem import AllChem
+
+        import Auto3D.domain.id_mapping as id_mapping
+
+        exits: list[str] = []
+
+        def _make_enc_mol():
+            m = Chem.AddHs(Chem.MolFromSmiles("C"))
+            AllChem.EmbedMolecule(m, randomSeed=1)
+            m.SetProp("_Name", "mol_a")
+            return m
+
+        def _make_dec_mol():
+            m = Chem.AddHs(Chem.MolFromSmiles("C"))
+            AllChem.EmbedMolecule(m, randomSeed=1)
+            m.SetProp("_Name", "0")
+            m.SetProp("ID", "0_0")
+            return m
+
+        class _TrackingSupplier:
+            def __init__(self, path, *a, **k):
+                self._path = str(path)
+                self._items = [_make_dec_mol() if "encoded_3d" in self._path else _make_enc_mol()]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                exits.append(self._path)
+                return False
+
+            def __iter__(self):
+                return iter(self._items)
+
+        monkeypatch.setattr(id_mapping.Chem, "SDMolSupplier", _TrackingSupplier)
+
+        src = tmp_path / "src.sdf"
+        src.write_text("p")
+        encode_ids(str(src))
+        assert exits == [str(src)]
+
+        exits.clear()
+        dec = tmp_path / "mols_encoded_3d.sdf"
+        dec.write_text("p")
+        decode_ids(str(dec), {"mol_a": 0})
+        assert exits == [str(dec)]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

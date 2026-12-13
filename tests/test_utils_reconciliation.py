@@ -367,5 +367,127 @@ class TestReconciliationSeesUnparseableInputRecords:
         assert find_ids_not_in_sdf(str(source), str(out)) == []
 
 
+class TestReconciliationHardeningAndStripTautomers:
+    """ARCH-4 / ARCH-8 regressions for reconciliation helpers."""
+
+    def test_trailing_whitespace_is_stripped_before_taut_suffix(self, tmp_path, monkeypatch):
+        """End-anchored ``strip_taut_suffix`` must see stripped ``_Name``."""
+        import Auto3D.foundation.utils.reconciliation as reconciliation
+
+        m_taut = _make_mol("mol_a@taut1  ")
+        m_plain = _make_mol("  mol_b ")
+        monkeypatch.setattr(reconciliation.Chem, "SDMolSupplier", lambda *a, **k: [m_taut, m_plain])
+
+        smi = tmp_path / "in.smi"
+        smi.write_text("C mol_a\nCC mol_b\n")
+        sdf = tmp_path / "out.sdf"
+        sdf.write_text("placeholder")
+
+        assert find_smiles_not_in_sdf(str(smi), str(sdf)) == []
+
+    def test_find_ids_not_in_sdf_strips_whitespace_before_taut_suffix(self, tmp_path, monkeypatch):
+        import Auto3D.foundation.utils.reconciliation as reconciliation
+
+        calls = {"n": 0}
+
+        def _fake(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [_make_mol(" mol_a ")]
+            return [_make_mol("mol_a@taut2  ")]
+
+        monkeypatch.setattr(reconciliation.Chem, "SDMolSupplier", _fake)
+        src = tmp_path / "src.sdf"
+        out = tmp_path / "out.sdf"
+        src.write_text("p")
+        out.write_text("p")
+
+        assert find_ids_not_in_sdf(str(src), str(out)) == []
+
+    def test_strip_tautomers_false_preserves_literal_at_taut_ids(self, tmp_path):
+        """Non-tautomer runs can pass ``strip_tautomers=False`` so legitimate
+        user IDs ending in ``@taut1`` are not stripped and falsely reported missing."""
+        smi = tmp_path / "in.smi"
+        smi.write_text("CCO drug@taut1\n")
+
+        source_sdf = tmp_path / "src.sdf"
+        with Chem.SDWriter(str(source_sdf)) as w:
+            w.write(_make_mol("drug@taut1"))
+
+        out_sdf = tmp_path / "out.sdf"
+        with Chem.SDWriter(str(out_sdf)) as w:
+            w.write(_make_mol("drug@taut1"))
+
+        # Default strip_tautomers=True strips output to "drug" != "drug@taut1".
+        assert find_smiles_not_in_sdf(str(smi), str(out_sdf)) == [("drug@taut1", "CCO")]
+        assert find_ids_not_in_sdf(str(source_sdf), str(out_sdf)) == ["drug@taut1"]
+
+        # With strip_tautomers=False, exact match succeeds.
+        assert find_smiles_not_in_sdf(str(smi), str(out_sdf), strip_tautomers=False) == []
+        assert find_ids_not_in_sdf(str(source_sdf), str(out_sdf), strip_tautomers=False) == []
+
+    def test_suppliers_are_closed_via_context_manager(self, tmp_path, monkeypatch):
+        import Auto3D.foundation.utils.reconciliation as reconciliation
+
+        exits: list[str] = []
+
+        class _TrackingSupplier:
+            def __init__(self, path, *a, **k):
+                self._path = str(path)
+                self._items = [_make_mol("mol_a")]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                exits.append(self._path)
+                return False
+
+            def __iter__(self):
+                return iter(self._items)
+
+        monkeypatch.setattr(reconciliation.Chem, "SDMolSupplier", _TrackingSupplier)
+
+        smi = tmp_path / "in.smi"
+        smi.write_text("C mol_a\n")
+        src = tmp_path / "src.sdf"
+        out = tmp_path / "out.sdf"
+        src.write_text("p")
+        out.write_text("p")
+
+        find_smiles_not_in_sdf(str(smi), str(out))
+        assert exits == [str(out)]
+
+        exits.clear()
+        find_ids_not_in_sdf(str(src), str(out))
+        assert exits == [str(src), str(out)]
+
+    def test_find_smiles_not_in_sdf_uses_linear_set_lookup(self, tmp_path, monkeypatch):
+        """Regression for O(N^2) list membership bug in find_smiles_not_in_sdf."""
+        import Auto3D.foundation.utils.reconciliation as reconciliation
+
+        n = 5000
+        smi = tmp_path / "large.smi"
+        smi.write_text("".join(f"C mol_{i}\n" for i in range(n)))
+
+        class _LightMol:
+            def __init__(self, name: str):
+                self._name = name
+
+            def GetProp(self, prop: str) -> str:
+                assert prop == "_Name"
+                return self._name
+
+        # Omit one molecule at the end to verify correctness at scale.
+        mols = [_LightMol(f"mol_{i}") for i in range(n - 1)]
+        monkeypatch.setattr(reconciliation.Chem, "SDMolSupplier", lambda *a, **k: mols)
+
+        sdf = tmp_path / "large.sdf"
+        sdf.write_text("p")
+
+        missing = find_smiles_not_in_sdf(str(smi), str(sdf))
+        assert missing == [(f"mol_{n - 1}", "C")]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

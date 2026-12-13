@@ -852,3 +852,58 @@ class TestTheDuplicateEnergyToleranceIsAParameter:
             list(mols), rmsd_threshold=0.5, energy_cluster_window=0.0, energy_tol=0.04
         )
         assert len(result.kept) == 1
+
+
+class TestNonFiniteEnergiesFallBackToRmsdOnly:
+    """THERMO-9: NaN, +inf, and -inf E_tot must not break Timsort or shatter clusters."""
+
+    @pytest.mark.parametrize("raw_energy", ["nan", "inf", "-inf"])
+    def test_non_finite_energy_sorts_last_and_dedups_by_rmsd_only(self, raw_energy):
+        low = _create_mol_with_energy("CCO", -100.0)
+        low.SetProp("_Name", "low")
+        high = _create_mol_with_energy("CCCO", -50.0)
+        high.SetProp("_Name", "high")
+        # Identical geometry to `low` but with non-finite E_tot -> merges via RMSD-only.
+        bad_dup = _create_mol_with_energy("CCO", -100.0)
+        bad_dup.SetProp("_Name", "bad_dup")
+        bad_dup.SetProp("E_tot", raw_energy)
+        # Distinct molecule with non-finite E_tot -> survives and sorts last.
+        bad_distinct = _create_mol_with_energy("CCCCO", -10.0)
+        bad_distinct.SetProp("_Name", "bad_distinct")
+        bad_distinct.SetProp("E_tot", raw_energy)
+
+        result = filter_conformers(
+            [bad_distinct, high, bad_dup, low],
+            rmsd_threshold=0.3,
+            energy_cluster_window=0.01,
+        )
+
+        assert [m.GetProp("_Name") for m in result.kept] == ["low", "high", "bad_distinct"]
+        assert result.dropped == {"duplicate": 1}
+
+    def test_mixed_nan_and_infinities_do_not_corrupt_timsort(self):
+        """Timsort relies on strict weak ordering; NaN comparisons violate it.
+        Mapping all non-finite energies to (True, 0.0) keeps sorting total and
+        preserves relative input order among non-finite records."""
+        mols = []
+        for idx, val in enumerate(["nan", "-inf", "inf"]):
+            m = _create_mol_with_energy("C" * (idx + 1) + "O", -10.0)
+            m.SetProp("_Name", f"bad_{val}")
+            m.SetProp("E_tot", val)
+            mols.append(m)
+        finite_hi = _create_mol_with_energy("CCCCCO", -5.0)
+        finite_hi.SetProp("_Name", "finite_hi")
+        finite_lo = _create_mol_with_energy("CCCCCCO", -25.0)
+        finite_lo.SetProp("_Name", "finite_lo")
+
+        result = filter_conformers(
+            [mols[0], finite_hi, mols[1], finite_lo, mols[2]], rmsd_threshold=0.3
+        )
+
+        assert [m.GetProp("_Name") for m in result.kept] == [
+            "finite_lo",
+            "finite_hi",
+            "bad_nan",
+            "bad_-inf",
+            "bad_inf",
+        ]

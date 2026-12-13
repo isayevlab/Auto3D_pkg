@@ -11,6 +11,7 @@ ignored typo -- the behavior the CLI already had, now on every entry point
 including the Python API.
 """
 
+import math
 import operator
 import warnings
 from dataclasses import dataclass
@@ -358,6 +359,27 @@ _DEPRECATED_OPTION_ALIASES: dict[str, str] = {
 }
 
 
+def _parse_single_gpu_idx(item: Any) -> int:
+    """Parse and validate a single non-negative integer GPU index."""
+    if isinstance(item, bool):
+        raise ValueError(f"gpu_idx must be a non-negative integer, got {item!r}")
+    if isinstance(item, int):
+        idx = item
+    elif isinstance(item, str):
+        text = item.strip()
+        if not text:
+            raise ValueError(f"gpu_idx must be a non-negative integer, got {item!r}")
+        try:
+            idx = int(text)
+        except ValueError as exc:
+            raise ValueError(f"gpu_idx must be a non-negative integer, got {item!r}") from exc
+    else:
+        raise ValueError(f"gpu_idx must be a non-negative integer, got {item!r}")
+    if idx < 0:
+        raise ValueError(f"gpu_idx must be >= 0, got {idx}")
+    return idx
+
+
 class Auto3DOptions(BaseModel):
     """Configuration options for Auto3D conformer generation.
 
@@ -378,7 +400,7 @@ class Auto3DOptions(BaseModel):
     #: would re-check unrelated fields on a half-populated object.
     model_config = ConfigDict(extra="forbid", validate_assignment=False)
 
-    def __init__(self, **data: Any) -> None:
+    def __init__(self, /, **data: Any) -> None:
         """Construct, reporting a bad value as ``ConfigurationError``.
 
         Pydantic's own type checking runs *before* the model validator below, so
@@ -558,8 +580,8 @@ class Auto3DOptions(BaseModel):
 
     Both entry points that take an ``Auto3DOptions`` -- ``main()`` and
     ``smiles2mols`` -- apply the same rule to it: the value is multiplied by
-    ``memory`` when you set it, otherwise by the *free* GPU memory (or total RAM
-    on CPU), and the product is clamped at 16,384. So the default 1024 means
+    ``memory`` when you set it, otherwise by the *free* GPU memory (or available
+    RAM clamped by cgroup limit on CPU), and the product is clamped at 16,384. So the default 1024 means
     1024 atoms per batch on a 1 GB card and 16,384 from 16 GB upward -- an 80 GB
     card gets the same 16,384 as a 16 GB one. Both entry points read this
     field the same way, as a per-gigabyte multiplier, rather than one
@@ -598,21 +620,50 @@ class Auto3DOptions(BaseModel):
         """
         return str(v) if isinstance(v, PurePath) else v
 
+    @field_validator("job_name")
+    @classmethod
+    def _validate_job_name(cls, v: str) -> str:
+        """Validate ``job_name`` is empty or a safe single path component.
+
+        ``""`` is the default meaning an auto-timestamped directory name. Path
+        separators (``/``, ``\\``), ``..`` traversal components, and NUL or
+        control characters are forbidden so ``job_name`` cannot escape the
+        input directory or create malformed paths.
+        """
+        if v == "":
+            return v
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            raise ValueError(f"job_name must not contain NUL or control characters, got {v!r}")
+        if any(part == ".." for part in v.replace("\\", "/").split("/")):
+            raise ValueError(f"job_name must not contain '..' path traversal components, got {v!r}")
+        if "/" in v or "\\" in v:
+            raise ValueError(
+                f"job_name must not contain path separators ('/' or '\\\\'), got {v!r}"
+            )
+        return v
+
     @field_validator("gpu_idx", mode="before")
     @classmethod
     def _parse_gpu_idx(cls, v: Any) -> Any:
-        """Accept ``0``, ``"0"``, ``"0,1"`` or ``[0, 1]``.
+        """Accept ``0``, ``"0"``, ``"0,1"`` or ``[0, 1]`` (all non-negative).
 
         A YAML scalar and a ``--gpu-idx``
         argument both arrive as text, and the comma form is the documented way
         to name several devices, so the parsing has to live on the class both
-        entry points build.
+        entry points build. Rejects booleans, empty lists, non-integer values,
+        and negative device indices.
         """
+        if isinstance(v, bool):
+            raise ValueError(f"gpu_idx must be a non-negative integer, got {v!r}")
         if isinstance(v, str):
-            return [int(x.strip()) for x in v.split(",")] if "," in v else int(v)
+            if "," in v:
+                return [_parse_single_gpu_idx(x) for x in v.split(",")]
+            return _parse_single_gpu_idx(v)
         if isinstance(v, list):
-            return [int(x) for x in v]
-        return v
+            if not v:
+                raise ValueError("gpu_idx list must not be empty")
+            return [_parse_single_gpu_idx(x) for x in v]
+        return _parse_single_gpu_idx(v)
 
     @field_validator(*sorted(SENTINEL_FIELDS), mode="before")
     @classmethod
@@ -697,7 +748,7 @@ class Auto3DOptions(BaseModel):
         """
         return [(k, getattr(self, k)) for k in type(self).model_fields]
 
-    def replace(self, **changes: Any) -> "Auto3DOptions":
+    def replace(self, /, **changes: Any) -> "Auto3DOptions":
         """A **validated** copy of this config with ``changes`` applied.
 
         The replacement for ``dataclasses.replace(config, ...)``, and not a
@@ -766,18 +817,11 @@ class OptimizationConfig:
     This dataclass encapsulates all parameters related to the FIRE optimizer
     and convergence criteria, replacing the previous untyped dict approach.
 
-    ``patience`` and ``fire_constants`` are the two fields this dataclass
-    validates itself:
-    ``__post_init__`` raises :class:`~Auto3D.foundation.exceptions.ConfigurationError`
-    for ``patience < 1``, the same bound ``FIELD_BOUNDS`` applies on the
-    ``Auto3DOptions`` path, and for a ``fire_constants`` name that no
-    constant set answers to. Every other field is trusted as given -- this
-    class has no pydantic validation layer of its own, unlike
-    ``Auto3DOptions`` -- but ``patience < 1`` would otherwise silently drop
-    every converged structure as "oscillating" on the optimizer's very first
-    step, with no error and no converged output, so it is checked here too
-    rather than only on the one entry point (``Auto3DOptions``) that happens
-    to route through pydantic.
+    ``__post_init__`` validates ``opt_steps >= 1``, finite
+    ``convergence_threshold > 0``, ``patience >= 1``, ``batchsize_atoms >= 1``
+    (rejecting ``bool`` for all numeric fields), and ``fire_constants`` against
+    :data:`~Auto3D.foundation.constants.FIRE_CONSTANT_SETS`, raising
+    :class:`~Auto3D.foundation.exceptions.ConfigurationError` on violation.
 
     Example:
         >>> config = OptimizationConfig(opt_steps=1000, convergence_threshold=0.005)
@@ -816,18 +860,30 @@ class OptimizationConfig:
     # nothing.
 
     def __post_init__(self) -> None:
-        """Reject ``patience < 1`` and an unknown ``fire_constants`` name.
+        """Validate numeric optimization bounds, types, and ``fire_constants``.
 
-        ``batch_opt.optimization_engine`` drops a structure as "oscillating"
-        once its non-improving-step count reaches ``patience``
-        (``osc_count >= patience``); at ``patience=0`` that is true from the
-        very first step, so every structure is dropped before the optimizer
-        does any useful work and the run reports no converged output -- with
-        no error naming why. Checked here rather than left to that silent
-        outcome.
+        ``opt_steps`` keeps a floor of ``>= 1`` here (rather than the CLI/API
+        ``Auto3DOptions`` floor of 10) because direct callers and single-step
+        convergence checks legitimately construct ``OptimizationConfig(opt_steps=1)``.
         """
-        if self.patience < 1:
-            raise ConfigurationError(f"patience must be >= 1, got {self.patience!r}")
+        for field_name in ("opt_steps", "patience", "batchsize_atoms"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigurationError(f"{field_name} must be an integer >= 1, got {value!r}")
+            if value < 1:
+                raise ConfigurationError(f"{field_name} must be >= 1, got {value!r}")
+        if isinstance(self.convergence_threshold, bool) or not isinstance(
+            self.convergence_threshold, (int, float)
+        ):
+            raise ConfigurationError(
+                "convergence_threshold must be a finite number > 0, "
+                f"got {self.convergence_threshold!r}"
+            )
+        if not math.isfinite(self.convergence_threshold) or self.convergence_threshold <= 0:
+            raise ConfigurationError(
+                "convergence_threshold must be a finite number > 0, "
+                f"got {self.convergence_threshold!r}"
+            )
         # Checked here rather than at the `FIRE_CONSTANT_SETS[name]` lookup in
         # `n_steps`: an unknown name would otherwise surface as a KeyError
         # inside an optimizer worker, after the spawn boundary, naming no

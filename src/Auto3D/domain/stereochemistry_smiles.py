@@ -240,6 +240,9 @@ def amend_configuration(smis: str) -> dict[str, list[str]]:
         value = dct[key]
         smi = value[0]
         mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            logger.warning(f"Skipping stereo amendment for {key}: failed to parse {smi!r}")
+            continue
         num_centers = CalcNumAtomStereoCenters(mol)
         num_configurations = 2**num_centers
         num = len(value) / num_configurations
@@ -251,16 +254,19 @@ def amend_configuration(smis: str) -> dict[str, list[str]]:
                     if no_enantiomer(val, value):
                         new_val = create_enantiomer(val)
                         new_value.append(new_val)
-                value += new_value
+                # Build a fresh list instead of mutating `value` (which aliases
+                # `dct[key]`) in place, so a failed completeness check rolls back
+                # cleanly without corrupting the original entries.
+                candidate = [*value, *new_value]
 
                 # Validate enumeration completeness
-                new_num = len(value) / num_configurations
+                new_num = len(candidate) / num_configurations
                 if not check_value(new_num):
                     raise ValueError(
                         f"Stereo enumeration incomplete for {key}: "
                         f"expected power of 2, got {new_num}"
                     )
-                dct[key] = value
+                dct[key] = candidate
             except (ValueError, KeyError, IndexError) as e:
                 # ValueError: from create_enantiomer or enumeration validation
                 # KeyError: from stereo_info dictionary access

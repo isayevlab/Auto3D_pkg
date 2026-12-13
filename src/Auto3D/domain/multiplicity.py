@@ -20,7 +20,7 @@ logger = get_logger(__name__)
 
 __all__ = ["resolve_multiplicity", "electron_count", "drawn_closed_shell_but_open_shell"]
 
-_OPEN_SHELL_DRAWN_CLOSED = ("O=O",)
+_OPEN_SHELL_DRAWN_CLOSED = ("O=O", "S=S", "O=S")
 # Canonicalized once at import, not once per call: the predicate below is asked
 # about every record of a bucket until the optimizer's notice has fired, and
 # rebuilding this set each time parsed and canonicalized the same SMILES again
@@ -57,16 +57,13 @@ def drawn_closed_shell_but_open_shell(mol: Chem.Mol) -> bool:
 def electron_count(mol: Chem.Mol) -> int:
     """Total electron count: sum of atomic numbers minus the formal charge.
 
-    Sums over ``Chem.AddHs(mol)`` rather than ``mol`` directly: a mol built
-    without explicit hydrogens (e.g. straight from ``MolFromSmiles``, no
-    ``AddHs`` call) stores them only as an implicit-H count on each heavy
-    atom, not as their own ``Atom`` objects, so summing ``GetAtomicNum()``
-    over ``mol.GetAtoms()`` would silently skip every implicit hydrogen and
-    undercount electrons. ``Chem.AddHs`` returns a new mol (the input is not
-    mutated) and is idempotent when hydrogens are already explicit, so this
-    is correct either way.
+    Accounts for both explicit hydrogens present as graph atoms and non-graph
+    hydrogens stored as implicit/explicit-H counts on heavy atoms (matching
+    ``Chem.AddHs(mol)`` without allocating a copy of the molecule).
     """
-    return sum(a.GetAtomicNum() for a in Chem.AddHs(mol).GetAtoms()) - rdmolops.GetFormalCharge(mol)
+    return sum(
+        a.GetAtomicNum() + a.GetNumImplicitHs() + a.GetNumExplicitHs() for a in mol.GetAtoms()
+    ) - rdmolops.GetFormalCharge(mol)
 
 
 def resolve_multiplicity(mol: Chem.Mol, *, warn_open_shell: bool = True) -> int:
@@ -75,11 +72,13 @@ def resolve_multiplicity(mol: Chem.Mol, *, warn_open_shell: bool = True) -> int:
     The thermochemistry reads it as IdealGasThermo's electronic-degeneracy
     term; the optimizer and the single-point paths hand it to the model.
 
-    ``warn_open_shell=False`` silences the three open-shell warnings (the
-    high-spin assumption, the parity check on a derived value, the closed-shell
-    drawing of an open-shell species), for a caller that resolves every
-    conformer record of a run and reports once itself; the invalid-property
-    warning always fires because it names a defect in that record.
+    ``warn_open_shell=False`` silences the two routine open-shell advisories
+    (the high-spin assumption and the closed-shell drawing notice for known
+    triplet diatomics like ``O=O``/``S=S``/``O=S``), for a caller that resolves
+    every conformer record of a run and reports once itself; both the
+    invalid-property warning and the derived-multiplicity electron-count parity
+    check ALWAYS fire because they name a physical defect in that record (e.g.
+    an odd-electron species such as ``ClO2`` drawn as closed-shell singlet).
 
     Resolving a record also CLEARS an invalid 'multiplicity' property from it,
     a side effect both callers now share. The optimizer clears the invalid
@@ -182,40 +181,30 @@ def resolve_multiplicity(mol: Chem.Mol, *, warn_open_shell: bool = True) -> int:
                 return value
     n_radical = sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms())
     multiplicity = n_radical + 1
-    # The derived value gets the same parity check the supplied one gets.
-    # Both the bounds and parity checks above sit inside the `HasProp` branch, so
-    # a multiplicity Auto3D derived itself was returned unchecked -- and 2S+1
-    # requires odd multiplicity for an even-electron species and even for an
-    # odd-electron one, which the radical count can violate when the drawing is
-    # wrong (a valence-satisfied structure hiding an open shell). Getting it wrong
-    # is worth at least RT ln((m+1)/m) in T*S_elec -- 0.41 kcal/mol at 298 K
-    # for a doublet taken for a singlet.
+    # The derived value ALWAYS gets the same electron-count parity check the
+    # supplied one gets -- never gated on `warn_open_shell`, because a parity
+    # mismatch (e.g. odd-electron ClO2 drawn closed-shell as `[O-][Cl+]=O` with
+    # 33 electrons and derived multiplicity 1) is a physical impossibility in
+    # the record, not a routine high-spin advisory.
     #
     # Warn-only, and deliberately so: unlike the supplied-value branch, there is
     # no further fallback to take -- this IS the fallback. Silently substituting a
     # parity-consistent guess would replace a wrong number the user can see with a
     # wrong number they cannot.
-    #
-    # The electron count is computed inside the guard, not above it: it feeds
-    # only this warning here (the supplied-value branch above has its own
-    # call), and `electron_count` copies the molecule through `AddHs`, which a
-    # caller resolving every conformer record of a run quietly should not pay
-    # for a message it has silenced.
-    if warn_open_shell:
-        n_electrons = electron_count(mol)
-        if multiplicity % 2 == n_electrons % 2:
-            logger.warning(
-                "Molecule %s: the multiplicity derived from its radical-electron "
-                "count (%d) has a parity inconsistent with a %d-electron species "
-                "(2S+1 requires odd multiplicity for an even-electron species, even "
-                "for an odd-electron one). The drawing may hide an open shell. Set "
-                "the 'multiplicity' property explicitly; the electronic entropy term "
-                "is otherwise wrong by at least RT ln((m+1)/m) in T*S, "
-                "0.41 kcal/mol at 298 K for a doublet taken for a singlet.",
-                record_name(mol),
-                multiplicity,
-                n_electrons,
-            )
+    n_electrons = electron_count(mol)
+    if multiplicity % 2 == n_electrons % 2:
+        logger.warning(
+            "Molecule %s: the multiplicity derived from its radical-electron "
+            "count (%d) has a parity inconsistent with a %d-electron species "
+            "(2S+1 requires odd multiplicity for an even-electron species, even "
+            "for an odd-electron one). The drawing may hide an open shell. Set "
+            "the 'multiplicity' property explicitly; the electronic entropy term "
+            "is otherwise wrong by at least RT ln((m+1)/m) in T*S, "
+            "0.41 kcal/mol at 298 K for a doublet taken for a singlet.",
+            record_name(mol),
+            multiplicity,
+            n_electrons,
+        )
     if n_radical > 0:
         if warn_open_shell:
             logger.warning(

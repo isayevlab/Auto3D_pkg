@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -33,7 +34,42 @@ from Auto3D.foundation.constants import (
     MODEL_ANI2X,
     MODEL_ANI2XT,
 )
-from Auto3D.foundation.exceptions import ConfigurationError, ModelLoadError
+from Auto3D.foundation.exceptions import ConfigurationError, DependencyError, ModelLoadError
+
+
+@dataclass(frozen=True)
+class EngineSpec:
+    """Classified ``optimizing_engine`` value.
+
+    Attributes:
+        kind: ``"ani"`` for built-in ANI engines (``ANI2x``/``ANI2xt``),
+            ``"aimnet"`` for ``AIMNET`` or an aimnet registry name/alias, or
+            ``"custom_path"`` for a user-supplied local model file.
+        canonical: Canonical identifier -- ``"ANI2x"``/``"ANI2xt"`` for ANI,
+            the resolved aimnet registry model key for AIMNet2, or the path
+            unchanged for a custom NNP file.
+    """
+
+    kind: Literal["ani", "aimnet", "custom_path"]
+    canonical: str
+
+
+def is_explicit_local_path(name: str) -> bool:
+    """True if ``name`` is syntactically an explicit filesystem path."""
+    if not name:
+        return False
+    if os.sep in name or (os.altsep is not None and os.altsep in name):
+        return True
+    if name.startswith(("./", "../")):
+        return True
+    return Path(name).is_absolute()
+
+
+def _is_offline_mode(offline: bool = False) -> bool:
+    """True when offline mode is requested explicitly or via ``AUTO3D_OFFLINE``."""
+    if offline:
+        return True
+    return os.environ.get("AUTO3D_OFFLINE", "").strip().lower() in ("1", "true", "yes")
 
 
 def _model_cache_dir() -> str:
@@ -138,67 +174,24 @@ def _cached_model_is_valid(cfg: dict[str, Any], cache_dir: str) -> bool:
     return digest.hexdigest() == expected
 
 
-def resolve_engine_name(name: str) -> str:
-    """Resolve an ``optimizing_engine`` value to a concrete model identifier.
-
-    Args:
-        name: An engine name: ``ANI2x``, ``ANI2xt``, ``AIMNET``, an aimnet
-            registry name or alias, or a path to a custom NNP file. The three
-            named engines (``ANI2x``, ``ANI2xt``, ``AIMNET``) are matched
-            case-insensitively -- ``ani2x``, ``ANI2X``, ``ani2xt``, and
-            ``aimnet`` are all accepted, matching ``ModelFactory.create``'s
-            own ``name.upper()`` comparison (``model_factory.py``). Registry
-            names/aliases are folded to lowercase before the registry lookup,
-            since ``resolve_registry_model_name`` does a plain, unfolded dict
-            lookup and the registry's own keys/aliases are lowercase-only
-            (e.g. ``aimnet2``, ``aimnet2-2025``); a custom NNP path is passed
-            through with its case untouched, since filesystem paths are
-            case-sensitive on most platforms.
-
-    Returns:
-        The canonical name for the named engines (``ANI2x``/``ANI2xt``), the
-        path unchanged for a custom NNP file, or the resolved registry model
-        name for an aimnet name or alias.
-
-    Raises:
-        ConfigurationError: If the name is none of those. The message lists
-            the aimnet aliases, because a typo like ``aimnet2-2025x`` is the
-            case this exists to catch and "not found in the registry" alone
-            does not tell the user what they may write instead.
-        DependencyError: The name needs the aimnet registry (``AIMNET`` or a
-            registry name/alias) but the ``aimnet`` package is not installed.
-    """
-    name_upper = name.upper()
-
-    # Named engines are resolved by identity FIRST, before any filesystem
-    # check -- mirroring ModelFactory.create's deliberate order
-    # (model_factory.py:109-116): a file that happens to share a reserved
-    # engine's name in the working directory must never hijack that name into
-    # being treated as a custom NNP path. "AIMNET" is included here for the
-    # same reason, even though it is not one of ModelFactory's two built-in
-    # ANI adapters -- it is still a reserved literal, and the aimnet registry
-    # branch below must not silently degrade into "whatever file happens to
-    # be named AIMNET".
-    if name_upper == MODEL_ANI2X.upper():
-        return MODEL_ANI2X
-    if name_upper == MODEL_ANI2XT.upper():
-        return MODEL_ANI2XT
-    is_aimnet_literal = name_upper == MODEL_AIMNET
-
-    if not is_aimnet_literal and Path(name).exists():
-        return name
-
-    require_aimnet()
-    candidate = DEFAULT_AIMNET_MODEL if is_aimnet_literal else name.lower()
-
+def _resolve_aimnet_spec(name: str, candidate: str, *, allow_cwd_file: bool) -> EngineSpec:
+    """Resolve ``candidate`` in the aimnet registry; fall back to a CWD file only if allowed."""
     registry = _load_registry()
     if registry is not None:
         resolved = _resolve_locally(candidate, registry)
         if resolved is not None:
-            return resolved
+            return EngineSpec("aimnet", resolved)
+        if allow_cwd_file and Path(name).is_file():
+            return EngineSpec("custom_path", name)
         aliases = sorted(registry["aliases"])
+        dir_hint = (
+            " (a directory with this name exists in the current working directory; "
+            "pass a model file path instead)"
+            if name and Path(name).is_dir()
+            else ""
+        )
         raise ConfigurationError(
-            f"Unknown optimizing_engine {name!r}. Use {MODEL_ANI2X!r}, "
+            f"Unknown optimizing_engine {name!r}{dir_hint}. Use {MODEL_ANI2X!r}, "
             f"{MODEL_ANI2XT!r}, {MODEL_AIMNET!r}, a path to a custom NNP file, "
             f"or an aimnet registry name. Registry aliases: {', '.join(aliases)}."
         )
@@ -211,17 +204,113 @@ def resolve_engine_name(name: str) -> str:
     )
 
     try:
-        return resolve_registry_model_name(candidate)
+        resolved = resolve_registry_model_name(candidate)
     except ValueError as exc:
+        if allow_cwd_file and Path(name).is_file():
+            return EngineSpec("custom_path", name)
         aliases = sorted(load_model_registry().get("aliases", {}))
         raise ConfigurationError(
             f"Unknown optimizing_engine {name!r}. Use {MODEL_ANI2X!r}, "
             f"{MODEL_ANI2XT!r}, {MODEL_AIMNET!r}, a path to a custom NNP file, "
             f"or an aimnet registry name. Registry aliases: {', '.join(aliases)}."
         ) from exc
+    return EngineSpec("aimnet", resolved)
 
 
-def preflight_model(engine: str) -> None:
+def classify_engine(name: str) -> EngineSpec:
+    """Classify an ``optimizing_engine`` value without CWD pickle hijacking.
+
+    Resolution order:
+    1. Explicit filesystem paths (containing a path separator, starting with
+       ``./`` or ``../``, or absolute): must be an existing regular file
+       (``Path(name).is_file()``), never a directory; missing paths or
+       directories raise :class:`ConfigurationError`.
+    2. Built-in ANI names (``ANI2x``, ``ANI2xt``, matched case-insensitively).
+    3. The ``AIMNET`` literal (case-insensitive), resolved through the aimnet
+       registry.
+    4. AIMNet registry names and aliases (case-insensitively via
+       ``name.lower()``), checked BEFORE the current working directory so a
+       same-named file in CWD can never hijack a registry name into custom-NNP
+       deserialization.
+    5. Existing regular file in the current working directory
+       (``Path(name).is_file()``, never ``.exists()`` which matches directories).
+    6. Otherwise raises :class:`ConfigurationError`.
+
+    Args:
+        name: An engine name, aimnet registry name/alias, or custom NNP path.
+
+    Returns:
+        :class:`EngineSpec` with ``kind`` and ``canonical`` identifier.
+
+    Raises:
+        ConfigurationError: If ``name`` is not a recognized engine or valid file.
+        DependencyError: If ``name`` requires ``aimnet`` and it is not installed.
+    """
+    if is_explicit_local_path(name):
+        path = Path(name)
+        if path.is_file():
+            return EngineSpec("custom_path", name)
+        if path.is_dir():
+            raise ConfigurationError(
+                f"Custom optimizing_engine path {name!r} is a directory, not a model file. "
+                "Provide a path to a TorchScript or PyTorch custom NNP file."
+            )
+        raise ConfigurationError(
+            f"Custom optimizing_engine file {name!r} was not found. Provide an existing "
+            f"custom NNP file path, or use {MODEL_ANI2X!r}, {MODEL_ANI2XT!r}, "
+            f"{MODEL_AIMNET!r}, or an aimnet registry name."
+        )
+
+    name_upper = name.upper()
+
+    if name_upper == MODEL_ANI2X.upper():
+        return EngineSpec("ani", MODEL_ANI2X)
+    if name_upper == MODEL_ANI2XT.upper():
+        return EngineSpec("ani", MODEL_ANI2XT)
+
+    if name_upper == MODEL_AIMNET:
+        require_aimnet()
+        return _resolve_aimnet_spec(name, DEFAULT_AIMNET_MODEL, allow_cwd_file=False)
+
+    # Check the aimnet registry BEFORE touching the local filesystem so a file
+    # in CWD named after a registry alias/key (e.g. ``aimnet2``, ``aimnet2-2025``,
+    # ``aimnet2-wb97m-d3_0``) cannot hijack resolution into CustomModelAdapter.
+    # If aimnet is not installed, reserve the ``aimnet`` prefix (re-raising
+    # DependencyError) while still allowing unrelated local filenames like
+    # ``my_custom_model.pt``.
+    try:
+        require_aimnet()
+    except DependencyError:
+        if not name.lower().startswith("aimnet") and Path(name).is_file():
+            return EngineSpec("custom_path", name)
+        raise
+
+    return _resolve_aimnet_spec(name, name.lower(), allow_cwd_file=True)
+
+
+def resolve_engine_name(name: str) -> str:
+    """Resolve an ``optimizing_engine`` value to a concrete model identifier.
+
+    Backed by :func:`classify_engine`; returns its ``canonical`` identifier.
+
+    Args:
+        name: An engine name: ``ANI2x``, ``ANI2xt``, ``AIMNET``, an aimnet
+            registry name or alias, or a path to a custom NNP file.
+
+    Returns:
+        The canonical name for the named engines (``ANI2x``/``ANI2xt``), the
+        path unchanged for a custom NNP file, or the resolved registry model
+        name for an aimnet name or alias.
+
+    Raises:
+        ConfigurationError: If the name is none of those.
+        DependencyError: The name needs the aimnet registry (``AIMNET`` or a
+            registry name/alias) but the ``aimnet`` package is not installed.
+    """
+    return classify_engine(name).canonical
+
+
+def preflight_model(engine: str, offline: bool = False) -> None:
     """Resolve the engine name and verify the model is obtainable, before any fork.
 
     The three failure modes this function exists to catch -- a cold cache
@@ -236,93 +325,92 @@ def preflight_model(engine: str) -> None:
     local file hash (``_cached_model_is_valid``), so a warm cache never
     imports ``aimnet.calculators``; that import, and this function's call
     into it, happen only on a cold cache or a mismatch.
-    Inside a worker each of these instead surfaces at model construction,
-    before any chunk is processed, which stops that worker; the run's exit
-    code is then decided by output reconciliation and reported as "no 3D
-    structure converged" rather than naming any of them -- this function's
-    job is to catch them here instead, in the parent, before any worker is
-    forked.
+
+    When offline mode is active (``offline=True`` or ``AUTO3D_OFFLINE`` set to
+    ``1``/``true``/``yes``), a cache miss or invalid cached artifact fails
+    immediately with :class:`ModelLoadError` naming the cache directory without
+    attempting any network call.
 
     ANI2x, ANI2xt, and custom NNP paths are not aimnet registry models, so
-    there is no cache/download/checksum step to preflight for them: ANI2xt's
-    weights are bundled in the package; ANI2x's torchani dependency and a
-    custom NNP path's loadability are already checked by ``check_input``
-    (pipeline/input_checks.py), which always runs first. This function is a
-    no-op for those engines.
-
-    Only the failure modes below are translated. Anything else -- a corrupt
-    checkpoint's own load error, a custom NNP raising some unrelated exception,
-    an out-of-memory error -- is deliberately left to propagate unchanged:
-    guessing a label for an error this function cannot positively identify
-    would be worse than the plain traceback.
-
-    Not caught by this: a file that downloads and checksums correctly but that
-    torch cannot actually load (a truncated write that still happens to match
-    a stale checksum, an incompatible pickle protocol, etc.). That failure
-    mode only surfaces once a worker actually loads the checkpoint. Accepted
-    here because a cold cache/network failure and a checksum mismatch are
-    both about obtaining the file, not about what is inside it.
+    this function is a no-op for those engines. Classification goes through
+    :func:`classify_engine`, so a file or directory in the current working
+    directory matching a registry key can never bypass preflight.
 
     Args:
         engine: The configured ``optimizing_engine`` value.
+        offline: If True (or ``AUTO3D_OFFLINE`` is truthy), refuse to attempt
+            any network download when the cached artifact is missing or invalid.
 
     Raises:
         ConfigurationError: The engine name is not recognized.
         DependencyError: The name needs the aimnet registry (``AIMNET`` or a
             registry name/alias) but the ``aimnet`` package is not installed.
-        ModelLoadError: The model could not be obtained -- a network failure
-            while downloading it, a checksum mismatch on the cached file, or
-            a cache directory that cannot be read or written.
+        ModelLoadError: The model could not be obtained -- offline mode with a
+            cold/invalid cache, a network failure while downloading it, a
+            checksum mismatch on the cached or downloaded file, or a cache
+            directory that cannot be read or written.
     """
-    resolved = resolve_engine_name(engine)
-
-    if resolved in (MODEL_ANI2X, MODEL_ANI2XT) or Path(resolved).exists():
+    spec = classify_engine(engine)
+    if spec.kind != "aimnet":
         return
+    resolved = spec.canonical
+
+    # Resolved as a plain string before any fallible call, and reused in every
+    # handler below -- never call the real get_cache_dir() from inside a
+    # handler (see _model_cache_dir's docstring for why that double-faults).
+    cache_dir = _model_cache_dir()
 
     # Warm cache: the artifact is on disk with the digest the registry
     # expects, so there is nothing aimnet's own path would do except import
     # the calculator stack to find that out. Cold cache, a mismatch or
-    # an unreadable directory fall through to aimnet, which downloads, repairs
-    # or raises, and the handlers below translate what it raises.
+    # an unreadable directory fall through to offline refusal or aimnet.
     registry = _load_registry()
-    if registry is not None:
-        cfg = registry["models"].get(resolved)
-        if isinstance(cfg, dict) and _cached_model_is_valid(cfg, _model_cache_dir()):
-            return
+    cfg = registry["models"].get(resolved) if registry is not None else None
+    if isinstance(cfg, dict) and _cached_model_is_valid(cfg, cache_dir):
+        return
+
+    if _is_offline_mode(offline):
+        expected_file = cfg.get("file") if isinstance(cfg, dict) else None
+        file_hint = f" (expected file {expected_file!r})" if isinstance(expected_file, str) else ""
+        raise ModelLoadError(
+            f"Offline mode is enabled (AUTO3D_OFFLINE) and no valid cached model "
+            f"was found for optimizing_engine={engine!r} ({resolved!r}){file_hint} "
+            f"in cache directory {cache_dir!r} (override with AIMNET_CACHE_DIR). "
+            "Pre-populate the cache directory with a verified model file or "
+            "disable offline mode to allow downloading."
+        )
 
     # Deferred: only needed on this call path, and keeps the module's other
     # (pure, offline) functions importable without pulling in the model stack.
-    # `requests` is declared directly in pyproject.toml, but deferring the
-    # import here still matters on its own: `resolve_engine_name` is a pure
-    # offline dict read that config validation calls on every run, and it
-    # must not require a network library to be importable.
-    # `import Auto3D.foundation.utils` does not reach this module's call
-    # sites today, so no circularity constraint governs where this import
-    # lives.
     import requests
 
-    # Deliberately redundant defense-in-depth: resolve_engine_name (above) already
-    # calls require_aimnet() before any aimnet import on every current path, so
-    # this call is a no-op today. It exists so this import site stays
-    # self-guarding if a future refactor stops routing through resolve_engine_name
-    # first.
+    # Deliberately redundant defense-in-depth: classify_engine (above) already
+    # calls require_aimnet() before returning kind="aimnet", so this call is a
+    # no-op today.
     require_aimnet()
 
     from aimnet.calculators.model_registry import get_registry_model_path
 
-    # Resolved as a plain string before the try, and reused in every handler
-    # below -- never call the real get_cache_dir() from inside a handler (see
-    # _model_cache_dir's docstring for why that double-faults).
-    cache_dir = _model_cache_dir()
-
     try:
         get_registry_model_path(resolved)
     except ValueError as exc:
-        # aimnet's own cache-validation raises a plain ValueError for a
-        # checksum mismatch (model_registry._validate_sha256); anything else
-        # shaped like a ValueError is not ours to explain.
-        if "checksum" not in str(exc).lower():
+        # aimnet's own cache/download validation raises a plain ValueError for
+        # a checksum mismatch (model_registry._validate_sha256 /
+        # _download_asset_atomic); anything else shaped like a ValueError is
+        # not ours to explain.
+        exc_msg = str(exc)
+        if "checksum" not in exc_msg.lower():
             raise
+
+        if "http://" in exc_msg.lower() or "https://" in exc_msg.lower():
+            raise ModelLoadError(
+                f"The downloaded model artifact for optimizing_engine={engine!r} failed "
+                f"a checksum integrity check: {exc}. This indicates a corrupted download, "
+                "transient network/proxy error, or tampered response (MITM) rather than a "
+                "stale local cache file -- retry the download, check network/proxy "
+                f"settings, or pre-populate the cache directory ({cache_dir!r}; override "
+                "with AIMNET_CACHE_DIR) from a trusted machine."
+            ) from exc
 
         raise ModelLoadError(
             f"The cached model file for optimizing_engine={engine!r} failed a "

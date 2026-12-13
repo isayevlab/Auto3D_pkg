@@ -31,7 +31,7 @@ Installation Issues
    .. code:: console
 
       pip uninstall Auto3D
-      pip install Auto3D
+      pip install "Auto3D>=3.0"
 
 "No module named 'torch'"
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -47,8 +47,8 @@ Installation Issues
       # CPU only
       pip install torch
 
-      # With CUDA
-      pip install torch --index-url https://download.pytorch.org/whl/cu118
+      # With CUDA (PyTorch >= 2.8)
+      pip install torch --index-url https://download.pytorch.org/whl/cu128
 
 2. Check version compatibility (requires PyTorch >= 2.8):
 
@@ -86,18 +86,21 @@ CUDA Out of Memory
 
 **Solutions**:
 
-1. Reduce batch size:
+1. Reduce the scaled batch size. On ``main()`` / ``auto3d run``,
+   ``batchsize_atoms`` is multiplied by available memory (or ``memory``) and
+   clamped at **16,384 atoms** (``_MAX_SCALED_BATCHSIZE_ATOMS``). On a 32–80 GB
+   GPU, halving ``batchsize_atoms`` from ``1024`` to ``512`` still hits the
+   16,384-atom cap, so lower ``batchsize_atoms`` below ``16384 / free_GB`` or
+   also pass a smaller ``memory`` budget (only ``ASE.geometry.opt_geometry``
+   takes ``batchsize_atoms`` as an absolute atom count):
 
    .. code:: python
 
       config = Auto3DOptions(
           path="input.smi",
           k=1,
-          # Halved from the 1024 default. On this path the value is a
-          # per-gigabyte budget, not an absolute cap: ChunkManager scales
-          # it by available memory (up to 16x). Only
-          # ASE.geometry.opt_geometry takes it as an absolute count.
-          batchsize_atoms=512,
+          memory=8,             # Pin scaling budget (GB)
+          batchsize_atoms=512,  # 8 * 512 = 4,096 atoms (below the 16,384 cap)
       )
 
 2. Try a lighter model. ``ANI2xt`` is a single small network over 7 elements;
@@ -150,7 +153,7 @@ CUDA Out of Memory
    .. code:: console
 
       pip uninstall torch
-      pip install torch --index-url https://download.pytorch.org/whl/cu118
+      pip install torch --index-url https://download.pytorch.org/whl/cu128
 
 "GPU index N is invalid"
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -458,7 +461,7 @@ Command Not Found
 
    .. code:: console
 
-      pip install --force-reinstall Auto3D
+      pip install --force-reinstall "Auto3D>=3.0"
 
 4. Check Python environment:
 

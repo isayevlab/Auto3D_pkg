@@ -30,7 +30,7 @@ from Auto3D.engines.models.policy import (
     has_dummy_atoms,
     requires_aimnet,
 )
-from Auto3D.engines.models.preflight import resolve_engine_name
+from Auto3D.engines.models.preflight import classify_engine, resolve_engine_name
 from Auto3D.foundation.config import require_selector
 from Auto3D.foundation.exceptions import (
     ConfigurationError,
@@ -104,7 +104,26 @@ def check_input(args: Any) -> None:
                 dependency_name="openeye",
             )
 
-    if args.optimizing_engine in ("ANI2x", "ANI2xt"):
+    enumerate_tautomer = bool(getattr(args, "enumerate_tautomer", False))
+    tauto_engine = getattr(args, "tauto_engine", None)
+    if enumerate_tautomer and isinstance(tauto_engine, str) and tauto_engine.lower() == "oechem":
+        try:
+            from openeye import oechem  # noqa: F401
+        except ImportError:
+            raise DependencyError(
+                "OEChem is used as tautomer engine, but openeye toolkits are not installed.",
+                dependency_name="openeye",
+            )
+        if "OE_LICENSE" not in os.environ:
+            raise DependencyError(
+                "OEChem is used as the tautomer engine, but OE_LICENSE is not detected. "
+                "Please use rdkit.",
+                dependency_name="openeye",
+            )
+
+    engine_spec = classify_engine(args.optimizing_engine)
+
+    if engine_spec.kind == "ani":
         # ANI2xt needs torchani too -- its AEV computer is built from
         # torchani.AEVComputer (engines/models/ani2xt.py), it just does not
         # need torchani's pretrained ensemble weights the way ANI2x does.
@@ -114,22 +133,21 @@ def check_input(args: Any) -> None:
         # and the run's exit code is then decided by output reconciliation
         # -- so it ends as a convergence failure (OptimizationError, exit 7)
         # rather than a dependency error (exit 3).
-        # args.optimizing_engine is already canonicalized (ENGINE_CANONICAL_CASE,
-        # applied upstream) by the time it reaches here, so this exact-match
-        # is safe against case variants like "ani2xt".
         try:
             import torchani  # noqa: F401
         except ImportError:
             raise DependencyError(
-                f"{args.optimizing_engine} is used as optimizing engine, "
+                f"{engine_spec.canonical} is used as optimizing engine, "
                 "but TorchANI is not installed.",
                 dependency_name="torchani",
             )
 
-    if Path(args.optimizing_engine).exists():
+    if engine_spec.kind == "custom_path":
         # Validate that a custom NNP path loads (TorchScript archive or eager
         # nn.Module); shared load contract -- see Auto3D.engines.models.loading.
-        # Reached only when the engine really is a path on disk.
+        # Reached only when classify_engine determined the engine really is a
+        # custom local model path, so CWD files named AIMNET, ANI2x, ANI2xt, or
+        # aimnet2-* never trigger load_custom_nnp.
         try:
             load_custom_nnp(args.optimizing_engine, torch.device("cpu"))
         except ModelLoadError as e:
@@ -170,10 +188,9 @@ def check_input(args: Any) -> None:
             "\tOptimizing engine options: AIMNET (or an aimnet registry name like "
             "aimnet2-2025), or your own NNP."
         )
-        optimizing_engine = args.optimizing_engine
-        if optimizing_engine in {"ANI2x", "ANI2xt"}:
+        if engine_spec.kind == "ani":
             raise ConfigurationError(
-                f"{optimizing_engine} does not cover: {only_aimnet_smiles}. A "
+                f"{engine_spec.canonical} does not cover: {only_aimnet_smiles}. A "
                 "molecule requires AIMNET or your own NNP if it has an element "
                 "outside the ANI training set, a nonzero net charge, or "
                 "unpaired (radical) electrons.",
@@ -522,21 +539,22 @@ def check_valid_configuration(options: Auto3DOptions) -> list[str]:
     check_gpu_requested(use_gpu)
 
     # Checked the same way as the GPU-availability guard just above --
-    # raised immediately, not folded into `errors` -- so an out-of-range
-    # --gpu-idx exits 4 (GPUError) on every entry point instead of 2
-    # (ConfigurationError) on this one. Wording copies
-    # get_device's own out-of-range GPUError (model_factory.py) exactly, for
-    # the same upper-bound check (get_device also rejects a negative index,
-    # which this function has never checked and still does not -- out of
-    # scope here), and the two sites share its hint_key
-    # ("gpu_index_out_of_range") rather than a literal hint, so
-    # cli.errors.get_error_hint's table is the one place that sentence is
-    # spelled: the two must read as the same error on the two entry points,
-    # not as two different ones that happen to share an exit code.
+    # raised immediately, not folded into `errors` -- so an invalid or
+    # out-of-range --gpu-idx exits 4 (GPUError) on every entry point instead of
+    # 2 (ConfigurationError) on this one. Wording copies get_device's own
+    # GPUError (model_factory.py) for the same `0 <= idx < device_count` check
+    # (and also rejects empty lists / booleans / non-integers, matching
+    # config.py), sharing hint_key="gpu_index_out_of_range" so
+    # cli.errors.get_error_hint's table is the single source for the flag hint.
     if use_gpu:
         device_count = torch.cuda.device_count()
+        if isinstance(gpu_idx, bool):
+            raise GPUError(
+                f"GPU index {gpu_idx!r} is invalid: expected a non-negative integer.",
+                hint_key="gpu_index_out_of_range",
+            )
         if isinstance(gpu_idx, int):
-            if gpu_idx >= device_count:
+            if not 0 <= gpu_idx < device_count:
                 raise GPUError(
                     f"GPU index {gpu_idx} is invalid: {device_count} CUDA "
                     f"device(s) visible, so valid indices are "
@@ -544,14 +562,35 @@ def check_valid_configuration(options: Auto3DOptions) -> list[str]:
                     hint_key="gpu_index_out_of_range",
                 )
         elif isinstance(gpu_idx, list):
+            if not gpu_idx:
+                raise GPUError(
+                    "GPU index list must not be empty when use_gpu=True.",
+                    hint_key="gpu_index_out_of_range",
+                )
             for idx in gpu_idx:
-                if idx >= device_count:
+                if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < device_count:
                     raise GPUError(
                         f"GPU index {idx} is invalid: {device_count} CUDA "
                         f"device(s) visible, so valid indices are "
                         f"0-{device_count - 1}.",
                         hint_key="gpu_index_out_of_range",
                     )
+        else:
+            raise GPUError(
+                f"GPU index {gpu_idx!r} is invalid: expected a non-negative integer "
+                "or list of integers.",
+                hint_key="gpu_index_out_of_range",
+            )
+    else:
+        if isinstance(gpu_idx, list):
+            if not gpu_idx:
+                errors.append("gpu_idx list must not be empty.")
+            elif any(
+                isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 for idx in gpu_idx
+            ):
+                errors.append(f"gpu_idx must contain non-negative integers, got {gpu_idx!r}.")
+        elif isinstance(gpu_idx, bool) or not isinstance(gpu_idx, int) or gpu_idx < 0:
+            errors.append(f"gpu_idx must be a non-negative integer, got {gpu_idx!r}.")
 
     # Resolve rather than prefix-match: `aimnet2-2025x` starts with "aimnet2",
     # so a prefix-match here would wrongly pass an unregistered name through,

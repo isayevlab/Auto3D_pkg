@@ -5,15 +5,17 @@ from __future__ import annotations
 import importlib
 
 from rich.console import Group
+from rich.markup import escape as escape_markup
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from Auto3D.engines.models.policy import ANI_ELEMENTS, check_gpu_requested
+from Auto3D.engines.models.preflight import preflight_model, resolve_engine_name
 from Auto3D.engines.models.species import format_elements
 from Auto3D.foundation.exceptions import ConfigurationError, NumericalError
-from Auto3D.presentation.cli.console import console
+from Auto3D.presentation.cli.console import console, error_console
 from Auto3D.presentation.cli.errors import handle_error
 
 #: What ANI2x and ANI2xt accept, quoted from the gate that enforces it rather
@@ -44,9 +46,12 @@ def check_dependency_status(name: str) -> tuple[bool, str]:
         # a broken driver or a version mismatch. `auto3d models list` exists to
         # report status, so letting that propagate would kill the one command a
         # user runs to find out what is wrong.
-        return False, f"[red]Import failed: {type(exc).__name__}[/red]"
+        return False, f"[red]Import failed: {escape_markup(type(exc).__name__)}[/red]"
     version = getattr(module, "__version__", None)
-    return True, f"[green]v{version}[/green]" if version else "[green]Available[/green]"
+    return (
+        True,
+        f"[green]v{escape_markup(str(version))}[/green]" if version else "[green]Available[/green]",
+    )
 
 
 def execute_models_list() -> None:
@@ -57,12 +62,16 @@ def execute_models_list() -> None:
     table.add_column("Accuracy", justify="center")
     table.add_column("Status")
 
-    # AIMNET (alias for the aimnet2 registry default) - auto-downloaded on first use
+    # AIMNet2 engines require the optional `aimnet` package; when installed,
+    # registry weights are auto-downloaded on first use into ~/.cache/aimnet.
+    aimnet_avail, aimnet_dep_status = check_dependency_status("aimnet")
+    aimnet_status = "[cyan]Auto-download[/cyan]" if aimnet_avail else aimnet_dep_status
+
     table.add_row(
         "AIMNET",
         "1",
         "[green]★★★★★[/green]",
-        "[cyan]Auto-download[/cyan]",
+        aimnet_status,
     )
 
     # ANI2x - requires torchani
@@ -82,25 +91,25 @@ def execute_models_list() -> None:
         ani_status,
     )
 
-    # AIMNet2 registry families - auto-downloaded on first use
+    # AIMNet2 registry families - auto-downloaded on first use when aimnet is installed
     table.add_section()
     table.add_row(
         "aimnet2-2025",
         "1",
         "[green]★★★★★[/green]",
-        "[cyan]Auto-download[/cyan]",
+        aimnet_status,
     )
     table.add_row(
         "aimnet2-nse",
         "1",
         "[green]★★★★★[/green]",
-        "[cyan]Auto-download[/cyan]",
+        aimnet_status,
     )
     table.add_row(
         "aimnet2-pd",
         "1",
         "[green]★★★★★[/green]",
-        "[cyan]Auto-download[/cyan]",
+        aimnet_status,
     )
 
     console.print(table)
@@ -152,15 +161,22 @@ ENGINE_INFO = {
     },
     "AIMNET2-NSE": {
         "name": "aimnet2-nse",
-        "description": "AIMNet2 model trained with open-shell chemistry. Auto3D evaluates all models at default multiplicity (singlet).",
+        "description": (
+            "AIMNet2 open-shell neural network potential (NSE). Auto3D forwards "
+            "each molecule's spin multiplicity (from the SDF 'multiplicity' property "
+            "or RDKit radical electrons) across optimization, SPE, and thermochemistry."
+        ),
         "elements": "H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I",
         "speed": "Single model (not benchmarked here)",
-        "accuracy": "Trained on open-shell species but Auto3D does not yet expose spin-state control",
+        "accuracy": "Best for radicals and open-shell organic / main-group chemistry",
         "reference": "https://github.com/isayevlab/aimnetcentral",
         "notes": [
             "Registry model: downloaded on first use into ~/.cache/aimnet",
-            "Model supports open-shell chemistry but Auto3D currently evaluates at default (singlet) multiplicity",
-            "Spin-state control is not yet available through the Auto3D API",
+            "Supports open-shell species (radicals, triplets, etc.); Auto3D resolves "
+            "each record's spin multiplicity from its 'multiplicity' property or "
+            "radical-electron count and forwards it to the model",
+            "Set an explicit 'multiplicity' SDF property for diradicals or closed-shell-"
+            "drawn open-shell ground states (such as triplet O=O)",
         ],
     },
     "AIMNET2-PD": {
@@ -272,7 +288,7 @@ def execute_models_info(engine: str, verbose: int = 0) -> None:
     console.print(
         Panel(
             Group(header, notes),
-            title=f"[cyan]{engine_upper}[/cyan]",
+            title=f"[cyan]{escape_markup(engine_upper)}[/cyan]",
             border_style="blue",
         )
     )
@@ -296,6 +312,11 @@ def execute_models_test(engine: str, gpu: bool = True, gpu_idx: int = 0, verbose
 
         from Auto3D.engines.model_factory import create_model, get_device
 
+        # Validate the engine name / custom model path up front so typos and
+        # missing local files exit 2 (ConfigurationError) instead of failing
+        # inside torch.jit.load as a generic error.
+        resolve_engine_name(engine)
+
         # `energy`/`optimize`/`thermo` get this for free: their API functions
         # run it as the second step of the shared prologue
         # (Auto3D.entry._run_setup.prepare_single_file_run) before doing any
@@ -305,7 +326,8 @@ def execute_models_test(engine: str, gpu: bool = True, gpu_idx: int = 0, verbose
         # same way as the other entry points.
         check_gpu_requested(gpu)
         device = get_device(gpu_idx, use_gpu=gpu)
-        with console.status(f"[bold]Loading {engine} on {device}..."):
+        with error_console.status(f"[bold]Loading {escape_markup(engine)} on {device}..."):
+            preflight_model(engine)
             t0 = time.time()
             adapter = create_model(engine, device)
             # A single methane molecule (H, C only -> supported by every engine).
@@ -338,7 +360,7 @@ def execute_models_test(engine: str, gpu: bool = True, gpu_idx: int = 0, verbose
                 f"{engine} produced non-finite energy/forces on the test molecule."
             )
 
-        e_ev = float(energy.reshape(-1)[0])
+        e_ev = float(energy.detach().reshape(-1)[0])
         print_success(
             f"{engine} is working on {device} "
             f"(methane E = {e_ev:.4f} eV, {elapsed:.1f}s incl. load)."

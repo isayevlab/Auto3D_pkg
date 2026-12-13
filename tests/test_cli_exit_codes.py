@@ -709,12 +709,14 @@ def test_exit_5_non_finite_model_output(monkeypatch):
     # AdapterModuleMixin supplies the ModelAdapter members this stub does not
     # care about; `models test` asks the adapter for the species convention now
     # instead of resolving it from the engine name separately (audit C4).
+    import Auto3D.presentation.cli.commands.models as models_cmd
     from tests.helpers_adapter import AdapterModuleMixin
 
     class _NanAdapter(AdapterModuleMixin):
         def forward(self, coords, species, charges):
             return torch.tensor([float("nan")]), torch.zeros(1, 5, 3)
 
+    monkeypatch.setattr(models_cmd, "preflight_model", lambda *a, **k: None)
     monkeypatch.setattr(
         Auto3D.engines.model_factory, "get_device", lambda *a, **k: torch.device("cpu")
     )
@@ -900,6 +902,7 @@ def test_exit_130_ctrl_c_reports_how_far_the_run_got(tmp_path, monkeypatch):
     only by one that read the live display.
     """
     import Auto3D.entry.auto3D as a3d
+    from Auto3D.presentation.cli.console import error_console
     from Auto3D.presentation.cli.errors import EXIT_INTERRUPTED
 
     smi = tmp_path / "mols.smi"
@@ -912,6 +915,7 @@ def test_exit_130_ctrl_c_reports_how_far_the_run_got(tmp_path, monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(a3d, "main", interrupted_main)
+    monkeypatch.setattr(error_console, "_force_terminal", True)
 
     # ANI2xt short-circuits engine resolution (once --engine is merged; the
     # base configuration's default engine is not resolved), so this test never

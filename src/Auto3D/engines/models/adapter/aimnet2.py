@@ -42,15 +42,12 @@ class AIMNet2Adapter(BaseModelAdapter):
     then scatters forces back into the padded (B, N, 3) layout (padded slots
     receive zero force).
 
-    Defines no ``energy`` override: ``forward`` returns float64 energies
-    whatever it was fed -- an UPCAST, so there is no silent precision loss to
-    guard against. The hazard the other backends' ``_model_inputs`` float32
-    casts would create for ``energy`` -- an fp64 request answered in fp32
-    with no error -- does not arise for AIMNet2, whose energy is an fp64
-    upcast, and whole-graph fp64 through AIMNet2 would be false precision
-    regardless. Its own ``_energy_graph`` returns ``forward``'s first output
-    (hence the calculator's ``forces=True`` path), which is the route the
-    calculator guarantees stays connected to ``coord`` in the autograd graph.
+    Defines no ``energy`` override: ``_energy_graph`` calls the calculator with
+    ``forces=False`` and returns float64 energies -- skipping the wasted
+    backward pass on single-point energies when ``coords.requires_grad`` is
+    False, while keeping the full energy (including external D3/Coulomb)
+    connected to ``coords`` in the autograd graph when ``coords.requires_grad``
+    is True.
     """
 
     # No `duplicate_energy_tol` here: :class:`BaseModelAdapter` carries the
@@ -295,6 +292,41 @@ class AIMNet2Adapter(BaseModelAdapter):
             "autograd and never needs the upcast. Use analytic_hessian instead."
         )
 
+    def _prepare_batch(
+        self,
+        coords: torch.Tensor,
+        species: torch.Tensor,
+        charges: torch.Tensor,
+        atom_mask: torch.Tensor | None,
+        mults: torch.Tensor | None,
+    ) -> tuple[dict, torch.Tensor, int, int]:
+        """Validate ``atom_mask``, flatten real atoms, and attach spin multiplicity."""
+        if atom_mask is None and species.shape[0] > 1 and bool((species == self.species_pad).any()):
+            raise ValueError(
+                "AIMNet2Adapter needs atom_mask for a padded batch: a slot equal "
+                "to species_pad (0) is either padding or a dummy atom, and this "
+                "adapter cannot tell which without the mask pad_from_mols "
+                "returns. An unpadded batch may omit it."
+            )
+        b, n = species.shape[0], species.shape[1]
+        if atom_mask is None:
+            mask = torch.ones((b, n), dtype=torch.bool, device=species.device)
+        else:
+            mask = atom_mask.to(device=species.device, dtype=torch.bool)
+        coord_flat = coords[mask]  # (M, 3)
+        numbers_flat = species[mask]  # (M,)
+        mol_idx = torch.arange(b, device=species.device).unsqueeze(1).expand(b, n)[mask]  # (M,)
+        data = self._with_spin(
+            {
+                "coord": coord_flat,
+                "numbers": numbers_flat,
+                "charge": charges.to(coord_flat.dtype),
+                "mol_idx": mol_idx,
+            },
+            mults,
+        )
+        return data, mask, b, n
+
     def forward(
         self,
         coords: torch.Tensor,
@@ -375,34 +407,8 @@ class AIMNet2Adapter(BaseModelAdapter):
         exactly zero force and stayed frozen for the whole optimization. That
         is the collision class ``padding.pad_from_mols`` documents.
         """
-        if atom_mask is None and species.shape[0] > 1 and bool((species == self.species_pad).any()):
-            raise ValueError(
-                "AIMNet2Adapter needs atom_mask for a padded batch: a slot equal "
-                "to species_pad (0) is either padding or a dummy atom, and this "
-                "adapter cannot tell which without the mask pad_from_mols "
-                "returns. An unpadded batch may omit it."
-            )
-        b, n = species.shape[0], species.shape[1]
-        if atom_mask is None:
-            mask = torch.ones((b, n), dtype=torch.bool, device=species.device)
-        else:
-            mask = atom_mask.to(device=species.device, dtype=torch.bool)
-        coord_flat = coords[mask]  # (M, 3)
-        numbers_flat = species[mask]  # (M,)
-        mol_idx = torch.arange(b, device=species.device).unsqueeze(1).expand(b, n)[mask]  # (M,)
-
-        result = self._run_calculator(
-            self._with_spin(
-                {
-                    "coord": coord_flat,
-                    "numbers": numbers_flat,
-                    "charge": charges.to(coord_flat.dtype),
-                    "mol_idx": mol_idx,
-                },
-                mults,
-            ),
-            forces=True,
-        )
+        data, mask, b, n = self._prepare_batch(coords, species, charges, atom_mask, mults)
+        result = self._run_calculator(data, forces=True)
         energy = result["energy"].reshape(-1).to(torch.double)  # (B,)
         forces_flat = result["forces"].reshape(-1, 3)  # (M, 3)
 
@@ -419,22 +425,21 @@ class AIMNet2Adapter(BaseModelAdapter):
         atom_mask: torch.Tensor | None = None,
         mults: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """``forward``'s first output: the only way to reach AIMNet2's energy.
+        """Compute energies only via ``_run_calculator(..., forces=False)``.
 
-        This does not recurse: ``forward`` above is self-contained (it never
-        calls ``_energy_graph``), so this one-line hook is how this adapter
-        keeps ``energy`` working -- ``BaseModelAdapter.__init_subclass__``
-        only requires overriding ``forward`` or ``_energy_graph``, but
-        ``BaseModelAdapter.energy`` unconditionally calls
-        ``self._energy_graph``, whose base body raises
-        ``NotImplementedError``. An adapter that overrides ``forward``
-        wholesale, as this one does, still needs ``_energy_graph`` for
-        ``energy`` to work, so it has to state it directly. The energy it
-        returns is an fp64 upcast (see the class docstring), not a
-        dtype-preserving pass-through.
+        Shares ``_prepare_batch`` with :meth:`forward` (same ``atom_mask``
+        validation, real-atom flattening, and spin handling), but asks the
+        calculator for ``forces=False`` so:
 
-        ``mults`` goes straight on to ``forward``, which is what gives
-        ``energy`` -- and so the autograd Hessian path and the single-point
-        energy -- the same spin state the optimizer's forces were computed at.
+        * single-point energy calls (``calc_spe`` / ``energy_batched``, where
+          ``coords.requires_grad`` is False) skip the wasted backward pass;
+        * differentiable callers passing ``coords.requires_grad=True`` receive
+          an energy tensor connected to ``coords`` in the autograd graph
+          (including external D3 and Coulomb contributions), unlike
+          ``forces=True`` whose internal ``autograd.grad(..., create_graph=False)``
+          consumed and freed the graph.
         """
-        return self.forward(coords, species, charges, atom_mask, mults=mults)[0]
+        data, _mask, _b, _n = self._prepare_batch(coords, species, charges, atom_mask, mults)
+        result = self._run_calculator(data, forces=False)
+        energy: torch.Tensor = result["energy"].reshape(-1).to(torch.double)  # (B,)
+        return energy

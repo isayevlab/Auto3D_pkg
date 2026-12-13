@@ -245,6 +245,88 @@ def embed_params(
     return params
 
 
+#: Conformers per incremental ``EmbedMultipleConfs`` batch when ``n_conformers``
+#: exceeds this threshold. Small requests (<= 100) still execute as a single
+#: RDKit call identical to prior behavior; larger budgets (e.g. 500-1000) embed
+#: in deterministic chunks with ``clearConfs=False`` after the first chunk so
+#: that hitting ``EMBED_TIMEOUT_S`` preserves conformers already produced by
+#: completed batches rather than discarding 100% of them.
+EMBED_BATCH_SIZE = 100
+
+
+def _embed_attempt(
+    mol: Chem.Mol,
+    *,
+    n_conformers: int,
+    n_threads: int,
+    prune_rms_thresh: float,
+    timeout_s: int,
+    started: float,
+    use_random_coords: bool,
+) -> None:
+    """Run one ETKDG attempt (default or random initial coords) within ``timeout_s``.
+
+    For ``n_conformers <= EMBED_BATCH_SIZE``, issues a single
+    ``AllChem.EmbedMultipleConfs`` call identical to the non-batched path.
+    For larger budgets, embeds incrementally in deterministic chunks of
+    ``EMBED_BATCH_SIZE`` using deterministic seeds derived from
+    ``CONFORMER_RANDOM_SEED`` and ``clearConfs=False`` after the first chunk so
+    completed batches survive a later timeout.
+    """
+    remaining_confs = n_conformers
+    batch_idx = 0
+    while remaining_confs > 0:
+        batch_size = min(remaining_confs, EMBED_BATCH_SIZE)
+        if batch_idx == 0:
+            batch_timeout = timeout_s
+        else:
+            remaining_s = timeout_s - (time.monotonic() - started)
+            if remaining_s < 1:
+                logger.warning(
+                    "ETKDG embedding reached its %d s budget after %d conformer(s) "
+                    "across %d batch(es); keeping completed conformers.",
+                    timeout_s,
+                    mol.GetNumConformers(),
+                    batch_idx,
+                )
+                break
+            batch_timeout = min(timeout_s, math.ceil(remaining_s))
+
+        params = embed_params(
+            n_threads=n_threads, prune_rms_thresh=prune_rms_thresh, timeout_s=batch_timeout
+        )
+        if batch_idx > 0:
+            params.clearConfs = False
+            params.randomSeed = CONFORMER_RANDOM_SEED + batch_idx
+        if use_random_coords:
+            params.useRandomCoords = True
+
+        ids = AllChem.EmbedMultipleConfs(mol, numConfs=batch_size, params=params)
+        # RDKit signals an EmbedParameters.timeout trip by returning [-1] while
+        # leaving previously added conformers (under clearConfs=False) intact
+        # and adding none from the timed-out call.
+        timed_out = any(cid < 0 for cid in ids)
+        if timed_out:
+            if mol.GetNumConformers() > 0:
+                logger.warning(
+                    "ETKDG batch %d timed out within %d s budget; keeping %d "
+                    "conformer(s) from earlier batch(es).",
+                    batch_idx,
+                    timeout_s,
+                    mol.GetNumConformers(),
+                )
+            break
+
+        # If the very first batch produced zero conformers at all, do not burn
+        # remaining batches under the same starting-coordinate strategy; let the
+        # caller decide whether to retry with random initial coordinates.
+        if batch_idx == 0 and mol.GetNumConformers() == 0:
+            break
+
+        remaining_confs -= batch_size
+        batch_idx += 1
+
+
 def embed_with_retry(
     mol: Chem.Mol,
     *,
@@ -273,13 +355,25 @@ def embed_with_retry(
     default, against the ~67 s one impossible stereoisomer measured serially on
     the benchmark set -- the number the cap exists to bound, and
     spent twice on exactly the species that triggers the retry.
+
+    Always inspects ``mol.GetNumConformers()`` rather than ``len(ids)``: when
+    RDKit's ``params.timeout`` trips, ``EmbedMultipleConfs`` returns ``[-1]``
+    (length 1) while leaving zero conformers on ``mol``. Large requests
+    (``n_conformers > EMBED_BATCH_SIZE``) embed incrementally in deterministic
+    chunks so a late timeout keeps conformers from earlier batches instead of
+    losing 100% of them.
     """
-    params = embed_params(
-        n_threads=n_threads, prune_rms_thresh=prune_rms_thresh, timeout_s=timeout_s
-    )
     started = time.monotonic()
-    ids = AllChem.EmbedMultipleConfs(mol, numConfs=n_conformers, params=params)
-    if len(ids) == 0:
+    _embed_attempt(
+        mol,
+        n_conformers=n_conformers,
+        n_threads=n_threads,
+        prune_rms_thresh=prune_rms_thresh,
+        timeout_s=timeout_s,
+        started=started,
+        use_random_coords=False,
+    )
+    if mol.GetNumConformers() == 0:
         remaining = timeout_s - (time.monotonic() - started)
         if remaining < 1:
             logger.debug(
@@ -294,15 +388,17 @@ def embed_with_retry(
             "coordinates and the %d s the first attempt left.",
             math.ceil(remaining),
         )
-        # Guarded like the assignment in `embed_params`, and for the same RDKit:
-        # `params.timeout = ...` on a Boost.Python object without that attribute
-        # raises rather than creating it. On such an RDKit neither attempt was
-        # capped in the first place, so there is no budget to hand on.
-        if hasattr(params, "timeout"):
-            params.timeout = math.ceil(remaining)
-        params.useRandomCoords = True
-        ids = AllChem.EmbedMultipleConfs(mol, numConfs=n_conformers, params=params)
-    return len(ids)
+        retry_timeout = math.ceil(remaining)
+        _embed_attempt(
+            mol,
+            n_conformers=n_conformers,
+            n_threads=n_threads,
+            prune_rms_thresh=prune_rms_thresh,
+            timeout_s=retry_timeout,
+            started=time.monotonic(),
+            use_random_coords=True,
+        )
+    return mol.GetNumConformers()
 
 
 def _embed_single(

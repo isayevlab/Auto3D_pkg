@@ -56,12 +56,13 @@ On shared systems, select available GPUs:
        gpu_idx=[2, 3],
    )
 
-Or use environment variables:
+Or use environment variables (pass ``--gpu-idx`` for the remapped logical IDs
+``0,1``, since Auto3D defaults to ``--gpu-idx=0``):
 
 .. code:: console
 
    export CUDA_VISIBLE_DEVICES=2,3
-   auto3d run input.smi --k=1 --gpu
+   auto3d run input.smi --k=1 --gpu --gpu-idx="0,1"
 
 Memory Management
 -----------------
@@ -139,7 +140,7 @@ Basic SLURM Script
    #SBATCH --error=auto3d_%j.err
 
    # Load modules
-   module load cuda/11.8
+   module load cuda/12.8
    module load anaconda3
 
    # Activate environment
@@ -163,7 +164,7 @@ Multi-GPU SLURM Script
    #SBATCH --time=12:00:00
    #SBATCH --output=auto3d_%j.out
 
-   module load cuda/11.8
+   module load cuda/12.8
    module load anaconda3
    conda activate auto3d
 
@@ -184,7 +185,7 @@ Array Jobs for Multiple Files
    #SBATCH --mem=32G
    #SBATCH --time=02:00:00
 
-   module load cuda/11.8
+   module load cuda/12.8
    conda activate auto3d
 
    # Process different input files
@@ -204,7 +205,7 @@ PBS/Torque Script
    #PBS -q gpu
 
    cd $PBS_O_WORKDIR
-   module load cuda/11.8
+   module load cuda/12.8
    source activate auto3d
 
    auto3d run molecules.smi --k=5 --gpu
@@ -222,7 +223,7 @@ Enable TensorFloat-32 on Ampere+ GPUs:
    config = Auto3DOptions(
        path="input.smi",
        k=1,
-       allow_tf32=True,  # ~1.5x faster
+       allow_tf32=True,  # Enable TF32 matmul on Ampere+ GPUs
        use_gpu=True,
    )
 
@@ -280,26 +281,36 @@ in this repository, so time both if it matters.
 Optimal Batch Sizes
 ~~~~~~~~~~~~~~~~~~~
 
-Tune batch size for your GPU:
+On ``main()`` / ``auto3d run``, ``batchsize_atoms`` is a **per-GB multiplier**:
+Auto3D scales it by available memory (or ``memory``) and clamps the result at
+**16,384 atoms** (``_MAX_SCALED_BATCHSIZE_ATOMS``). The default ``1024`` already
+reaches the 16,384-atom cap on any GPU with 16 GB or more of free VRAM. Lower
+``batchsize_atoms`` (below ``16384 / free_GB``, or pair with a smaller
+``memory``) if you hit OOM on large molecules.
 
 .. list-table::
-   :widths: 25 25 50
+   :widths: 20 25 25 30
    :header-rows: 1
 
-   * - GPU Memory
-     - Recommended batchsize_atoms
+   * - Free GPU VRAM
+     - ``batchsize_atoms``
+     - Effective batch (atoms)
      - Notes
    * - 8 GB
-     - 512
+     - 512–1024
+     - 4,096–8,192
      - RTX 3070, etc.
    * - 16 GB
-     - 1024
+     - 1024 (default)
+     - 16,384 (cap)
      - RTX 3080, V100
    * - 24 GB
-     - 1536
+     - 1024 (default)
+     - 16,384 (cap)
      - RTX 3090, A5000
-   * - 40+ GB
-     - 2048
+   * - 40–80 GB
+     - 1024 (default)
+     - 16,384 (cap)
      - A100, H100
 
 Benchmarking
@@ -402,7 +413,7 @@ After parallel processing, merge outputs:
    # Merge
    writer = Chem.SDWriter("merged_output.sdf")
    for sdf_file in sorted(output_files):
-       for mol in Chem.SDMolSupplier(str(sdf_file)):
+       for mol in Chem.SDMolSupplier(str(sdf_file), removeHs=False):
            if mol is not None:
                writer.write(mol)
    writer.close()
@@ -415,11 +426,13 @@ Troubleshooting
 CUDA Out of Memory
 ~~~~~~~~~~~~~~~~~~
 
-1. Reduce batch size:
+1. Reduce the effective batch size below the 16,384-atom cap (on a 40–80 GB
+   card, ``batchsize_atoms=256`` still multiplies by free VRAM, so set both
+   ``batchsize_atoms`` and ``memory`` if needed):
 
    .. code:: python
 
-      config = Auto3DOptions(path="molecules.smi", k=1, batchsize_atoms=256)
+      config = Auto3DOptions(path="molecules.smi", k=1, memory=8, batchsize_atoms=256)
 
 2. Use fewer GPUs with more memory each
 3. Process in smaller chunks
@@ -484,16 +497,23 @@ Track GPU Usage
 Memory Profiling
 ~~~~~~~~~~~~~~~~
 
-.. code:: python
+Because ``main()`` runs GPU optimization inside spawned worker processes,
+``torch.cuda.max_memory_allocated()`` in the parent process only measures the
+parent (typically 0 MB) and will not capture worker VRAM usage. Profile peak
+GPU memory externally with ``nvidia-smi`` instead:
 
-   import torch
+.. code:: bash
 
-   # At start
-   torch.cuda.reset_peak_memory_stats()
+   # Sample GPU memory usage every second while Auto3D runs
+   nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu \
+       --format=csv -l 1 > gpu_mem.csv &
+   SMI_PID=$!
 
-   # After run
-   peak_memory = torch.cuda.max_memory_allocated() / 1e9
-   print(f"Peak GPU memory: {peak_memory:.2f} GB")
+   auto3d run molecules.smi --k=1 --gpu
+   kill "$SMI_PID"
+
+   # Inspect peak memory across samples
+   awk -F',' 'NR>1 {print $3}' gpu_mem.csv | sort -n | tail -n 5
 
 Best Practices
 --------------

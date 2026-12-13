@@ -68,14 +68,31 @@ def test_display_multi_job_aggregates():
     d.update_from_jobs(
         {
             1: {"total": 5, "converged": 2, "dropped": 1, "active": 2, "step": 30},
-            2: {"total": 3, "converged": 3, "dropped": 0, "active": 0, "step": 50},
+            2: {"total": 3, "converged": 1, "dropped": 0, "active": 2, "step": 50},
         }
     )
     assert d.total == 8
-    assert d.converged == 5
+    assert d.converged == 3
+    assert d.dropped == 1
+    assert d.active == 4
+    assert d.step == 50  # furthest along among active chunks
+
+
+def test_display_finished_job_does_not_pin_step_of_active_job():
+    """An already-finished chunk (active == 0) must not pin `step` or inflate
+    counts while another chunk is actively optimizing."""
+    d = OptimizationDisplay(0)
+    d.update_from_jobs(
+        {
+            1: {"total": 5, "converged": 2, "dropped": 1, "active": 2, "step": 30},
+            2: {"total": 3, "converged": 3, "dropped": 0, "active": 0, "step": 500},
+        }
+    )
+    assert d.total == 5
+    assert d.converged == 2
     assert d.dropped == 1
     assert d.active == 2
-    assert d.step == 50  # furthest along
+    assert d.step == 30
 
 
 def test_display_empty_jobs_is_noop():
@@ -294,6 +311,7 @@ def test_the_live_panel_goes_to_stderr_and_never_to_stdout(tmp_path, monkeypatch
     import Auto3D.entry.auto3D as a3d
     from Auto3D.foundation.results import WorkflowResult
     from Auto3D.presentation.cli.app import app
+    from Auto3D.presentation.cli.console import error_console
 
     smi = tmp_path / "mols.smi"
     smi.write_text("CCO m1\n")
@@ -307,6 +325,8 @@ def test_the_live_panel_goes_to_stderr_and_never_to_stdout(tmp_path, monkeypatch
         return WorkflowResult(str(out), failures=[])
 
     monkeypatch.setattr(a3d, "main", fake_main)
+    # Simulate an interactive stderr TTY: non-TTY batch runs disable Live.
+    monkeypatch.setattr(error_console, "_force_terminal", True)
 
     # ANI2xt, not the default AIMNET: that name short-circuits engine
     # resolution in resolve_engine_name's first branch, so nothing imports

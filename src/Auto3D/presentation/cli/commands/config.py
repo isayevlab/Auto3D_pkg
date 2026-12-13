@@ -6,8 +6,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.text import Text
 
 from Auto3D.foundation.config import require_selector
 from Auto3D.foundation.constants import (
@@ -17,6 +19,7 @@ from Auto3D.foundation.constants import (
     DEFAULT_RMSD_THRESHOLD,
 )
 from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.utils.atomic_io import atomic_write_path
 from Auto3D.presentation.cli.config_schema import load_yaml_config
 from Auto3D.presentation.cli.console import console, print_success
 from Auto3D.presentation.cli.errors import handle_error
@@ -125,8 +128,9 @@ def execute_config_init(
     branching on 2 saw one of them and not the other.
     """
     try:
-        # Don't clobber an existing config without explicit consent.
-        if output.exists() and not force:
+        # Don't clobber an existing config (including dangling symlinks)
+        # without explicit consent.
+        if (output.exists() or output.is_symlink()) and not force:
             raise ConfigurationError(
                 f"{output} already exists.",
                 # Same key check_output_overwrite's own `-o` refusal sets
@@ -152,9 +156,10 @@ def execute_config_init(
             config.update(PRESETS[preset])
 
         yaml_content = generate_commented_yaml(config)
-        output.write_text(yaml_content)
+        with atomic_write_path(output, suffix=".yaml") as tmp_path:
+            Path(tmp_path).write_text(yaml_content, encoding="utf-8")
 
-        print_success(f"Created [cyan]{output}[/cyan]")
+        print_success(Text.assemble("Created ", (str(output), "cyan")))
         console.print()
         console.print(Syntax(yaml_content, "yaml", theme="monokai", line_numbers=True))
     except Exception as e:  # noqa: BLE001 - funnel everything to the error panel
@@ -174,14 +179,19 @@ def execute_config_show(config_file: Path | None = None, verbose: int = 0) -> No
         console.print(
             Panel(
                 Syntax(content, "yaml", theme="monokai", line_numbers=True),
-                title=f"[cyan]{config_file}[/cyan]",
+                title=f"[cyan]{escape_markup(str(config_file))}[/cyan]",
             )
         )
     except Exception as e:  # noqa: BLE001 - funnel everything to the error panel
         handle_error(e, verbose=verbose)
 
 
-def execute_config_validate(config_file: Path, verbose: int = 0) -> None:
+def execute_config_validate(
+    config_file: Path,
+    verbose: int = 0,
+    *,
+    partial: bool = False,
+) -> None:
     """Validate a configuration file.
 
     The exit code must be the one ``auto3d run -c <config_file>`` would give
@@ -193,6 +203,10 @@ def execute_config_validate(config_file: Path, verbose: int = 0) -> None:
     ``auto3d run INPUT -c <file>``: every modern entry point supplies the
     input on the command line and overrides whatever ``path`` the file
     carries.
+
+    When ``partial`` is True (``--partial``/``--template``), reusable
+    settings-only YAML templates may omit both ``k`` and ``window`` and omit
+    ``optimizing_engine`` without triggering default ``AIMNET`` resolution.
     """
     try:
         # Unreachable from the CLI (Typer's `exists=True` on the argument
@@ -200,15 +214,13 @@ def execute_config_validate(config_file: Path, verbose: int = 0) -> None:
         # function is callable directly.
         _require_config_file_exists(config_file)
 
-        config = load_yaml_config(config_file)
+        config = load_yaml_config(config_file, resolve_engine=not partial)
 
-        # Conformer selection is required by every entry point, so a config
-        # missing both is invalid, not merely incomplete. A pre-flight
-        # checker that predicts success for a config the runner rejects is
-        # worse than no checker. require_selector is the one place this
-        # error is worded, shared with every other entry point; its hint
-        # reads correctly for a YAML file too.
-        require_selector(config.k, config.window)
+        # Conformer selection is required by every runnable entry point, so a
+        # full config missing both is invalid. Reusable partial/template files
+        # (--partial / --template) may supply k/window on the command line.
+        if not partial:
+            require_selector(config.k, config.window)
 
         # Say where the input comes from, so "valid" is not mistaken for
         # "complete": a settings-only file is valid for `auto3d run INPUT -c`
@@ -219,14 +231,26 @@ def execute_config_validate(config_file: Path, verbose: int = 0) -> None:
             if config.path is not None
             else "supplied on the command line (no 'path' key)"
         )
+        if config.k:
+            output_line = f"k={config.k}"
+        elif config.window:
+            output_line = f"window={config.window}"
+        else:
+            output_line = "supplied on the command line (no 'k' or 'window' key)"
+        engine_line = (
+            str(config.optimizing_engine)
+            if not partial or "optimizing_engine" in config.model_fields_set
+            else f"{config.optimizing_engine} (default; not resolved in partial mode)"
+        )
+        panel_title = "Validation Passed (partial)" if partial else "Validation Passed"
         console.print(
             Panel(
                 f"[green]Valid configuration[/green]\n\n"
-                f"Input: {input_line}\n"
-                f"Engine: {config.optimizing_engine}\n"
+                f"Input: {escape_markup(input_line)}\n"
+                f"Engine: {escape_markup(engine_line)}\n"
                 f"GPU: {'Enabled' if config.use_gpu else 'Disabled'}\n"
-                f"Output: {'k=' + str(config.k) if config.k else 'window=' + str(config.window)}",
-                title="Validation Passed",
+                f"Output: {escape_markup(output_line)}",
+                title=panel_title,
                 border_style="green",
             )
         )

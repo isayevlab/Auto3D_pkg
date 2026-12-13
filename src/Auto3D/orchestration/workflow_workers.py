@@ -18,8 +18,6 @@ from logging.handlers import QueueHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
-from send2trash import send2trash
-
 from Auto3D.domain.ranking import ConformerRanker
 from Auto3D.engines.batch_opt.batchopt import Optimizer
 from Auto3D.engines.isomers import IsomerEngineFactory
@@ -35,6 +33,7 @@ from Auto3D.foundation.exceptions import (
 )
 from Auto3D.foundation.process_lifecycle import _exit_when_parent_dies
 from Auto3D.orchestration.job_layout import (
+    cleanup_intermediates,
     create_chunk_meta_names,
     housekeeping,
     optimizer_worker_indices,
@@ -114,6 +113,7 @@ def _worker_stdout_to_stderr() -> contextlib.AbstractContextManager[object]:
 
 def _attach_run_log_handlers(
     logging_queue: Queue[LogRecord | None],
+    level: int = logging.INFO,
 ) -> list[tuple[str, logging.Handler]]:
     """Attach a run-log QueueHandler onto every tree it must reach.
 
@@ -133,10 +133,16 @@ def _attach_run_log_handlers(
     stderr. ``isinstance(h, QueueHandler)`` below still matches it, since
     it is a subclass.
 
-    Returns the ``(logger_name, handler)`` pairs newly added (never the ones
-    already present), so a caller (chiefly tests) can remove them again;
-    production callers can ignore the return value since these handlers live
-    for the worker process's lifetime.
+    Args:
+        logging_queue: Queue shared with ``logger_process``.
+        level: Minimum log level for the attached trees (``logging.DEBUG``
+            when ``verbose=True``, ``logging.INFO`` otherwise).
+
+    Returns:
+        The ``(logger_name, handler)`` pairs newly added (never the ones
+        already present), so a caller (chiefly tests) can remove them again;
+        production callers can ignore the return value since these handlers
+        live for the worker process's lifetime.
     """
     added: list[tuple[str, logging.Handler]] = []
     for logger_name in _RUN_LOG_LOGGER_NAMES:
@@ -145,10 +151,11 @@ def _attach_run_log_handlers(
             isinstance(h, QueueHandler) and h.queue is logging_queue for h in tree_logger.handlers
         )
         if already_attached:
+            tree_logger.setLevel(level)
             continue
         handler = _DropOnFullQueueHandler(logging_queue)
         tree_logger.addHandler(handler)
-        tree_logger.setLevel(logging.INFO)
+        tree_logger.setLevel(level)
         added.append((logger_name, handler))
     return added
 
@@ -202,8 +209,9 @@ def isomer_wrapper(
         _exit_when_parent_dies()
 
         # prepare logging
+        log_level = logging.DEBUG if args.verbose else logging.INFO
         logger = logging.getLogger("auto3d")
-        _attach_run_log_handlers(logging_queue)
+        _attach_run_log_handlers(logging_queue, level=log_level)
 
         tautomer_processor = TautomerProcessor(args)
 
@@ -217,41 +225,56 @@ def isomer_wrapper(
 
         try:
             for i, path_dir in enumerate(chunk_info):
-                logger.info(f"\n\nIsomer generation for job{i + 1}")
-                path, dir = path_dir
-                meta = create_chunk_meta_names(path, dir)
+                # Isolate each chunk (matching optim_rank_wrapper): a single
+                # bad chunk must not abort isomer generation for all remaining
+                # chunks, while systematic configuration-class errors still
+                # stop the worker immediately.
+                try:
+                    logger.info(f"\n\nIsomer generation for job{i + 1}")
+                    path, dir = path_dir
+                    meta = create_chunk_meta_names(path, dir)
 
-                # Tautomer enumeration (if enabled)
-                path = tautomer_processor.process(path, meta["output_taut"])
+                    # Tautomer enumeration (if enabled)
+                    path = tautomer_processor.process(path, meta["output_taut"])
 
-                smiles_enumerated = meta["smiles_enumerated"]
-                smiles_reduced = meta["smiles_reduced"]
-                smiles_hashed = meta["smiles_hashed"]
-                enumerated_sdf = meta["enumerated_sdf"]
-                isomer_program = args.isomer_engine
-                # Isomer enumeration step using factory
-                engine = IsomerEngineFactory.create(
-                    engine_type=isomer_program,
-                    input_path=path,
-                    output_path=enumerated_sdf,
-                    smiles_enumerated=smiles_enumerated,
-                    smiles_reduced=smiles_reduced,
-                    smiles_hashed=smiles_hashed,
-                    job_dir=dir,
-                    **isomer_engine_kwargs(args),
-                )
-                engine.run()
-
-                queue.put((enumerated_sdf, path, dir, i + 1))
+                    smiles_enumerated = meta["smiles_enumerated"]
+                    smiles_reduced = meta["smiles_reduced"]
+                    smiles_hashed = meta["smiles_hashed"]
+                    enumerated_sdf = meta["enumerated_sdf"]
+                    isomer_program = args.isomer_engine
+                    # Isomer enumeration step using factory
+                    engine = IsomerEngineFactory.create(
+                        engine_type=isomer_program,
+                        input_path=path,
+                        output_path=enumerated_sdf,
+                        smiles_enumerated=smiles_enumerated,
+                        smiles_reduced=smiles_reduced,
+                        smiles_hashed=smiles_hashed,
+                        job_dir=dir,
+                        **isomer_engine_kwargs(args),
+                    )
+                    engine.run()
+                except (ConfigurationError, DependencyError, GPUError, FileFormatError):
+                    logger.exception(
+                        f"job{i + 1} failed during isomer generation with a "
+                        "configuration-class error; it would fail the same way "
+                        "on every chunk, so this worker stops."
+                    )
+                    raise
+                except Exception:
+                    logger.exception(
+                        f"job{i + 1} failed during isomer generation; "
+                        "skipping this chunk and continuing with the rest."
+                    )
+                    continue
+                else:
+                    queue.put((enumerated_sdf, path, dir, i + 1))
         except KeyboardInterrupt:
             # Ctrl-C reached this worker directly (process-group SIGINT). Exit
             # quietly with the conventional code instead of printing a
             # traceback per worker. The `finally` below still runs, so
             # every optimizer is still woken.
             raise SystemExit(130)
-        except Exception:
-            logger.exception("Isomer generation failed; signaling optimizers to stop.")
-            raise
         finally:
             # Always wake every optimizer, even on failure, so none blocks forever.
             #
@@ -299,8 +322,9 @@ def optim_rank_wrapper(
         check_gpu_requested(args.use_gpu)
 
         # prepare logging
+        log_level = logging.DEBUG if args.verbose else logging.INFO
         logger = logging.getLogger("auto3d")
-        _attach_run_log_handlers(logging_queue)
+        _attach_run_log_handlers(logging_queue, level=log_level)
 
         try:
             # Built ONCE per worker, before the first chunk is taken off the
@@ -426,19 +450,17 @@ def optim_rank_wrapper(
                     rank_engine.run()
 
                     # Housekeeping
-                    housekeeping_folder = meta["housekeeping_folder"]
-                    os.mkdir(housekeeping_folder)
-                    housekeeping(dir, housekeeping_folder, output)
-                    # Compress verbose folder
-                    housekeeping_folder_gz = housekeeping_folder + ".tar.gz"
-                    with tarfile.open(housekeeping_folder_gz, "w:gz") as tar:
-                        tar.add(housekeeping_folder, arcname=Path(housekeeping_folder).name)
-                    shutil.rmtree(housekeeping_folder)
-                    if not args.verbose:
-                        try:  # Clusters does not support send2trash
-                            send2trash(housekeeping_folder_gz)
-                        except OSError:
-                            os.remove(housekeeping_folder_gz)
+                    if args.verbose:
+                        housekeeping_folder = meta["housekeeping_folder"]
+                        os.mkdir(housekeeping_folder)
+                        housekeeping(dir, housekeeping_folder, output)
+                        # Compress verbose folder
+                        housekeeping_folder_gz = housekeeping_folder + ".tar.gz"
+                        with tarfile.open(housekeeping_folder_gz, "w:gz") as tar:
+                            tar.add(housekeeping_folder, arcname=Path(housekeeping_folder).name)
+                        shutil.rmtree(housekeeping_folder)
+                    else:
+                        cleanup_intermediates(dir, output)
                 except (ConfigurationError, DependencyError, GPUError, FileFormatError):
                     # A configuration-class error (wrong engine/option,
                     # missing dependency, GPU, input format) would fail
@@ -470,12 +492,26 @@ def optim_rank_wrapper(
             raise SystemExit(130)
 
 
-def logger_process(queue: Queue[LogRecord | None], logging_path: str) -> None:
+class _SkipFileOnlyFilter(logging.Filter):
+    """Filter out parent-originated records already written to parent stderr."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not getattr(record, "_auto3d_file_only", False)
+
+
+def logger_process(
+    queue: Queue[LogRecord | None],
+    logging_path: str,
+    level: int = logging.INFO,
+) -> None:
     """A child process for logging all information from other processes.
 
     Everything the workers log arrives here, and this is the only place that
-    decides where it goes. WARNING and above additionally go to stderr; INFO and
-    DEBUG stay in the run log, which is where the step-by-step narrative belongs.
+    decides where it goes. WARNING and above from workers additionally go to
+    stderr (records marked ``_auto3d_file_only`` by the parent process's
+    run-log handler are written only to the file so parent stderr lines are
+    never duplicated); INFO and DEBUG stay in the run log, which is where the
+    step-by-step narrative belongs.
 
     Why the stderr handler exists: a worker's ``logger`` reaches this process
     through a ``QueueHandler`` and nothing else, so with a file as the only
@@ -498,11 +534,14 @@ def logger_process(queue: Queue[LogRecord | None], logging_path: str) -> None:
     # waiting on an orphaned logging queue.
     _exit_when_parent_dies()
     logger = logging.getLogger("auto3d")
-    logger.addHandler(logging.FileHandler(logging_path))
+    file_handler = logging.FileHandler(logging_path)
+    file_handler.setLevel(level)
+    logger.addHandler(file_handler)
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setLevel(logging.WARNING)
+    stderr_handler.addFilter(_SkipFileOnlyFilter())
     logger.addHandler(stderr_handler)
-    logger.setLevel(logging.INFO)
+    logger.setLevel(level)
     try:
         while True:
             message = queue.get()
@@ -516,3 +555,8 @@ def logger_process(queue: Queue[LogRecord | None], logging_path: str) -> None:
         # run's diagnostics readable was itself printing
         # "Process SpawnProcess-N: Traceback ..." across them.
         raise SystemExit(130)
+    finally:
+        logger.removeHandler(file_handler)
+        file_handler.close()
+        logger.removeHandler(stderr_handler)
+        stderr_handler.close()

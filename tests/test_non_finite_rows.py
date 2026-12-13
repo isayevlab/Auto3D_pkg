@@ -148,3 +148,139 @@ def test_optimizing_run_writes_non_finite_row_not_converged(tmp_path):
     assert mols["water"].GetProp(OPTIMIZATION_FAILED_PROP) == "non_finite_energy"
     assert not mols["water"].HasProp("E_tot")
     assert not mols["water"].HasProp("fmax")
+
+
+def test_post_step_non_finite_in_final_recompute_is_flagged_with_nan_fmax():
+    """NNP-3: A row that goes non-finite ONLY during _recompute_final_energy_and_fmax
+    must be marked non_finite=True, converged_mask=False, energy=nan, fmax=nan (NOT 0.0)."""
+    call_count = {"n": 0}
+
+    def _fail_only_on_recompute(coords, species, charges):
+        call_count["n"] += 1
+        energy = coords.pow(2).sum(dim=(1, 2))
+        if call_count["n"] >= 2:
+            poison = torch.zeros_like(energy)
+            poison[(species == 2).any(dim=1)] = float("nan")
+            return energy + poison
+        return energy
+
+    adapter = _validating(FakeAdapter(energy_fn=_fail_only_on_recompute))
+    state = _state(adapter, batch=3, atoms=3)
+    # Force row 1 to converge on step 1 if we hadn't stepped, or run n=1 so step 1 is finite
+    # and the final recompute (call 2) fails on row 1.
+    n_steps(state, n=1, opttol=1e-6, patience=50)
+
+    assert bool(state["non_finite"][1]) is True
+    assert bool(state["converged_mask"][1]) is False
+    assert torch.isnan(state["energy"][1])
+    assert torch.isnan(state["fmax"][1]), (
+        f"post-step non-finite row got fmax={state['fmax'][1].item()} instead of NaN"
+    )
+    assert int(state["converged_step"][1]) == -1
+    # Healthy rows stay finite.
+    assert bool((~state["non_finite"][[0, 2]]).all())
+    assert torch.isfinite(state["energy"][[0, 2]]).all()
+    assert torch.isfinite(state["fmax"][[0, 2]]).all()
+
+
+def test_post_step_non_finite_forces_with_finite_energy_is_flagged():
+    """NNP-3 defense in depth: finite energy + non-finite real-atom forces in final recompute."""
+    from Auto3D.engines.batch_opt.optimization_engine import _recompute_final_energy_and_fmax
+
+    class _BadFinalForcesNet:
+        def forward_batched(self, coord, numbers, charges, atom_mask=None):
+            energy = torch.zeros(coord.shape[0], dtype=torch.double)
+            forces = torch.zeros_like(coord)
+            forces[1, 0, 0] = float("nan")
+            return energy, forces
+
+    batch, atoms = 2, 3
+    state = {
+        "coord": torch.zeros(batch, atoms, 3),
+        "numbers": torch.ones(batch, atoms, dtype=torch.long),
+        "charges": torch.zeros(batch),
+        "mults": None,
+        "atom_mask": torch.ones(batch, atoms, dtype=torch.bool),
+        "nn": _BadFinalForcesNet(),
+        "converged_mask": torch.tensor([True, True]),
+        "converged_step": torch.tensor([1, 1], dtype=torch.long),
+        "non_finite": torch.tensor([False, False]),
+        "fmax": torch.tensor([0.0, 0.0]),
+        "energy": torch.tensor([0.0, 0.0], dtype=torch.double),
+    }
+
+    _recompute_final_energy_and_fmax(state)
+
+    assert bool(state["non_finite"][0]) is False
+    assert bool(state["converged_mask"][0]) is True
+    assert bool(state["non_finite"][1]) is True
+    assert bool(state["converged_mask"][1]) is False
+    assert torch.isnan(state["energy"][1])
+    assert torch.isnan(state["fmax"][1])
+    assert int(state["converged_step"][1]) == -1
+
+
+def test_model_wrapper_logs_non_finite_warning_once_without_duplicate(caplog):
+    """ARCH-6: BatchedEnergyForce must not emit a duplicate warning to logging.getLogger('auto3d')."""
+    import logging
+
+    adapter = _validating(FakeAdapter(energy_fn=_nan_on_tagged_row))
+    wrapper = BatchedEnergyForce(adapter, 1024)
+    coords = torch.randn(3, 3, 3)
+    species = torch.ones(3, 3, dtype=torch.long)
+    species[1] = 2
+
+    with caplog.at_level(logging.WARNING):
+        wrapper.forward_batched(coords, species, torch.zeros(3))
+
+    non_finite_logs = [
+        r for r in caplog.records if "returned a non-finite energy" in r.getMessage()
+    ]
+    assert len(non_finite_logs) == 1, [(r.name, r.getMessage()) for r in non_finite_logs]
+
+
+def test_batchopt_write_results_is_atomic(tmp_path, monkeypatch):
+    """ARCH-3: Optimizer._write_results stages output through atomic_write_path."""
+    import Auto3D.engines.batch_opt.batchopt as bo
+
+    methane = Chem.AddHs(Chem.MolFromSmiles("C"))
+    AllChem.EmbedMolecule(methane, randomSeed=1)
+    methane.SetProp("_Name", "methane")
+
+    inp = tmp_path / "in.sdf"
+    with Chem.SDWriter(str(inp)) as w:
+        w.write(methane)
+
+    out = tmp_path / "out.sdf"
+    out.write_text("PRIOR_ATOMIC_SENTINEL\n")
+
+    class _ExplodingWriter:
+        def __init__(self, path):
+            self._path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write(self, mol):
+            raise OSError("disk full during batchopt write")
+
+    monkeypatch.setattr(bo.Chem, "SDWriter", _ExplodingWriter)
+
+    opt = bo.Optimizer(
+        str(inp),
+        str(out),
+        adapter=FakeAdapter(),
+        device=torch.device("cpu"),
+        config={
+            "opt_steps": 5,
+            "convergence_threshold": 1e-2,
+            "patience": 5,
+            "batchsize_atoms": 1024,
+        },
+    )
+    with pytest.raises(OSError, match="disk full during batchopt write"):
+        opt.run()
+    assert out.read_text() == "PRIOR_ATOMIC_SENTINEL\n"

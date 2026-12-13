@@ -4,7 +4,6 @@ import shutil
 import pytest
 import torch
 from rdkit import Chem
-from send2trash import send2trash
 
 from Auto3D.entry.tautomer import get_stable_tautomers
 from Auto3D.foundation.config import Auto3DOptions
@@ -52,10 +51,7 @@ def test_get_stable_tautomers1():
             assert mol.HasSubstructMatch(substructure)
 
     out_folder = os.path.dirname(os.path.abspath(tautomer_out))
-    try:
-        send2trash(out_folder)
-    except OSError:
-        shutil.rmtree(out_folder)
+    shutil.rmtree(out_folder)
 
 
 def test_get_stable_tautomers2():
@@ -83,10 +79,7 @@ def test_get_stable_tautomers2():
             assert mol.HasSubstructMatch(substructure)
 
     out_folder = os.path.dirname(os.path.abspath(tautomer_out))
-    try:
-        send2trash(out_folder)
-    except OSError:
-        shutil.rmtree(out_folder)
+    shutil.rmtree(out_folder)
 
 
 if __name__ == "__main__":

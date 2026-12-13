@@ -66,7 +66,7 @@ from typing import TYPE_CHECKING
 
 from Auto3D.engines.model_factory import get_device
 from Auto3D.engines.models.policy import check_engine_supports_molecules, check_gpu_requested
-from Auto3D.engines.models.preflight import resolve_engine_name
+from Auto3D.engines.models.preflight import classify_engine, preflight_model
 from Auto3D.engines.torch_config import TorchConfig, configure_torch
 from Auto3D.foundation.exceptions import InputValidationError
 from Auto3D.foundation.utils.output_guard import check_output_not_input, check_output_overwrite
@@ -206,15 +206,25 @@ def prepare_single_file_run(
         :meth:`RunSetup.require_any`, which is the one place these three
         functions legitimately differ.
     """
-    resolve_engine_name(model_name)
+    spec = classify_engine(model_name)
     check_gpu_requested(use_gpu)
     check_output_not_input(path, out_path)
     configure_torch(TorchConfig(allow_tf32=allow_tf32))
-    outpath = out_path if out_path is not None else default_output_path(path, model_name, tag)
+    outpath = (
+        out_path
+        if out_path is not None
+        else default_output_path(
+            path,
+            model_name,
+            tag,
+            is_custom_path=(spec.kind == "custom_path"),
+        )
+    )
     check_output_overwrite(outpath, overwrite)
     classified = classify_records(path)
     classified.log_skipped(skip_messages)
     check_engine_supports_molecules(classified.kept, model_name)
+    preflight_model(model_name)
     device = get_device(gpu_idx, use_gpu=use_gpu)
     return RunSetup(
         device=device,

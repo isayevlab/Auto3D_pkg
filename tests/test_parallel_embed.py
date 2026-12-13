@@ -186,7 +186,11 @@ def test_embed_with_retry_retries_once_with_random_coords(monkeypatch):
 
     def fake_embed(mol, numConfs, params):
         seen.append(bool(params.useRandomCoords))
-        return [] if not params.useRandomCoords else [0, 1]
+        if not params.useRandomCoords:
+            return []
+        for _ in range(2):
+            mol.AddConformer(Chem.Conformer(mol.GetNumAtoms()), assignId=True)
+        return [0, 1]
 
     monkeypatch.setattr(emb.AllChem, "EmbedMultipleConfs", fake_embed)
     n = emb.embed_with_retry(
@@ -266,6 +270,7 @@ def test_the_retry_gets_only_the_budget_the_first_attempt_left(monkeypatch):
         if len(calls) == 1:
             time.sleep(1.5)
             return []
+        mol.AddConformer(Chem.Conformer(mol.GetNumAtoms()), assignId=True)
         return [0]
 
     monkeypatch.setattr(emb.AllChem, "EmbedMultipleConfs", fake_embed)

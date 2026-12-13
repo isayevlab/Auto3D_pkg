@@ -20,7 +20,7 @@ from tqdm import tqdm
 
 from Auto3D.domain.stereochemistry import remove_enantiomers
 from Auto3D.domain.stereochemistry_smiles import amend_configuration_w
-from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.exceptions import ConfigurationError, FileFormatError
 from Auto3D.foundation.utils.logging_config import get_logger, should_disable_progress_bars
 
 try:
@@ -52,14 +52,20 @@ def oe_flipper(input_f: str, out: str) -> None:
     flipperOpts = oeomega.OEFlipperOptions()
     flipperOpts.SetWarts(True)
     flipperOpts.SetMaxCenters(12)
-    flipperOpts.SetEnumNitrogen(True)
+    # Parity with RDKit / domain.stereo_check: trivalent amine nitrogens
+    # invert freely at room temperature and are not enumerated as stereocenters.
+    flipperOpts.SetEnumNitrogen(False)
     flipperOpts.SetEnumBridgehead(True)
     flipperOpts.SetEnumEZ(False)
     flipperOpts.SetEnumRS(False)
-    for mol in ifs.GetOEMols():
-        for enantiomer in oeomega.OEFlipper(mol.GetActive(), flipperOpts):
-            enantiomer = oechem.OEMol(enantiomer)
-            oechem.OEWriteMolecule(ofs, enantiomer)
+    try:
+        for mol in ifs.GetOEMols():
+            for enantiomer in oeomega.OEFlipper(mol.GetActive(), flipperOpts):
+                enantiomer = oechem.OEMol(enantiomer)
+                oechem.OEWriteMolecule(ofs, enantiomer)
+    finally:
+        ofs.close()
+        ifs.close()
 
 
 def oe_isomer(
@@ -145,7 +151,7 @@ def _oe_isomer_in_owned_cwd(
     reaching this function is already absolute. Do not call it directly --
     doing so puts the OpenEye logfiles back in the caller's cwd.
     """
-    input_format = Path(input_f).suffix[1:].strip()
+    input_format = Path(input_f).suffix[1:].strip().casefold()
     if max_confs is None:
         max_confs = 1000
 
@@ -178,12 +184,15 @@ def _oe_isomer_in_owned_cwd(
         omegaOpts.SetMaxConfs(max_confs)
         omegaOpts.SetEnergyWindow(999)
     else:
-        omegaOpts.SetFixRMS(threshold)  # macrocycle mode does not have the attribute 'SetFixRMS'
+        # Only override RMS threshold in classic mode; dense/pose/rocs/fast_rocs
+        # carry their own sampling-preset RMS semantics and must not be
+        # clobbered with a hardcoded SetRMSRange or misdirected SetFixRMS.
+        if mode == "classic":
+            omegaOpts.SetRMSThreshold(threshold)
         omegaOpts.SetStrictStereo(False)
         omegaOpts.SetWarts(True)
         omegaOpts.SetMaxConfs(max_confs)
         omegaOpts.SetEnergyWindow(999)
-        omegaOpts.SetRMSRange("0.8, 1.0, 1.2, 1.4")
     # dense, pose, rocs, fast_rocs modes use the default parameters from OEOMEGA:
     # https://docs.eyesopen.com/toolkits/python/omegatk/OEConfGenConstants/OEOmegaSampling.html
     opts = oechem.OESimpleAppOptions(
@@ -209,46 +218,60 @@ def _oe_isomer_in_owned_cwd(
             ifs.open(input_f)
             needs_isomer_index = True
     elif input_format == "sdf":
-        ifs = oechem.oemolistream()
-        ifs.open(input_f)
-        needs_isomer_index = True
+        if enumerate_isomers:
+            logger.info("Enumerating stereoisomers.")
+            flipped_sdf = str(Path(output).with_name(f"{Path(output).stem}_flipped.sdf"))
+            oe_flipper(input_f, flipped_sdf)
+            ifs = oechem.oemolistream()
+            ifs.open(flipped_sdf)
+            needs_isomer_index = False
+        else:
+            ifs = oechem.oemolistream()
+            ifs.open(input_f)
+            needs_isomer_index = True
+    else:
+        raise FileFormatError(
+            f"Unsupported input format {input_format!r} for {input_f!r}; expected 'smi' or 'sdf'."
+        )
     ofs = oechem.oemolostream()
     ofs.open(output)
 
     logger.info("Enumerating conformers.")
-    for mol in tqdm(ifs.GetOEMols(), disable=should_disable_progress_bars()):
-        # species_id's producer contract (domain.ranking) is
-        # "<id>_<isomer>_<conformer>", two trailing integer groups appended
-        # by every producer. A run with no enumeration --
-        # enumerate_isomers=False on SMILES input, or any SDF input, since
-        # the SDF branch never reaches the Flipper code at all -- has only
-        # one isomer and so always needs an explicit "_0" appended
-        # (needs_isomer_index True, unconditionally -- the input title may
-        # itself end in digits for an unrelated reason, e.g. smiles2smi's
-        # InChIKey-disambiguation suffix, so this is never skipped).
-        # Flipper enumeration is supposed to supply the isomer index itself
-        # (OEFlipperOptions.SetWarts above, reinforced by
-        # remove_enantiomers's own re-indexing), but neither is re-verified
-        # here, so a title that reaches this point WITHOUT one still gets
-        # "_0" -- checked, not assumed, and only in this branch:
-        # unlike the non-enumerating title, this one has already been
-        # rewritten by remove_enantiomers, so a trailing digit here really
-        # is an isomer index, not user content.
-        if needs_isomer_index or not _TRAILING_ISOMER_INDEX_RE.search(mol.GetTitle()):
-            mol.SetTitle(f"{mol.GetTitle()}_0")
-        ret_code = omega.Build(mol)
-        if ret_code == oeomega.OEOmegaReturnCode_Success:
-            # The conformer index -- the contract's second component -- set
-            # explicitly rather than left to Omega's own conformer warts
-            # (SetWarts, above): those warts are armed only in the
-            # non-macrocycle branch, so a macrocycle conformer had no
-            # conformer index at all. Writing it here instead covers both
-            # Omega variants (OEOmega and OEMacrocycleOmega) with the one
-            # shared loop, regardless of which one built ``mol``.
-            for i, conf in enumerate(mol.GetConfs()):
-                conf.SetTitle(f"{mol.GetTitle()}_{i}")
-            oechem.OEWriteMolecule(ofs, mol)
-        else:
-            oechem.OEThrow.Warning("%s: %s" % (mol.GetTitle(), oeomega.OEGetOmegaError(ret_code)))
+    try:
+        for mol in tqdm(ifs.GetOEMols(), disable=should_disable_progress_bars()):
+            # species_id's producer contract (domain.ranking) is
+            # "<id>_<isomer>_<conformer>", two trailing integer groups appended
+            # by every producer. A run with no enumeration --
+            # enumerate_isomers=False on SMILES or SDF input -- has only one
+            # isomer and so always needs an explicit "_0" appended
+            # (needs_isomer_index True, unconditionally -- the input title may
+            # itself end in digits for an unrelated reason, e.g. smiles2smi's
+            # InChIKey-disambiguation suffix, so this is never skipped).
+            # Flipper enumeration is supposed to supply the isomer index itself
+            # (OEFlipperOptions.SetWarts above, reinforced by
+            # remove_enantiomers's own re-indexing on the SMILES path), but
+            # neither is re-verified here, so a title that reaches this point
+            # WITHOUT one still gets "_0" -- checked, not assumed.
+            if needs_isomer_index or not _TRAILING_ISOMER_INDEX_RE.search(mol.GetTitle()):
+                mol.SetTitle(f"{mol.GetTitle()}_0")
+            ret_code = omega.Build(mol)
+            if ret_code == oeomega.OEOmegaReturnCode_Success:
+                # The conformer index -- the contract's second component -- set
+                # explicitly rather than left to Omega's own conformer warts
+                # (SetWarts, above): those warts are armed only in the
+                # non-macrocycle branch, so a macrocycle conformer had no
+                # conformer index at all. Writing it here instead covers both
+                # Omega variants (OEOmega and OEMacrocycleOmega) with the one
+                # shared loop, regardless of which one built ``mol``.
+                for i, conf in enumerate(mol.GetConfs()):
+                    conf.SetTitle(f"{mol.GetTitle()}_{i}")
+                oechem.OEWriteMolecule(ofs, mol)
+            else:
+                oechem.OEThrow.Warning(
+                    "%s: %s" % (mol.GetTitle(), oeomega.OEGetOmegaError(ret_code))
+                )
+    finally:
+        ofs.close()
+        ifs.close()
 
     return 0

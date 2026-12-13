@@ -260,7 +260,11 @@ on ``energy``/``optimize``/``thermo`` but not ``tautomers``; ``--gpu-idx``
 takes a single ``int`` on those three but a string like ``"0,1"`` on
 ``tautomers`` (as on ``run``); and ``optimize`` additionally accepts
 ``--patience`` and ``--batchsize-atoms``, while ``thermo``'s
-``--temperature`` has a ``-T`` short form. The
+``--temperature`` has a ``-T`` short form and also accepts
+``--low-freq-cutoff`` (quasi-harmonic entropy floor in cm\ :sup:`-1`, default
+``100.0``; pass ``0`` for plain RRHO, leaving ``ZPE_hartree`` and vibrational
+enthalpy unfloored) and ``--relative-gibbs`` (write ``G_rel(kcal/mol)``
+relative to each molecule's lowest-*G* conformer). The
 ``--json`` document is ``{"success": true, "command": ..., "output_file":
 ...}``; on failure every ``--json`` command instead emits ``{"success":
 false, "error", "error_type", "hint", "exit_code"}`` on stdout, with the
@@ -284,7 +288,7 @@ refuses an existing file with the same message and the same exit code.
    auto3d optimize molecules.sdf --opt-tol 0.01 --opt-steps 2000
 
    # Thermochemistry (enthalpy/entropy/Gibbs) at a temperature; needs the ase extra
-   auto3d thermo molecules.sdf --temperature 298.15
+   auto3d thermo molecules.sdf --temperature 298.15 --low-freq-cutoff 100.0 --relative-gibbs
 
    # Enumerate tautomers and keep the most stable ones
    auto3d tautomers molecules.smi --tauto-k 3      # or --tauto-window 2.0
@@ -320,7 +324,8 @@ faithful gate.
      - ``auto3d config validate cfg.yaml`` for a ``cfg.yaml`` with ``k: 0``;
        ``auto3d config init -o existing.yaml`` without ``--force``;
        ``auto3d validate mols.smi`` with unparseable SMILES in it;
-       ``auto3d models info BOGUS``
+       ``auto3d models info BOGUS``;
+       ``auto3d models test ./missing_model.pt`` (non-existent custom model path)
    * - ``3``
      - Missing optional dependency
      - ``auto3d models test ANI2x`` without ``torchani`` installed;
@@ -330,11 +335,11 @@ faithful gate.
      - ``auto3d models test AIMNET --gpu-idx 99`` on a machine with fewer
        than 100 CUDA devices; any GPU command on a machine with none
    * - ``5``
-     - Model error -- failed to load, or numerically unusable. Note that a
-       model path that does not *exist* is not routed here: it falls
-       through to the aimnet registry lookup and surfaces as ``1``.
+     - Model error -- failed to load, offline cache miss, or numerically
+       unusable (missing local custom model paths exit ``2`` via preflight)
      - ``auto3d models test ./corrupt_model.pt`` (a file that exists but is
-       not a loadable model)
+       not a loadable model); ``AUTO3D_OFFLINE=1 auto3d models test AIMNET``
+       with a cold cache
    * - ``6``
      - Partial success: the run completed, but some input molecules produced
        no output
@@ -366,9 +371,11 @@ falling into the generic ``1``.
 Code ``130`` follows the shell convention for a process terminated by
 ``SIGINT``. Before exiting, both run entry points print what is known about the
 interrupted run -- elapsed time, the counts for the optimizer batch that was in
-flight, and the job directory where any partial output was written. That report
-goes to stderr, so ``--json`` consumers still see nothing but the document (or
-nothing at all) on stdout. See :doc:`migration-3.0` for what changed in 3.0.
+flight, and the job directory where any partial output was written -- to stderr.
+With ``--json``, ``auto3d run`` also emits a structured JSON interruption
+document (``{"success": false, "interrupted": true, "exit_code": 130, ...}``)
+on stdout so JSON callers still receive parseable output. See
+:doc:`migration-3.0` for what changed in 3.0.
 
 auto3d config
 ~~~~~~~~~~~~~
@@ -467,13 +474,18 @@ Validate a configuration file without running.
 
 .. code:: console
 
-   auto3d config validate CONFIG_FILE
+   auto3d config validate CONFIG_FILE [--partial | --template]
+
+Use ``--partial`` (or ``--template``) to validate a reusable settings-only YAML
+template that omits ``k``/``window`` or leaves ``optimizing_engine`` unset
+without triggering default ``AIMNET`` resolution.
 
 **Examples:**
 
 .. code:: console
 
    auto3d config validate config.yaml
+   auto3d config validate settings_template.yaml --partial
 
 auto3d models
 ~~~~~~~~~~~~~
@@ -548,9 +560,11 @@ download, or a broken custom model file up front rather than mid-run.
    auto3d models test ANI2x --no-gpu    # verify ANI2x loads/runs on CPU
    auto3d models test ./my_model.pt     # verify a custom NNP file
 
-Exits 0 on success; 3 if a dependency is missing (``auto3d models test ANI2x``
+Exits 0 on success; 2 if the engine name is unrecognized or a custom model path
+does not exist, 3 if a dependency is missing (``auto3d models test ANI2x``
 without ``torchani``), 4 if ``--gpu-idx`` names a device that does not exist,
-and 5 if the model cannot be loaded or produces non-finite output.
+and 5 if the model cannot be loaded, fails offline cache preflight, or produces
+non-finite output.
 
 Shell Completion
 ----------------
@@ -644,6 +658,14 @@ Environment Variables
    * - ``AUTO3D_COMPILE_MODEL``
      - Set to ``1`` to enable torch.compile() for ANI2xt and eager custom
        NNPs (ignored with a warning for ANI2x)
+   * - ``AUTO3D_OFFLINE``
+     - Set to ``1`` (or ``true`` / ``yes``) to disable downloading AIMNet2
+       weights; fails with exit 5 (``ModelLoadError``) if the requested model
+       is not already cached with a valid SHA-256 checksum
+   * - ``AUTO3D_PROGRESS``
+     - Set to ``off`` to disable worker ``tqdm`` progress bars and the CLI
+       live progress panel (live progress is also automatically disabled when
+       stderr is not a TTY)
    * - ``AIMNET_CACHE_DIR``
      - Override the AIMNet2 model download cache (default: ``~/.cache/aimnet``)
    * - ``OE_LICENSE``
@@ -680,7 +702,7 @@ Example SLURM script:
    #SBATCH --time=04:00:00
    #SBATCH --mem=32G
 
-   module load cuda/11.8
+   module load cuda/12.8
    conda activate auto3d
 
    auto3d run molecules.smi --k=5 --gpu --engine=AIMNET

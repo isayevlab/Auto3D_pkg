@@ -21,22 +21,25 @@ import pytest
 
 from Auto3D.domain.id_mapping import encode_ids
 from Auto3D.foundation.exceptions import InputValidationError
-from Auto3D.presentation.cli.commands.validate import validate_smiles_file
+from Auto3D.presentation.cli.commands.validate import validate_sdf_file, validate_smiles_file
 
 
 def _validator_accepts(path) -> bool:
+    if path.suffix.lower() == ".sdf":
+        return validate_sdf_file(path).valid
     return validate_smiles_file(path).valid
 
 
 def _runner_accepts(path) -> bool:
-    """True if encode_ids -- the runner's entry point for a .smi file, called
-    from WorkflowOrchestrator._validate_input before any worker is forked --
-    accepts `path` without raising."""
+    """True if encode_ids and the non-empty check (matching
+    WorkflowOrchestrator._prepare_chunks) accept `path` without raising."""
     try:
-        encode_ids(str(path))
-    except InputValidationError:
+        _, mapping = encode_ids(str(path), overwrite=True)
+    except (InputValidationError, OSError):
         return False
-    return True
+    # WorkflowOrchestrator._prepare_chunks raises InputValidationError when
+    # a 0-molecule input produces no chunks.
+    return bool(mapping)
 
 
 class TestValidateRunnerParity:
@@ -82,11 +85,74 @@ class TestValidateRunnerParity:
         assert _validator_accepts(p)
         assert _runner_accepts(p)
 
-    def test_comment_only_file_passes_both(self, tmp_path):
+    def test_comment_only_file_fails_both(self, tmp_path):
+        """Empty / comment-only inputs produce zero chunks and are rejected by
+        both ``auto3d validate`` and ``WorkflowOrchestrator._prepare_chunks``."""
         p = tmp_path / "comment_only.smi"
         p.write_text("# nothing but a comment\n")
+        assert not _validator_accepts(p)
+        assert not _runner_accepts(p)
+
+    def test_empty_smi_file_fails_both(self, tmp_path):
+        p = tmp_path / "empty.smi"
+        p.write_text("")
+        assert not _validator_accepts(p)
+        assert not _runner_accepts(p)
+
+    def test_duplicate_smi_ids_fail_both(self, tmp_path):
+        p = tmp_path / "dup.smi"
+        p.write_text("CCO mol1\nCCC mol1\n")
+        assert not _validator_accepts(p)
+        assert not _runner_accepts(p)
+
+    def test_valid_sdf_passes_both(self, tmp_path):
+        from rdkit import Chem
+
+        p = tmp_path / "ok.sdf"
+        with Chem.SDWriter(str(p)) as w:
+            for smi, name in (("CCO", "mol1"), ("CCC", "mol2")):
+                mol = Chem.AddHs(Chem.MolFromSmiles(smi))
+                mol.SetProp("_Name", name)
+                w.write(mol)
         assert _validator_accepts(p)
         assert _runner_accepts(p)
+
+    def test_blank_sdf_name_fails_both(self, tmp_path):
+        from rdkit import Chem
+
+        p = tmp_path / "blank_name.sdf"
+        with Chem.SDWriter(str(p)) as w:
+            mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+            mol.SetProp("_Name", "   ")
+            w.write(mol)
+        assert not _validator_accepts(p)
+        assert not _runner_accepts(p)
+
+    def test_duplicate_sdf_names_fail_both(self, tmp_path):
+        from rdkit import Chem
+
+        p = tmp_path / "dup_name.sdf"
+        with Chem.SDWriter(str(p)) as w:
+            for smi in ("CCO", "CCC"):
+                mol = Chem.AddHs(Chem.MolFromSmiles(smi))
+                mol.SetProp("_Name", "same_id")
+                w.write(mol)
+        assert not _validator_accepts(p)
+        assert not _runner_accepts(p)
+
+    def test_empty_sdf_file_fails_both(self, tmp_path):
+        p = tmp_path / "empty.sdf"
+        p.write_text("")
+        res = validate_sdf_file(p)
+        assert not res.valid
+        assert res.total_count == 0
+        assert not _runner_accepts(p)
+
+    def test_whitespace_only_sdf_file_fails_both(self, tmp_path):
+        p = tmp_path / "whitespace.sdf"
+        p.write_text("   \n")
+        assert not _validator_accepts(p)
+        assert not _runner_accepts(p)
 
 
 class TestValidateCheckSmiFormatParity:

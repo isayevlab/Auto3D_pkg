@@ -144,9 +144,22 @@ def _gibbs_kcal(atoms, modes, potential_energy=0.0) -> float:
 
 
 def _run(
-    mode_cm: float, *, low_freq_cutoff_cm=LOW_FREQUENCY_CUTOFF_CM, name="probe", monkeypatch=None
+    mode_cm: float,
+    *,
+    low_freq_cutoff_cm=LOW_FREQUENCY_CUTOFF_CM,
+    temperature_k: float = T_REFERENCE,
+    name="probe",
+    monkeypatch=None,
 ):
-    """``do_mol_thermo`` on a synthetic Hessian; returns (mol, atoms, modes given to ASE)."""
+    """``do_mol_thermo`` on a synthetic Hessian; returns (mol, atoms, entropy_modes).
+
+    When ``n_raised == 0``, ``do_mol_thermo`` constructs one ``IdealGasThermo``
+    object. When ``n_raised > 0`` (Truhlar's entropy-only quasi-harmonic
+    treatment), it constructs two: the first with the unfloored spectrum (for
+    ``ZPE`` and ``H``) and the second with the floored spectrum (for ``S``).
+    The final list (the floored spectrum when raised, or the sole spectrum
+    otherwise) is returned as the third element.
+    """
     mol = probe_mol("CCO", name)
     atoms = atoms_for(mol, potential_energy=0.0)
     vib = fake_vib_for(atoms, _spectrum(mode_cm), TRANS_ROT_NOISE, "nonlinear")
@@ -163,11 +176,16 @@ def _run(
         mol,
         atoms,
         adapter=None,
-        T=T_REFERENCE,
+        T=temperature_k,
         low_freq_cutoff_cm=low_freq_cutoff_cm,
     )
-    assert len(captured) == 1, "do_mol_thermo built more than one IdealGasThermo"
-    return produced, atoms, captured[0]
+    n_raised = int(produced.GetProp("N_raised_modes"))
+    expected_calls = 2 if n_raised > 0 else 1
+    assert len(captured) == expected_calls, (
+        f"expected {expected_calls} IdealGasThermo build(s) for n_raised={n_raised}, "
+        f"got {len(captured)}"
+    )
+    return produced, atoms, captured[-1]
 
 
 def _water():
@@ -325,19 +343,75 @@ class TestTheQuasiHarmonicFloor:
         assert 0.8 < abs(delta) < 1.9
 
     @pytest.mark.parametrize("artifact_cm", [10, 20, 30, 49])
-    def test_with_the_floor_on_every_artifact_gives_the_same_g(self, monkeypatch, artifact_cm):
+    def test_with_the_floor_on_every_artifact_gives_the_same_entropy_and_unfloored_zpe(
+        self, monkeypatch, artifact_cm
+    ):
+        """Under Truhlar's entropy-only raising, S_vib is identical across 10i..49i
+        while ZPE_hartree and H_hartree stay on the unfloored |nu| and G = H - T*S.
+        """
         produced, _atoms, _given = _run(-artifact_cm, monkeypatch=monkeypatch)
-        g = float(produced.GetProp("G_hartree")) * HARTREE_TO_KCAL_PER_MOL
         reference, _, _ = _run(
             -20,
             name="reference",
             monkeypatch=monkeypatch,
         )
-        g_reference = float(reference.GetProp("G_hartree")) * HARTREE_TO_KCAL_PER_MOL
-        assert g == pytest.approx(g_reference, abs=1e-9), (
-            "G still depends on the exact wavenumber of a mode whose "
-            "frequency was declared untrustworthy"
+        # Entropy is floored at 100 cm-1: bit-for-bit identical across 10i..49i.
+        s = float(produced.GetProp("S_hartree_per_K"))
+        s_ref = float(reference.GetProp("S_hartree_per_K"))
+        assert s == pytest.approx(s_ref, abs=1e-12), (
+            "S_vib still depends on the exact wavenumber of a mode below the floor"
         )
+        # ZPE is NOT inflated to 100 cm-1: matches exact unfloored |nu| + REAL_VIBRATIONS.
+        expected_zpe = (
+            0.5 * (artifact_cm + sum(REAL_VIBRATIONS)) * EV_PER_WAVENUMBER * EV_TO_HARTREE
+        )
+        assert float(produced.GetProp("ZPE_hartree")) == pytest.approx(expected_zpe, rel=1e-9)
+        # Fundamental thermodynamic identity holds to machine precision.
+        h = float(produced.GetProp("H_hartree"))
+        g = float(produced.GetProp("G_hartree"))
+        assert g == pytest.approx(h - T_REFERENCE * s, abs=1e-12)
+        # G is stabilized to ~0.003 kcal/mol (vs ~1 kcal/mol unfloored).
+        g_kcal = g * HARTREE_TO_KCAL_PER_MOL
+        g_ref_kcal = float(reference.GetProp("G_hartree")) * HARTREE_TO_KCAL_PER_MOL
+        assert abs(g_kcal - g_ref_kcal) < 0.005
+
+    def test_soft_mode_does_not_inflate_zpe_or_low_t_enthalpy_while_raising_entropy(
+        self, monkeypatch
+    ):
+        """A 20 cm-1 real mode must not inflate ZPE_hartree or low-T H_hartree,
+        while STILL raising S_vib to the 100 cm-1 floor (with G = H - T*S)."""
+        low_t = 50.0
+        floored_mol, atoms, _ = _run(20.0, temperature_k=low_t, monkeypatch=monkeypatch)
+        unfloored_mol, _, _ = _run(
+            20.0, low_freq_cutoff_cm=0.0, temperature_k=low_t, monkeypatch=monkeypatch
+        )
+
+        # ZPE and H at low T (50 K) match the unfloored RRHO values identically.
+        assert float(floored_mol.GetProp("ZPE_hartree")) == pytest.approx(
+            float(unfloored_mol.GetProp("ZPE_hartree")), abs=1e-12
+        )
+        assert float(floored_mol.GetProp("H_hartree")) == pytest.approx(
+            float(unfloored_mol.GetProp("H_hartree")), abs=1e-12
+        )
+        # Verify the old fully-floored scheme WOULD have inflated ZPE by 0.5*(100-20) cm-1.
+        old_zpe_ev = 0.5 * (LOW_FREQUENCY_CUTOFF_CM + sum(REAL_VIBRATIONS)) * EV_PER_WAVENUMBER
+        zpe_diff_kcal = (
+            old_zpe_ev * EV_TO_HARTREE - float(floored_mol.GetProp("ZPE_hartree"))
+        ) * HARTREE_TO_KCAL_PER_MOL
+        assert zpe_diff_kcal == pytest.approx(
+            0.5 * (LOW_FREQUENCY_CUTOFF_CM - 20.0) * EV_PER_WAVENUMBER * EV_TO_KCAL_PER_MOL,
+            rel=1e-6,
+        )
+
+        # Entropy IS lowered by raising 20 cm-1 -> 100 cm-1.
+        s_floored = float(floored_mol.GetProp("S_hartree_per_K"))
+        s_unfloored = float(unfloored_mol.GetProp("S_hartree_per_K"))
+        assert s_floored < s_unfloored
+
+        # And G = H - T*S holds to machine precision.
+        h = float(floored_mol.GetProp("H_hartree"))
+        g = float(floored_mol.GetProp("G_hartree"))
+        assert g == pytest.approx(h - low_t * s_floored, abs=1e-12)
 
 
 class TestGibbsEnergyDoesNotDependOnAsesSelectionRule:
@@ -356,15 +430,58 @@ class TestGibbsEnergyDoesNotDependOnAsesSelectionRule:
         ids=["clean", "10i", "20i", "30i", "49i", "saddle"],
     )
     def test_both_rules_select_the_same_modes_and_the_same_g(self, monkeypatch, mode_cm):
-        produced, atoms, given = _run(mode_cm, monkeypatch=monkeypatch)
+        mol = probe_mol("CCO", "probe")
+        atoms = atoms_for(mol, potential_energy=0.0)
+        vib = fake_vib_for(atoms, _spectrum(mode_cm), TRANS_ROT_NOISE, "nonlinear")
+        captured: list[list[complex]] = []
+        real_thermo = thermo_mod.IdealGasThermo
+
+        def recording(*args, **kwargs):
+            captured.append([complex(v) for v in kwargs["vib_energies"]])
+            return real_thermo(*args, **kwargs)
+
+        monkeypatch.setattr(thermo_mod, "vib_hessian", lambda *a, **k: vib)
+        monkeypatch.setattr(thermo_mod, "IdealGasThermo", recording)
+        produced = thermo_mod.do_mol_thermo(mol, atoms, adapter=None, T=T_REFERENCE)
         g_reported = float(produced.GetProp("G_hartree")) * HARTREE_TO_KCAL_PER_MOL
 
         for label, rule in ASE_SELECTION_RULES.items():
-            selected = rule(given, len(given))
-            assert sorted(wavenumbers(selected)) == pytest.approx(
-                sorted(wavenumbers(given)), abs=1e-9
-            ), f"the {label} rule changed the mode set Auto3D handed ASE"
-            assert _gibbs_kcal(atoms, selected) == pytest.approx(g_reported, abs=1e-9), (
+            selected_lists = []
+            for given in captured:
+                selected = rule(given, len(given))
+                assert sorted(wavenumbers(selected)) == pytest.approx(
+                    sorted(wavenumbers(given)), abs=1e-9
+                ), f"the {label} rule changed the mode set Auto3D handed ASE"
+                selected_lists.append(selected)
+            if len(selected_lists) == 1:
+                g_rebuilt = _gibbs_kcal(atoms, selected_lists[0])
+            else:
+                thermo_h = IdealGasThermo(
+                    vib_energies=list(selected_lists[0]),
+                    potentialenergy=0.0,
+                    atoms=atoms,
+                    geometry="nonlinear",
+                    symmetrynumber=1,
+                    spin=0.0,
+                    ignore_imag_modes=True,
+                    **_selection_disabled_kwargs(),
+                )
+                thermo_s = IdealGasThermo(
+                    vib_energies=list(selected_lists[1]),
+                    potentialenergy=0.0,
+                    atoms=atoms,
+                    geometry="nonlinear",
+                    symmetrynumber=1,
+                    spin=0.0,
+                    ignore_imag_modes=True,
+                    **_selection_disabled_kwargs(),
+                )
+                h_ev = thermo_h.get_enthalpy(temperature=T_REFERENCE, verbose=False)
+                s_ev_k = thermo_s.get_entropy(
+                    temperature=T_REFERENCE, pressure=PRESSURE_PA, verbose=False
+                )
+                g_rebuilt = (h_ev - T_REFERENCE * s_ev_k) * EV_TO_HARTREE * HARTREE_TO_KCAL_PER_MOL
+            assert g_rebuilt == pytest.approx(g_reported, abs=1e-9), (
                 f"G differs under the {label} rule"
             )
 
@@ -554,8 +671,9 @@ class TestTheInversionWordingAttributesTheRightConvention:
         # TestTheModeCountIsConserved's sub-cutoff case, just driven through
         # do_mol_thermo so the warning actually logs.
         vib = fake_vib_for(atoms, [1595.0, 3657.0, -30.0], TRANS_ROT_NOISE, "nonlinear")
+        monkeypatch.setattr(thermo_mod, "vib_hessian", lambda *a, **k: vib)
         with caplog.at_level(logging.WARNING):
-            drive_do_mol_thermo(mol, atoms, vib, monkeypatch)
+            thermo_mod.do_mol_thermo(mol, atoms, adapter=None)
         assert "Gaussian/ORCA convention" not in caplog.text
         assert "GoodVibes" in caplog.text
 

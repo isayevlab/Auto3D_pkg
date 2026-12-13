@@ -19,7 +19,7 @@ then convert/process the output SDF file.
    ``main()`` returns::
 
       output = main(config)          # the real path to the output SDF
-      mols = list(Chem.SDMolSupplier(str(output)))
+      mols = list(Chem.SDMolSupplier(str(output), removeHs=False))
 
    From the shell, glob for it: ``<stem>_*/<stem>_out.sdf``.
 
@@ -65,7 +65,7 @@ GROMACS
    from rdkit import Chem
 
    # Load Auto3D output
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Export to MOL2
    Chem.MolToMolFile(mol, "ligand.mol2")
@@ -94,7 +94,7 @@ Then use ACPYPE for topology:
    output = main(config)
 
    # Export to MOL2
-   mol = next(Chem.SDMolSupplier(output))
+   mol = next(Chem.SDMolSupplier(output, removeHs=False))
    Chem.MolToMolFile(mol, "ligand.mol2")
 
 OpenMM
@@ -113,7 +113,7 @@ OpenMM
    from rdkit import Chem
 
    # Load Auto3D output
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    from openff.toolkit import Molecule
    from openff.toolkit.typing.engines.smirnoff import ForceField
@@ -148,7 +148,7 @@ AMBER
    from rdkit import Chem
 
    # Load Auto3D output
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Export to PDB
    Chem.MolToPDBFile(mol, "ligand.pdb")
@@ -183,7 +183,7 @@ AutoDock Vina
    import subprocess
 
    # Load Auto3D output
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Convert to PDBQT
    for i, mol in enumerate(mols):
@@ -240,7 +240,7 @@ GOLD
    from rdkit import Chem
 
    # Load Auto3D output
-   for mol in Chem.SDMolSupplier("output.sdf"):
+   for mol in Chem.SDMolSupplier("output.sdf", removeHs=False):
        name = mol.GetProp("_Name")
        Chem.MolToMolFile(mol, f"{name}.mol2")
 
@@ -272,7 +272,7 @@ Creating Training Datasets
    import json
 
    # Load Auto3D output
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Extract features
    dataset = []
@@ -310,7 +310,7 @@ SchNetPack Integration
    import numpy as np
 
    # Load Auto3D output
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Create ASE database
    from ase import Atoms
@@ -345,7 +345,7 @@ DeepChem Integration
    import deepchem as dc
 
    # Load Auto3D output
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
    energies = [float(m.GetProp("E_tot")) for m in mols]
 
    # Create DeepChem dataset
@@ -445,7 +445,7 @@ RDKit Workflows
    from rdkit.Chem import AllChem, Descriptors, Descriptors3D
 
    # Load Auto3D output
-   for mol in Chem.SDMolSupplier("output.sdf"):
+   for mol in Chem.SDMolSupplier("output.sdf", removeHs=False):
        # 3D descriptors require conformer
        # 3D descriptors live on Descriptors3D, not Descriptors.
        npr1, npr2 = Descriptors3D.NPR1(mol), Descriptors3D.NPR2(mol)
@@ -499,7 +499,7 @@ Gaussian Input
 
    from rdkit import Chem
 
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
    conf = mol.GetConformer()
 
    # Generate Gaussian input
@@ -531,7 +531,7 @@ ORCA Input
 
    from rdkit import Chem
 
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
    conf = mol.GetConformer()
 
    with open("molecule.inp", "w") as f:
@@ -559,7 +559,7 @@ Psi4 Input
 
    from rdkit import Chem
 
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
    conf = mol.GetConformer()
 
    with open("molecule.py", "w") as f:

@@ -8,7 +8,8 @@ internal degrees of freedom before any frequency is reported.
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 
 import ase
 import ase.calculators.calculator
@@ -138,7 +139,7 @@ def vib_hessian(
         hess = torch.autograd.functional.hessian(
             lambda xyz: adapter.energy(xyz, numbers, charge, **extra), coord
         )
-    hess = hess.detach().cpu().view(num_atoms, 3, num_atoms, 3).numpy()
+    hess = hess.detach().cpu().reshape(num_atoms, 3, num_atoms, 3).numpy()
 
     # get the VibrationsData object
     vib = VibrationsData(atoms, hess)
@@ -416,15 +417,19 @@ def project_vibrations(
     Raises:
         ConfigurationError: if ``temperature_k`` is not positive.
     """
-    if not temperature_k > 0:
+    if (
+        isinstance(temperature_k, bool)
+        or not isinstance(temperature_k, (int, float))
+        or not (math.isfinite(temperature_k) and temperature_k > 0)
+    ):
         # Checked before the floor is used (and before the monatomic
         # short-circuit below, so a bad temperature is refused uniformly
         # rather than only on the molecules large enough to reach it):
-        # dividing `_CLASSICAL_ROTOR_FLOOR_AMU_A2_K` by a non-positive
-        # temperature is a ZeroDivisionError or a silently wrong floor, not a
-        # clear refusal.
+        # dividing `_CLASSICAL_ROTOR_FLOOR_AMU_A2_K` by a non-positive or
+        # non-finite temperature is a ZeroDivisionError or a silently wrong
+        # floor, not a clear refusal.
         raise ConfigurationError(
-            f"temperature must be positive, got temperature_k={temperature_k!r} K for {name}"
+            f"temperature must be finite and positive, got temperature_k={temperature_k!r} K for {name}"
         )
     n_atoms = len(atoms)
     n_vib = n_vibrational_modes(n_atoms, geometry)
@@ -666,22 +671,29 @@ class VibrationAnalysis:
         energies: The untouched input -- exactly the ``3N-6`` / ``3N-5``
             projected vibrational modes, in input order. Every diagnostic
             below is computed from this, before any correction.
-        corrected_energies: The list actually handed to ``IdealGasThermo``,
-            after (1) inverting every sub-cutoff imaginary mode to ``|nu|``,
-            (2) removing every remaining imaginary mode, i.e. a genuine
-            reaction coordinate, and (3) applying the quasi-harmonic floor to
-            the real modes. Its length is ``len(energies) - n_removed``, which
-            is ``3N-6`` for a minimum and ``3N-7`` for a first-order saddle
-            point.
+        corrected_energies: The floored vibrational mode list handed to
+            ``IdealGasThermo`` for vibrational entropy, after (1) inverting
+            every sub-cutoff imaginary mode to ``|nu|``, (2) removing every
+            remaining imaginary mode, i.e. a genuine reaction coordinate, and
+            (3) applying the quasi-harmonic floor to the real modes. Its
+            length is ``len(energies) - n_removed``, which is ``3N-6`` for a
+            minimum and ``3N-7`` for a first-order saddle point.
+        unfloored_energies: The same inverted/trimmed real-mode list BEFORE
+            step (3) (no quasi-harmonic floor applied). Handed to
+            ``IdealGasThermo`` for ``ZPE_hartree`` and ``H_hartree`` so soft
+            modes are not artificially inflated in zero-point energy or low-T
+            enthalpy while ``S_hartree_per_K`` uses ``corrected_energies``
+            (Truhlar's entropy-only quasi-harmonic treatment). Identical to
+            ``corrected_energies`` when ``n_raised == 0``.
         n_imag: Imaginary modes in ``energies``.
         n_inverted: How many of those were below ``imag_cutoff_cm`` and were
             therefore kept at ``|nu|``.
         n_removed: How many were at or above it and were therefore dropped --
             the reaction coordinate(s) of a saddle point.
         n_raised: How many modes in ``corrected_energies`` were below
-            ``low_freq_cutoff_cm`` and were evaluated at the floor instead.
-            Counts inverted artifacts too, since after inversion they are
-            ordinary soft real modes.
+            ``low_freq_cutoff_cm`` and were evaluated at the floor in ``S_vib``
+            instead. Counts inverted artifacts too, since after inversion they
+            are ordinary soft real modes.
         max_imag_cm: Largest imaginary wavenumber in ``energies``.
         imag_cutoff_cm: Magnitude at or above which an imaginary mode is a
             reaction coordinate rather than a numerical artifact.
@@ -702,6 +714,7 @@ class VibrationAnalysis:
     n_raised: int
     low_freq_cutoff_cm: float
     linearity: str
+    unfloored_energies: list[complex] = field(default_factory=list)
 
     @property
     def is_transition_state(self) -> bool:
@@ -774,17 +787,15 @@ def analyze_vibrations(
        coordinate at the *selection* stage and pulling a ~1.6 cm-1 rotation
        into the partition function to fill the quota.
     3. **Raise** every remaining real mode below ``low_freq_cutoff_cm`` to the
-       floor (Truhlar's quasi-harmonic prescription). The harmonic entropy of
-       a mode diverges as ``-R*ln(h*nu/kT)`` as ``nu -> 0``, so G is most
-       sensitive to exactly the modes an fp32 NNP Hessian resolves worst; the
-       floor makes ``dG/dnu`` zero below the cutoff. It is applied to the
-       zero-point and enthalpy sums as well as the entropy, which is what
-       handing a single floored list to ``IdealGasThermo`` does. That
-       simplification is measured, not assumed: at 298 K a mode below the
-       floor carries ``ZPE + dH_vib`` of 0.594 kcal/mol at 30 cm-1 and 0.604
-       at 100 cm-1 -- the zero-point rise is canceled by the thermal-enthalpy
-       fall -- so raising everywhere differs from raising inside the entropy
-       only by 0.010-0.012 kcal/mol per mode.
+       floor in ``corrected_energies`` while keeping the unfloored spectrum in
+       ``unfloored_energies`` (Truhlar's entropy-only quasi-harmonic
+       prescription). The harmonic entropy of a mode diverges as
+       ``-R*ln(h*nu/kT)`` as ``nu -> 0``, so S (and thus G) is most sensitive
+       to exactly the modes an NNP Hessian resolves worst; raising the mode in
+       ``S_vib`` makes ``dS/dnu`` zero below the cutoff while leaving
+       ``ZPE_hartree`` and ``H_hartree`` on ``unfloored_energies`` (avoiding
+       +0.11-0.14 kcal/mol ZPE inflation per soft mode and low-T enthalpy
+       distortion).
 
     ``imag_cutoff_cm`` and ``low_freq_cutoff_cm`` answer different questions
     and are deliberately not merged. The first is a classification threshold:
@@ -857,6 +868,7 @@ def analyze_vibrations(
 
     floor_ev = max(0.0, low_freq_cutoff_cm) * EV_PER_WAVENUMBER
     corrected: list[complex] = []
+    unfloored: list[complex] = []
     n_inverted = 0
     n_removed = 0
     n_raised = 0
@@ -871,6 +883,7 @@ def analyze_vibrations(
                 # Reaction coordinate: no harmonic expression exists for it.
                 n_removed += 1
                 continue
+        unfloored.append(value)
         if floor_ev > 0.0 and value.real < floor_ev:
             value = complex(floor_ev, 0.0)
             n_raised += 1
@@ -887,6 +900,7 @@ def analyze_vibrations(
         n_raised=n_raised,
         low_freq_cutoff_cm=max(0.0, low_freq_cutoff_cm),
         linearity=linearity if linearity is not None else geometry,
+        unfloored_energies=unfloored,
     )
 
 

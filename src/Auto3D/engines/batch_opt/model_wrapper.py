@@ -6,7 +6,6 @@ and provides batched forward functionality for calculating energies and forces.
 
 from __future__ import annotations
 
-import logging
 import warnings
 from collections.abc import Callable
 from typing import TypeVar
@@ -415,19 +414,8 @@ class BatchedEnergyForce(nn.Module):
             # `_recompute_final_energy_and_fmax` -- so it names no stable
             # molecule identity a reader could act on.
             # `Auto3D.engines.batch_opt.batchopt.Optimizer._write_results`'s warning is
-            # the one that names real molecule ids (SDF ``_Name``). Through
-            # the module logger AND through `logging.getLogger("auto3d")`
-            # directly -- this module's logger is not an ancestor of
-            # "auto3d", the name the worker's QueueHandler is attached to
-            # (see the identical reasoning at the stereo-changed warning in
-            # `Auto3D.engines.batch_opt.batchopt`), so only the second call
-            # reaches the run log.
+            # the one that names real molecule ids (SDF ``_Name``).
             logger.warning(
-                "%d molecule(s) in this forward returned a non-finite energy "
-                "and leave the optimization as not converged.",
-                len(failed_rows),
-            )
-            logging.getLogger("auto3d").warning(
                 "%d molecule(s) in this forward returned a non-finite energy "
                 "and leave the optimization as not converged.",
                 len(failed_rows),

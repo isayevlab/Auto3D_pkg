@@ -38,6 +38,7 @@ from Auto3D.engines.batch_opt.model_wrapper import BatchedEnergyForce
 from Auto3D.engines.batch_opt.optimization_engine import n_steps
 from Auto3D.engines.models.contract import as_mults
 from Auto3D.foundation.constants import INITIAL_ENERGY_SENTINEL, INITIAL_FMAX_SENTINEL
+from Auto3D.foundation.utils.atomic_io import atomic_write_path
 from Auto3D.foundation.utils.sdf_io import iter_conformer_records
 
 from .padding import pad_from_mols
@@ -525,7 +526,7 @@ class Optimizer:
 
         n_stereo_changed = 0
         non_finite_ids: list[str] = []
-        with Chem.SDWriter(self.out_f) as f:
+        with atomic_write_path(self.out_f, suffix=".sdf") as tmp_path, Chem.SDWriter(tmp_path) as f:
             for i in range(len(mols)):
                 mol = mols[i]
                 idx = mol.GetProp("_Name")

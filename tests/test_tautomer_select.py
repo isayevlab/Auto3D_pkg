@@ -308,8 +308,222 @@ def test_select_tautomers_rejects_neither_k_nor_window(tmp_path):
 
 
 def test_select_tautomers_docstring_states_the_partition_rule():
-    """``k``/``window`` apply within each ``(formula, formal charge)``
+    """``k``/``window`` apply within each ``(formula, formal charge, multiplicity)``
     partition of an id group, not across one -- the docstring must say so."""
     from Auto3D.entry.tautomer import select_tautomers
 
     assert "partition" in select_tautomers.__doc__.lower()
+
+
+def test_select_tautomers_keeps_distinct_tautomers_not_conformers_of_one_tautomer(tmp_path):
+    """CHEM-3: 2-pyridone and 2-hydroxypyridine with 3 conformers each and k=2
+    must return the lowest-energy conformer of EACH distinct tautomer, not 2
+    conformers of 2-pyridone and 0 of 2-hydroxypyridine.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from Auto3D.domain.energy import E_TOT_PROP
+    from Auto3D.entry.tautomer import select_tautomers
+
+    sdf = tmp_path / "pyridone.sdf"
+    with Chem.SDWriter(str(sdf)) as w:
+        # 3 conformers of 2-pyridone (all lower in energy than 2-hydroxypyridine)
+        for idx, e_ha in enumerate((-323.500, -323.499, -323.498)):
+            m = Chem.AddHs(Chem.MolFromSmiles("O=c1cccc[nH]1"))
+            AllChem.EmbedMolecule(m, randomSeed=10 + idx)
+            m.SetProp("_Name", "pyridone@taut1")
+            m.SetProp(E_TOT_PROP, str(e_ha))
+            w.write(m)
+        # 3 conformers of 2-hydroxypyridine
+        for idx, e_ha in enumerate((-323.495, -323.494, -323.493)):
+            m = Chem.AddHs(Chem.MolFromSmiles("Oc1ccccn1"))
+            AllChem.EmbedMolecule(m, randomSeed=20 + idx)
+            m.SetProp("_Name", "pyridone@taut2")
+            m.SetProp(E_TOT_PROP, str(e_ha))
+            w.write(m)
+
+    out = select_tautomers(str(sdf), k=2)
+    mols = [m for m in Chem.SDMolSupplier(out, removeHs=False) if m is not None]
+    assert len(mols) == 2, f"expected 2 distinct tautomers, got {len(mols)}"
+    smiles_set = {Chem.MolToSmiles(Chem.RemoveHs(m), isomericSmiles=False) for m in mols}
+    assert smiles_set == {
+        Chem.MolToSmiles(Chem.MolFromSmiles("O=c1cccc[nH]1"), isomericSmiles=False),
+        Chem.MolToSmiles(Chem.MolFromSmiles("Oc1ccccn1"), isomericSmiles=False),
+    }, f"both distinct tautomers must be selected, got {smiles_set}"
+    energies = [float(m.GetProp(E_TOT_PROP)) for m in mols]
+    assert energies == [-323.500, -323.495]
+
+
+def test_select_tautomers_distinct_tautomers_without_taut_suffix(tmp_path):
+    """When input records carry no ``@tautN`` tag, conformers still collapse by
+    canonical tautomer connectivity before top-k selection."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from Auto3D.domain.energy import E_TOT_PROP
+    from Auto3D.entry.tautomer import select_tautomers
+
+    sdf = tmp_path / "pyridone_notags.sdf"
+    with Chem.SDWriter(str(sdf)) as w:
+        for idx, e_ha in enumerate((-323.500, -323.499, -323.498)):
+            m = Chem.AddHs(Chem.MolFromSmiles("O=c1cccc[nH]1"))
+            AllChem.EmbedMolecule(m, randomSeed=30 + idx)
+            m.SetProp("_Name", "pyridone")
+            m.SetProp(E_TOT_PROP, str(e_ha))
+            w.write(m)
+        for idx, e_ha in enumerate((-323.495, -323.494, -323.493)):
+            m = Chem.AddHs(Chem.MolFromSmiles("Oc1ccccn1"))
+            AllChem.EmbedMolecule(m, randomSeed=40 + idx)
+            m.SetProp("_Name", "pyridone")
+            m.SetProp(E_TOT_PROP, str(e_ha))
+            w.write(m)
+
+    out = select_tautomers(str(sdf), k=2)
+    mols = [m for m in Chem.SDMolSupplier(out, removeHs=False) if m is not None]
+    assert len(mols) == 2
+    assert [float(m.GetProp(E_TOT_PROP)) for m in mols] == [-323.500, -323.495]
+
+
+def test_select_tautomers_rejects_invalid_window_and_booleans(tmp_path):
+    """CHEM-3 / API-5: reject negative/zero/non-finite window and bools explicitly."""
+    import pytest
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from Auto3D.domain.energy import E_TOT_PROP
+    from Auto3D.entry.tautomer import select_tautomers
+    from Auto3D.foundation.exceptions import ConfigurationError
+
+    sdf = tmp_path / "in.sdf"
+    with Chem.SDWriter(str(sdf)) as w:
+        m = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        AllChem.EmbedMolecule(m, randomSeed=1)
+        m.SetProp("_Name", "molA@taut1")
+        m.SetProp(E_TOT_PROP, "-1.0")
+        w.write(m)
+
+    for bad_kwargs in (
+        {"window": 0.0},
+        {"window": -1.5},
+        {"window": float("nan")},
+        {"window": float("inf")},
+        {"window": True},
+        {"window": False},
+        {"k": True},
+        {"k": False},
+        {"k": -2},
+    ):
+        with pytest.raises(ConfigurationError):
+            select_tautomers(str(sdf), **bad_kwargs)
+
+
+def test_get_stable_tautomers_validates_selectors_before_calling_main(tmp_path, monkeypatch):
+    """API-5: get_stable_tautomers must reject invalid selectors BEFORE running main()."""
+    import pytest
+
+    import Auto3D.entry.tautomer as taut_mod
+    from Auto3D.foundation.config import Auto3DOptions
+    from Auto3D.foundation.exceptions import ConfigurationError
+
+    main_called = []
+
+    def fail_main(_args):
+        main_called.append(True)
+        raise AssertionError("main() must not be called when tauto_k/tauto_window is invalid")
+
+    monkeypatch.setattr(taut_mod, "main", fail_main)
+    args = Auto3DOptions(path=str(tmp_path / "in.smi"), k=1, enumerate_tautomer=True)
+
+    for bad_kwargs in (
+        {},
+        {"tauto_k": 0},
+        {"tauto_k": True},
+        {"tauto_window": 0.0},
+        {"tauto_window": -1.0},
+        {"tauto_window": False},
+        {"tauto_k": 1, "tauto_window": 2.0},
+    ):
+        with pytest.raises(ConfigurationError):
+            taut_mod.get_stable_tautomers(args, **bad_kwargs)
+
+    assert main_called == []
+
+
+def test_get_stable_tautomers_warns_when_enumerate_tautomer_is_false(tmp_path, monkeypatch, caplog):
+    """API-5: warn clearly if get_stable_tautomers is called with enumerate_tautomer=False."""
+    import logging
+
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    import Auto3D.entry.tautomer as taut_mod
+    from Auto3D.domain.energy import E_TOT_PROP
+    from Auto3D.foundation.config import Auto3DOptions
+
+    sdf = tmp_path / "main_out.sdf"
+    with Chem.SDWriter(str(sdf)) as w:
+        m = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        AllChem.EmbedMolecule(m, randomSeed=1)
+        m.SetProp("_Name", "molA@taut1")
+        m.SetProp(E_TOT_PROP, "-1.0")
+        w.write(m)
+
+    monkeypatch.setattr(taut_mod, "main", lambda _args: str(sdf))
+    args = Auto3DOptions(path=str(tmp_path / "in.smi"), k=1, enumerate_tautomer=False)
+
+    with caplog.at_level(logging.WARNING, logger="Auto3D.entry.tautomer"):
+        out = taut_mod.get_stable_tautomers(args, tauto_k=1)
+
+    assert out.endswith("_top_tautomers.sdf")
+    assert any("enumerate_tautomer=False" in r.message for r in caplog.records)
+
+
+def test_select_tautomers_partitions_by_multiplicity_and_skips_unconverged(tmp_path, caplog):
+    """CHEM-3: records with different multiplicities stay in separate partitions,
+    unconverged records are skipped, input base-ID order is preserved, and window
+    boundary uses Hartree subtraction with ULP tolerance.
+    """
+    import logging
+
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from Auto3D.domain.convergence import set_converged
+    from Auto3D.domain.energy import E_TOT_PROP
+    from Auto3D.entry.tautomer import select_tautomers
+    from Auto3D.foundation.constants import HARTREE_TO_KCAL_PER_MOL
+
+    sdf = tmp_path / "multi.sdf"
+    ref_ha = -150.0
+    exact_window_ha = ref_ha + 2.0 / HARTREE_TO_KCAL_PER_MOL
+    with Chem.SDWriter(str(sdf)) as w:
+        # Base ID 'zeta' written first to verify input base-ID order is preserved
+        for name, e_ha, mult, conv in (
+            ("zeta@taut1", ref_ha, "1", True),
+            ("zeta@taut2", exact_window_ha, "1", True),
+            ("zeta@taut3", -155.0, "1", False),  # lower energy, but unconverged -> must skip!
+            ("zeta@taut4", -149.0, "3", True),  # different multiplicity -> separate partition!
+            ("alpha@taut1", -100.0, "1", True),
+        ):
+            m = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+            AllChem.EmbedMolecule(m, randomSeed=1)
+            m.SetProp("_Name", name)
+            m.SetProp(E_TOT_PROP, repr(e_ha))
+            m.SetProp("multiplicity", mult)
+            set_converged(m, conv)
+            w.write(m)
+
+    with caplog.at_level(logging.WARNING, logger="Auto3D.entry.tautomer"):
+        out = select_tautomers(str(sdf), window=2.0)
+
+    mols = [m for m in Chem.SDMolSupplier(out, removeHs=False) if m is not None]
+    names = [m.GetProp("_Name") for m in mols]
+    # 'zeta' comes before 'alpha' (input order preserved, not alphabetically sorted)
+    assert names == ["zeta", "zeta", "zeta", "alpha"]
+    # Unconverged -155.0 record was skipped; exact 2.0 kcal/mol window tautomer kept;
+    # triplet partition kept separately.
+    energies = [float(m.GetProp(E_TOT_PROP)) for m in mols]
+    assert -155.0 not in energies
+    assert len([m for m in mols if m.GetProp("_Name") == "zeta"]) == 3
+    assert any("unconverged" in r.message.lower() for r in caplog.records)

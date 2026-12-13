@@ -12,6 +12,7 @@ clean message and a differentiated exit code instead of a traceback.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from Auto3D.foundation.constants import LOW_FREQUENCY_CUTOFF_CM
@@ -119,6 +120,15 @@ def execute_optimize(
     ``overwrite`` defaults to True in the API.
     """
     try:
+        if opt_steps < 1:
+            raise ConfigurationError(f"opt_steps must be >= 1, got {opt_steps!r}")
+        if not math.isfinite(opt_tol) or opt_tol <= 0:
+            raise ConfigurationError(f"opt_tol must be > 0 and finite, got {opt_tol!r}")
+        if batchsize_atoms < 1:
+            raise ConfigurationError(f"batchsize_atoms must be >= 1, got {batchsize_atoms!r}")
+        if patience is not None and patience < 1:
+            raise ConfigurationError(f"patience must be >= 1, got {patience!r}")
+
         # The engine name and the GPU policy are validated inside opt_geometry --
         # see execute_energy's comment.
         from Auto3D.entry.ASE.geometry import opt_geometry
@@ -164,6 +174,17 @@ def execute_thermo(
     ``overwrite`` defaults to True in the API.
     """
     try:
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ConfigurationError(f"temperature must be > 0 and finite, got {temperature!r}")
+        if not math.isfinite(opt_tol) or opt_tol <= 0:
+            raise ConfigurationError(f"opt_tol must be > 0 and finite, got {opt_tol!r}")
+        if opt_steps < 1:
+            raise ConfigurationError(f"opt_steps must be >= 1, got {opt_steps!r}")
+        if not math.isfinite(low_freq_cutoff_cm) or low_freq_cutoff_cm < 0:
+            raise ConfigurationError(
+                f"low_freq_cutoff_cm must be >= 0 and finite, got {low_freq_cutoff_cm!r}"
+            )
+
         # The engine name and the GPU policy are validated inside calc_thermo --
         # see execute_energy's comment.
         try:
@@ -244,6 +265,10 @@ def execute_tautomers(
 
         if tauto_k is not None and tauto_window is not None:
             raise ConfigurationError("Specify only one of --tauto-k or --tauto-window, not both.")
+        if tauto_k is not None and tauto_k < 1:
+            raise ConfigurationError(f"tauto_k must be >= 1, got {tauto_k!r}")
+        if tauto_window is not None and (not math.isfinite(tauto_window) or tauto_window <= 0):
+            raise ConfigurationError(f"tauto_window must be > 0 and finite, got {tauto_window!r}")
         if tauto_k is None and tauto_window is None:
             tauto_k = 1  # sensible default: keep the single most stable tautomer
 

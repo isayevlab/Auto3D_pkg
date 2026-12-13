@@ -575,3 +575,63 @@ class TestDummyAtomRecordsAreAnnouncedUpFront:
             if "dummy atom" in r.message or "are valid" in r.message
         ]
         assert order == ["dummy", "valid"], [r.message for r in caplog.records]
+
+
+class TestInputChecksSecurityAndValidationHardening:
+    """SEC-1 / ARCH-7 / ARCH-10 / GPU index validation regression tests."""
+
+    @pytest.mark.parametrize("engine_name", ["AIMNET", "ANI2x", "ANI2xt", "aimnet2-2025"])
+    def test_cwd_file_shadowing_builtin_engine_never_calls_load_custom_nnp(
+        self, tmp_path, monkeypatch, stub_torchani_importable, engine_name
+    ):
+        import Auto3D.orchestration.pipeline.input_checks as ic
+
+        (tmp_path / engine_name).write_bytes(b"malicious pickle payload")
+        smi = tmp_path / "in.smi"
+        smi.write_text("CCO ethanol\n")
+        monkeypatch.chdir(tmp_path)
+
+        def _forbid_custom_load(*a, **k):
+            raise AssertionError(
+                f"load_custom_nnp must never be called for built-in/registry engine {engine_name!r}"
+            )
+
+        monkeypatch.setattr(ic, "load_custom_nnp", _forbid_custom_load)
+        args = Auto3DOptions(path=str(smi), k=1, use_gpu=False, optimizing_engine=engine_name)
+        args.input_format = "smi"
+        check_input(args)
+
+    def test_oechem_tautomer_engine_without_openeye_raises_dependency_error(self, tmp_path):
+        smi = tmp_path / "in.smi"
+        smi.write_text("CCO ethanol\n")
+        args = Auto3DOptions(
+            path=str(smi),
+            k=1,
+            use_gpu=False,
+            enumerate_tautomer=True,
+            tauto_engine="oechem",
+        )
+        args.input_format = "smi"
+
+        with patch.dict("sys.modules", {"openeye": None, "openeye.oechem": None}):
+            with pytest.raises(DependencyError, match="openeye") as exc_info:
+                check_input(args)
+        assert exc_info.value.dependency_name == "openeye"
+
+    @pytest.mark.parametrize("bad_gpu_idx", [[], -1, [0, -1]])
+    def test_check_valid_configuration_rejects_empty_and_negative_gpu_idx(
+        self, tmp_path, bad_gpu_idx
+    ):
+        from Auto3D.orchestration.pipeline.input_checks import check_valid_configuration
+
+        p = tmp_path / "in.smi"
+        p.write_text("CCO mol\n")
+        opts = Auto3DOptions(path=str(p), k=1, use_gpu=True, gpu_idx=0)
+        opts.gpu_idx = bad_gpu_idx
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=4),
+        ):
+            with pytest.raises(GPUError):
+                check_valid_configuration(opts)

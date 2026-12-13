@@ -672,4 +672,4 @@ round-trip with a call that keeps the graph intact:
 
 .. code:: console
 
-   auto3d run molecules.smi --k=1 --engine=./nequip_auto3d.pt --gpu
+   auto3d energy molecules.sdf --engine=./nequip_auto3d.pt --gpu

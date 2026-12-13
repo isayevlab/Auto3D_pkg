@@ -49,3 +49,40 @@ def test_relative_input_writes_beside_the_input_not_the_cwd():
 def test_nested_directory_is_preserved():
     out = default_output_path("/a/b/c/mols.sdf", "AIMNET", "opt")
     assert out == "/a/b/c/mols_AIMNET_opt.sdf"
+
+
+def test_builtin_model_names_ignore_same_named_cwd_files_or_dirs(tmp_path, monkeypatch):
+    """ARCH-7: a CWD file or directory named after a built-in or aimnet2*
+    engine must not trigger the ``userNNP`` tag."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("AIMNET", "ANI2x", "ANI2xt", "aimnet2", "aimnet2-2025", "ani2x"):
+        (tmp_path / name).write_text("unrelated local file\n")
+        out = default_output_path("mols.sdf", name, "opt")
+        assert out == f"mols_{name}_opt.sdf", f"{name} misclassified as userNNP: {out}"
+
+    (tmp_path / "AIMNET_dir").mkdir()
+    assert default_output_path("mols.sdf", "AIMNET_dir", "E") == "mols_AIMNET_dir_E.sdf"
+
+
+def test_cwd_directory_is_not_treated_as_custom_model_file(tmp_path, monkeypatch):
+    """ARCH-7: ``os.path.isfile`` (not ``os.path.exists``) prevents directories
+    in CWD from renaming outputs to ``userNNP``."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "my_model_dir").mkdir()
+    assert default_output_path("mols.sdf", "my_model_dir", "G") == "mols_my_model_dir_G.sdf"
+
+
+def test_explicit_is_custom_path_flag_is_honored(tmp_path):
+    """ARCH-7: explicit ``is_custom_path=True/False`` overrides inference."""
+    model_file = tmp_path / "custom.pt"
+    model_file.write_bytes(b"weights")
+
+    assert default_output_path("mols.sdf", "AIMNET", "opt", is_custom_path=True) == (
+        "mols_userNNP_opt.sdf"
+    )
+    assert default_output_path("mols.sdf", "missing.pt", "E", is_custom_path=True) == (
+        "mols_userNNP_E.sdf"
+    )
+    assert default_output_path("mols.sdf", str(model_file), "G", is_custom_path=False) == (
+        f"mols_{model_file}_G.sdf"
+    )

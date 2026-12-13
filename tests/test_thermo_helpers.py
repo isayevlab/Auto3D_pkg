@@ -682,8 +682,8 @@ class TestStationaryPointGate:
         from Auto3D.entry.ASE.thermo import driver as thermo_mod
 
         class _FakeOptimizer:
-            def __init__(self, atoms):
-                pass
+            def __init__(self, atoms, logfile=None):
+                assert logfile is None
 
             def run(self, fmax, steps):
                 return True
@@ -700,8 +700,8 @@ class TestStationaryPointGate:
         from Auto3D.entry.ASE.thermo import driver as thermo_mod
 
         class _FakeOptimizer:
-            def __init__(self, atoms):
-                pass
+            def __init__(self, atoms, logfile=None):
+                assert logfile is None
 
             def run(self, fmax, steps):
                 return False
@@ -724,8 +724,8 @@ class TestStationaryPointGate:
         seen = {}
 
         class _FakeOptimizer:
-            def __init__(self, atoms):
-                pass
+            def __init__(self, atoms, logfile=None):
+                seen["logfile"] = logfile
 
             def run(self, fmax, steps):
                 seen["fmax"], seen["steps"] = fmax, steps
@@ -733,7 +733,7 @@ class TestStationaryPointGate:
 
         monkeypatch.setattr(thermo_mod, "BFGS", _FakeOptimizer)
         thermo_mod.relax_to_stationary_point(object(), fmax=2e-4, steps=123, name="probe")
-        assert seen == {"fmax": 2e-4, "steps": 123}
+        assert seen == {"logfile": None, "fmax": 2e-4, "steps": 123}
 
 
 # One malformed record must not destroy a batch of Hessians: the underlying

@@ -6,17 +6,19 @@ import pytest
 from Auto3D.foundation.exceptions import ConfigurationError
 
 
-def test_do_mol_thermo_refuses_a_non_positive_temperature():
+@pytest.mark.parametrize("bad_temp", [0.0, -5.0, float("inf"), float("-inf"), float("nan"), True])
+def test_do_mol_thermo_refuses_a_non_positive_temperature(bad_temp):
     from rdkit import Chem
 
     from Auto3D.entry.ASE.thermo.driver import do_mol_thermo
 
     mol = Chem.AddHs(Chem.MolFromSmiles("O"))
     with pytest.raises(ConfigurationError, match="temperature"):
-        do_mol_thermo(mol, atoms=None, adapter=None, T=0.0)
+        do_mol_thermo(mol, atoms=None, adapter=None, T=bad_temp)
 
 
-def test_project_vibrations_refuses_a_non_positive_temperature():
+@pytest.mark.parametrize("bad_temp", [0.0, -5.0, float("inf"), float("-inf"), float("nan"), True])
+def test_project_vibrations_refuses_a_non_positive_temperature(bad_temp):
     import numpy as np
     from ase import Atoms
 
@@ -24,15 +26,16 @@ def test_project_vibrations_refuses_a_non_positive_temperature():
 
     atoms = Atoms("CO2", positions=[[0, 0, -1.16], [0, 0, 0], [0, 0, 1.16]])
     with pytest.raises(ConfigurationError, match="temperature"):
-        project_vibrations(atoms, np.eye(9), "linear", temperature_k=-5.0)
+        project_vibrations(atoms, np.eye(9), "linear", temperature_k=bad_temp)
 
 
+@pytest.mark.parametrize("bad_temp", [0.0, -5.0, float("inf"), float("-inf"), float("nan"), True])
 def test_calc_thermo_marks_a_non_positive_mol_info_func_temperature_as_failed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, bad_temp
 ):
     """``calc_thermo``'s own docstring: a ``mol_info_func`` returning a
-    non-positive ``T`` is "checked before the relaxation is spent, not
-    raised" -- the record is marked ``Thermo_failed`` and continues, rather
+    non-positive or non-finite ``T`` is "checked before the relaxation is spent,
+    not raised" -- the record is marked ``Thermo_failed`` and continues, rather
     than ``calc_thermo`` (or the whole run) raising ``ConfigurationError``.
 
     Same stub-NNP-plus-monkeypatched-``create_model`` pattern
@@ -67,7 +70,7 @@ def test_calc_thermo_marks_a_non_positive_mol_info_func_temperature_as_failed(
     # caught by the per-record handler and the output would look the same, so
     # this spy is what makes the test tell the two paths apart.
     def _never_called(*args, **kwargs):
-        raise AssertionError("do_mol_thermo must not run for a non-positive T")
+        raise AssertionError("do_mol_thermo must not run for an invalid T")
 
     monkeypatch.setattr(thermo_mod, "do_mol_thermo", _never_called)
 
@@ -83,7 +86,7 @@ def test_calc_thermo_marks_a_non_positive_mol_info_func_temperature_as_failed(
     thermo_mod.calc_thermo(
         str(sdf),
         "AIMNET",
-        mol_info_func=lambda m: ("m1", 0.0),
+        mol_info_func=lambda m: ("m1", bad_temp),
         use_gpu=False,
         out_path=str(out),
     )

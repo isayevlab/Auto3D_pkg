@@ -13,6 +13,7 @@ from __future__ import annotations
 from rdkit import Chem
 
 from Auto3D.foundation.utils.logging_config import get_logger
+from Auto3D.foundation.utils.sdf_io import _managed_supplier
 from Auto3D.foundation.utils.smi_io import iter_smi_records, strip_taut_suffix
 
 logger = get_logger(__name__)
@@ -25,7 +26,9 @@ logger = get_logger(__name__)
 UNPARSEABLE_RECORD_ID = "<unparseable input record at index {index}>"
 
 
-def find_smiles_not_in_sdf(smi: str, sdf: str) -> list[tuple[str, str]]:
+def find_smiles_not_in_sdf(
+    smi: str, sdf: str, strip_tautomers: bool = True
+) -> list[tuple[str, str]]:
     """Find SMILES that failed to generate 3D conformers.
 
     Compares a SMILES input file against an SDF output file to identify
@@ -34,6 +37,11 @@ def find_smiles_not_in_sdf(smi: str, sdf: str) -> list[tuple[str, str]]:
     Args:
         smi: Path to input SMILES file.
         sdf: Path to output SDF file.
+        strip_tautomers: When True (default), strip trailing ``@tautN``
+            (and optional ``_<isomer>_<conformer>``) suffixes from SDF names
+            before matching against input IDs. Pass False for non-tautomer
+            runs so legitimate user IDs ending in ``@tautN`` are matched
+            verbatim instead of stripped.
 
     Returns:
         List of (id, smiles) tuples for molecules not in SDF.
@@ -57,26 +65,23 @@ def find_smiles_not_in_sdf(smi: str, sdf: str) -> list[tuple[str, str]]:
     # this module reads hydrogens the same way: a hydrogen-count-dependent
     # identity check always compares like with like, and this file never
     # pays a RemoveHs pass on input that carries no implicit H to remove.
-    sdf_data: list[str] = []
-    mols = Chem.SDMolSupplier(sdf, removeHs=False)
-    for i, mol in enumerate(mols):
-        if mol is None:
-            logger.warning("Skipping molecule at index %d: failed to parse", i)
-            continue
-        name = mol.GetProp("_Name")
-        # decode_ids keeps a "@tautN" suffix on tautomer-enumerated conformers
-        # (see Auto3D.domain.id_mapping.decode_ids), but the .smi input has only the
-        # base id. Strip it the same way reorder_sdf/count_output do (via the
-        # single-owner strip_taut_suffix, which matches "@taut" followed by at
-        # least one digit, plus an optional trailing isomer/conformer suffix,
-        # and removes the match -- never a bare "@" -- so an id that
-        # legitimately contains "@" is not truncated), or every
-        # tautomer-derived molecule would be misreported as missing.
-        name = strip_taut_suffix(name)
-        sdf_data.append(name)
-    sdf_data = list(set(sdf_data))
+    sdf_data: set[str] = set()
+    with _managed_supplier(Chem.SDMolSupplier(sdf, removeHs=False)) as mols:
+        for i, mol in enumerate(mols):
+            if mol is None:
+                logger.warning("Skipping molecule at index %d: failed to parse", i)
+                continue
+            # Always `.strip()` BEFORE `strip_taut_suffix`: the regex is
+            # end-anchored, so trailing whitespace would prevent matching.
+            name = mol.GetProp("_Name").strip()
+            if strip_tautomers:
+                # decode_ids keeps a "@tautN" suffix on tautomer-enumerated
+                # conformers (see Auto3D.domain.id_mapping.decode_ids), while
+                # the .smi input has only the base id.
+                name = strip_taut_suffix(name)
+            sdf_data.add(name)
 
-    # Find molecules without 3D structures
+    # Find molecules without 3D structures (O(1) set membership lookup).
     bad: list[tuple[str, str]] = []
     for smiles_str, mol_id in smi_names:
         if mol_id not in sdf_data:
@@ -93,7 +98,7 @@ def find_smiles_not_in_sdf(smi: str, sdf: str) -> list[tuple[str, str]]:
     return bad
 
 
-def find_ids_not_in_sdf(source_sdf: str, sdf: str) -> list[str]:
+def find_ids_not_in_sdf(source_sdf: str, sdf: str, strip_tautomers: bool = True) -> list[str]:
     """Find molecule IDs from an SDF input that have no 3D structure in the output SDF.
 
     The SDF-input counterpart to :func:`find_smiles_not_in_sdf`. That function
@@ -105,6 +110,10 @@ def find_ids_not_in_sdf(source_sdf: str, sdf: str) -> list[str]:
     Args:
         source_sdf: Path to the original input SDF file (pre-encoding IDs).
         sdf: Path to the output SDF file (decoded IDs).
+        strip_tautomers: When True (default), strip trailing ``@tautN``
+            (and optional ``_<isomer>_<conformer>``) suffixes from output SDF
+            names before matching. Pass False for non-tautomer runs so user
+            IDs legitimately ending in ``@tautN`` are preserved verbatim.
 
     Returns:
         Input molecule IDs with no corresponding structure in ``sdf``. A source
@@ -136,30 +145,33 @@ def find_ids_not_in_sdf(source_sdf: str, sdf: str) -> list[str]:
     # -- is a real divergence, but unifying it changes behavior for large files
     # and belongs with the other validation-consistency work, not here.
     source_ids: list[str] = []
-    for i, mol in enumerate(Chem.SDMolSupplier(source_sdf, removeHs=False)):
-        if mol is None:
-            # Not "Skipping ...", which is what this said while it was in fact
-            # skipping: the record is now counted as a failure, and a message
-            # claiming otherwise would be the same defect one layer up.
-            logger.warning(
-                "Input record at index %d could not be parsed; reporting it as a "
-                "molecule that produced no output.",
-                i,
-            )
-            source_ids.append(UNPARSEABLE_RECORD_ID.format(index=i))
-            continue
-        source_ids.append(mol.GetProp("_Name").strip())
+    with _managed_supplier(Chem.SDMolSupplier(source_sdf, removeHs=False)) as source_mols:
+        for i, mol in enumerate(source_mols):
+            if mol is None:
+                # Not "Skipping ...", which is what this said while it was in fact
+                # skipping: the record is now counted as a failure, and a message
+                # claiming otherwise would be the same defect one layer up.
+                logger.warning(
+                    "Input record at index %d could not be parsed; reporting it as a "
+                    "molecule that produced no output.",
+                    i,
+                )
+                source_ids.append(UNPARSEABLE_RECORD_ID.format(index=i))
+                continue
+            source_ids.append(mol.GetProp("_Name").strip())
 
     # Get all molecule names from the output SDF. removeHs=False,
     # same reason as find_smiles_not_in_sdf's output-SDF supplier above.
     sdf_ids: set[str] = set()
-    mols = Chem.SDMolSupplier(sdf, removeHs=False)
-    for i, mol in enumerate(mols):
-        if mol is None:
-            logger.warning("Skipping molecule at index %d: failed to parse", i)
-            continue
-        name = strip_taut_suffix(mol.GetProp("_Name"))
-        sdf_ids.add(name)
+    with _managed_supplier(Chem.SDMolSupplier(sdf, removeHs=False)) as mols:
+        for i, mol in enumerate(mols):
+            if mol is None:
+                logger.warning("Skipping molecule at index %d: failed to parse", i)
+                continue
+            name = mol.GetProp("_Name").strip()
+            if strip_tautomers:
+                name = strip_taut_suffix(name)
+            sdf_ids.add(name)
 
     # Find molecules without 3D structures, preserving source order and
     # de-duplicating (an id can appear once per tautomer/isomer conformer

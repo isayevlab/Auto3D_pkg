@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.traceback import Traceback
 
@@ -215,14 +217,14 @@ def handle_error(error: Exception, verbose: int = 0, json_output: bool = False) 
         error_type = type(error).__name__.replace("Error", " Error")
         hint = get_error_hint(error)
 
-        content = f"[red]{error}[/red]"
+        content = f"[red]{escape_markup(str(error))}[/red]"
         if hint:
-            content += f"\n\n[dim]{hint}[/dim]"
+            content += f"\n\n[dim]{escape_markup(hint)}[/dim]"
 
         error_console.print(
             Panel(
                 content,
-                title=f"[red]{error_type}[/red]",
+                title=f"[red]{escape_markup(error_type)}[/red]",
                 border_style="red",
             )
         )
@@ -237,7 +239,7 @@ def handle_error(error: Exception, verbose: int = 0, json_output: bool = False) 
         # Auto3DError case, which already has a real hint).
         error_console.print(
             Panel(
-                f"[red]{type(error).__name__}: {error}[/red]"
+                f"[red]{escape_markup(type(error).__name__)}: {escape_markup(str(error))}[/red]"
                 "\n\n[dim]Run with -v/--verbose for a full traceback.[/dim]",
                 title="[red]Unexpected Error[/red]",
                 border_style="red",
@@ -277,6 +279,7 @@ def handle_interrupt(
     job_hint: str | None = None,
     batch: dict[str, int] | None = None,
     elapsed_seconds: float | None = None,
+    json_output: bool = False,
 ) -> None:
     """Report what is known about a Ctrl-C'd run, then exit :data:`EXIT_INTERRUPTED`.
 
@@ -299,11 +302,27 @@ def handle_interrupt(
             way; claiming them as run totals would be the same defect this
             module's neighbors were just cleared of.
         elapsed_seconds: Wall-clock time before the signal arrived.
+        json_output: When True, emit a structured JSON interruption document on
+            ``document_stream()`` before printing the stderr panel and exiting.
 
     Raises:
         SystemExit: Always, with :data:`EXIT_INTERRUPTED`.
     """
     from Auto3D.presentation.cli.results import format_duration
+
+    if json_output:
+        payload: dict[str, Any] = {
+            "success": False,
+            "interrupted": True,
+            "exit_code": EXIT_INTERRUPTED,
+        }
+        if elapsed_seconds is not None:
+            payload["elapsed_seconds"] = elapsed_seconds
+        if batch is not None:
+            payload["batch"] = batch
+        if job_hint is not None:
+            payload["job_directory"] = job_hint
+        emit_json(payload)
 
     lines = ["[yellow]Interrupted by the user (Ctrl-C).[/yellow]"]
     if elapsed_seconds is not None:
@@ -319,7 +338,8 @@ def handle_interrupt(
         )
     if job_hint:
         lines.append(
-            f"\nAnything already written is under the job directory:\n  [cyan]{job_hint}[/cyan]"
+            f"\nAnything already written is under the job directory:\n"
+            f"  [cyan]{escape_markup(job_hint)}[/cyan]"
             "\n[dim]No output SDF is combined for an interrupted run.[/dim]"
         )
 

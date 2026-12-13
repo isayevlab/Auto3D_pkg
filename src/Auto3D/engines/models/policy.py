@@ -42,9 +42,47 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-#: Elements ANI2x/ANI2xt were trained on. AIMNET (and any aimnet registry
-#: model) and a custom NNP path are not restricted to this set.
+#: Elements ANI2x/ANI2xt were trained on.
 ANI_ELEMENTS = frozenset({1, 6, 7, 8, 9, 16, 17})
+
+#: Elements covered by standard AIMNet2 models (``AIMNET``/``aimnet2``,
+#: ``aimnet2-2025``, ``aimnet2-nse``, ``aimnet2-b973c``).
+AIMNET2_ELEMENTS = frozenset({1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 33, 34, 35, 53})
+
+#: Elements covered by ``aimnet2-pd`` (replaces As with Pd).
+AIMNET2_PD_ELEMENTS = frozenset({1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 34, 35, 46, 53})
+
+#: Elements covered by ``aimnet2-rxn`` (neutral CHNO reactions only).
+AIMNET2_RXN_ELEMENTS = frozenset({1, 6, 7, 8})
+
+_AIMNET2_STANDARD_NAMES = frozenset(
+    {
+        "aimnet",
+        "aimnet2",
+        "aimnet2-wb97m",
+        "aimnet2_wb97m",
+        "aimnet2-b973c",
+        "aimnet2_b973c",
+        "aimnet2-2025",
+        "aimnet2_2025",
+        "aimnet2-nse",
+        "aimnet2nse",
+    }
+)
+_AIMNET2_STANDARD_PREFIXES = (
+    "aimnet2-wb97m-d3_",
+    "aimnet2_wb97m_d3_",
+    "aimnet2-b973c-d3_",
+    "aimnet2_b973c_d3_",
+    "aimnet2-b973c-2025-d3_",
+    "aimnet2_b973c_2025_d3_",
+    "aimnet2-nse_",
+    "aimnet2nse_",
+)
+_AIMNET2_PD_NAMES = frozenset({"aimnet2-pd", "aimnet2pd"})
+_AIMNET2_PD_PREFIXES = ("aimnet2-pd_", "aimnet2_pd_")
+_AIMNET2_RXN_NAMES = frozenset({"aimnet2-rxn", "aimnet2rxn"})
+_AIMNET2_RXN_PREFIXES = ("aimnet2-rxn_", "aimnet2_rxn_")
 
 # The gate above and ANI2xt's network-index table must cover the same elements.
 # Asserted rather than derived, deliberately: they are the same seven numbers but
@@ -148,19 +186,94 @@ def has_dummy_atoms(mol: Chem.Mol) -> bool:
     return _has_dummy_atoms(mol)
 
 
+def _explicit_valid_multiplicity(mol: Chem.Mol) -> int | None:
+    """Return a valid explicit SDF ``multiplicity`` property without mutating ``mol``.
+
+    Read-only: unlike :func:`Auto3D.domain.multiplicity.resolve_multiplicity`,
+    this never clears invalid properties on ``mol`` or emits warnings.
+    """
+    if not mol.HasProp("multiplicity"):
+        return None
+    try:
+        value = int(mol.GetProp("multiplicity"))
+    except (ValueError, TypeError):
+        return None
+    # Deferred to keep policy.py free of rdkit at module import time.
+    from Auto3D.domain.multiplicity import electron_count
+
+    n_electrons = electron_count(mol)
+    if value < 1 or value > n_electrons + 1 or value % 2 == n_electrons % 2:
+        return None
+    return value
+
+
+def _is_open_shell(mol: Chem.Mol) -> bool:
+    """True if ``mol`` carries radical electrons or a valid explicit ``multiplicity > 1``."""
+    if any(a.GetNumRadicalElectrons() > 0 for a in mol.GetAtoms()):
+        return True
+    explicit = _explicit_valid_multiplicity(mol)
+    return explicit is not None and explicit > 1
+
+
+def _aimnet2_family_bounds(optimizing_engine: str) -> tuple[frozenset[int], bool] | None:
+    """Return ``(allowed_elements, neutral_only)`` for known AIMNet2 families, or None.
+
+    Custom NNP paths and unrecognized/future registry names return ``None`` so
+    they degrade gracefully to the model's own validation without false
+    rejections.
+    """
+    from Auto3D.engines.models.preflight import (
+        _load_registry,
+        _resolve_locally,
+        is_explicit_local_path,
+    )
+
+    if is_explicit_local_path(optimizing_engine):
+        return None
+
+    key = optimizing_engine.lower()
+    if key in _AIMNET2_RXN_NAMES or key.startswith(_AIMNET2_RXN_PREFIXES):
+        return AIMNET2_RXN_ELEMENTS, True
+    if key in _AIMNET2_PD_NAMES or key.startswith(_AIMNET2_PD_PREFIXES):
+        return AIMNET2_PD_ELEMENTS, False
+    if key in _AIMNET2_STANDARD_NAMES or key.startswith(_AIMNET2_STANDARD_PREFIXES):
+        return AIMNET2_ELEMENTS, False
+
+    try:
+        registry = _load_registry()
+    except (ImportError, OSError):
+        return None
+    if registry is None:
+        return None
+    resolved = _resolve_locally(key, registry)
+    if resolved is None:
+        return None
+    cfg = registry["models"].get(resolved)
+    family = cfg.get("family") if isinstance(cfg, dict) else None
+    if family == "rxn":
+        return AIMNET2_RXN_ELEMENTS, True
+    if family == "pd":
+        return AIMNET2_PD_ELEMENTS, False
+    if family in ("wb97m-d3", "b973c-d3", "b973c-2025-d3", "nse"):
+        return AIMNET2_ELEMENTS, False
+    return None
+
+
 def requires_aimnet(mol: Chem.Mol) -> bool:
     """True if `mol` cannot be represented by ANI2x/ANI2xt.
 
     A molecule needs AIMNET when it carries an element outside ANI_ELEMENTS, a
-    nonzero net formal charge, or any unpaired (radical) electron.
-    ANI2x/ANI2xt have no notion of spin state -- a radical routed through
-    either is silently scored as its closed-shell counterpart, wrong energy
-    AND wrong geometry, with nothing in the output to notice by (issue #10) --
-    the same failure shape as the charge/element cases already covered,
-    which at least raise. Single implementation of this test, covering the
-    element/charge half as well as the radical term, so ``check_smi_format``
-    and ``check_sdf_format`` cannot each carry their own copy of the
-    identical {1, 6, 7, 8, 9, 16, 17} literal and silently drift apart.
+    nonzero net formal charge, any unpaired (radical) electron, or a valid
+    explicit SDF ``multiplicity`` property > 1.
+    ANI2x/ANI2xt have no notion of spin state -- a radical or open-shell
+    species routed through either is silently scored as its closed-shell
+    counterpart, wrong energy AND wrong geometry, with nothing in the output to
+    notice by (issue #10) -- the same failure shape as the charge/element cases
+    already covered, which at least raise. Single implementation of this test,
+    covering the element/charge half as well as the spin term, so
+    ``check_smi_format`` and ``check_sdf_format`` cannot each carry their own
+    copy of the identical {1, 6, 7, 8, 9, 16, 17} literal and silently drift
+    apart.
 
     Args:
         mol: An RDKit molecule.
@@ -176,8 +289,7 @@ def requires_aimnet(mol: Chem.Mol) -> bool:
 
     elements = {a.GetAtomicNum() for a in mol.GetAtoms()}
     charge = Chem.rdmolops.GetFormalCharge(mol)
-    n_radical_electrons = sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms())
-    return (not elements.issubset(ANI_ELEMENTS)) or charge != 0 or n_radical_electrons != 0
+    return (not elements.issubset(ANI_ELEMENTS)) or charge != 0 or _is_open_shell(mol)
 
 
 # Back-compat alias: every pre-existing in-module and test call site
@@ -292,19 +404,54 @@ def check_engine_supports_molecules(
     mol_list = [mols] if isinstance(mols, Chem.Mol) else list(mols)
 
     if optimizing_engine.upper() not in BUILTIN_ANI_MODELS:
-        # AIMNET / custom-NNP path: no element/charge/radical restriction.
-        # Whether the spin state is honored is the MODEL's to decide -- Auto3D
-        # resolves and sends a multiplicity either way -- and this function
-        # holds only an engine name, never the adapter that knows, so the line
-        # states every outcome, including that a model which is neither
-        # spin-aware nor an AIMNet2 model says nothing at all about it.
-        # Batched into ONE warning for the whole call
-        # instead of one per molecule -- a run over a large SDF must not turn
-        # into a wall of near-identical log lines -- phrased like
-        # `Auto3D.domain.multiplicity.resolve_multiplicity`'s per-record
-        # open-shell warning so the two read as the same policy stated at two
-        # different granularities.
-        if any(a.GetNumRadicalElectrons() > 0 for mol in mol_list for a in mol.GetAtoms()):
+        # Enforce known AIMNet2 family element/charge bounds up front so
+        # unsupported elements (or charged ions on neutral-only aimnet2-rxn)
+        # fail fast before loading weights. Custom NNP paths and unknown
+        # registry names return None and defer to the model itself.
+        bounds = _aimnet2_family_bounds(optimizing_engine)
+        if bounds is not None:
+            allowed_elements, neutral_only = bounds
+            bad_element_mols: list[str] = []
+            unsupported_z: set[int] = set()
+            charged_mols: list[str] = []
+            for mol in mol_list:
+                name = mol.GetProp("_Name") if mol.HasProp("_Name") else "<unnamed>"
+                mol_elements = {a.GetAtomicNum() for a in mol.GetAtoms()}
+                extra = mol_elements - allowed_elements
+                if extra:
+                    bad_element_mols.append(name)
+                    unsupported_z.update(extra)
+                if neutral_only and Chem.rdmolops.GetFormalCharge(mol) != 0:
+                    charged_mols.append(name)
+            if bad_element_mols or charged_mols:
+                from Auto3D.engines.models.species import format_elements
+
+                reasons: list[str] = []
+                if bad_element_mols:
+                    reasons.append(
+                        f"unsupported element(s) {format_elements(unsupported_z)} in "
+                        f"{bad_element_mols} (supported: {format_elements(allowed_elements)})"
+                    )
+                if charged_mols:
+                    reasons.append(
+                        f"nonzero formal charge in {charged_mols} "
+                        f"({optimizing_engine} supports neutral molecules only)"
+                    )
+                raise ConfigurationError(
+                    f"{optimizing_engine} does not cover all input molecules: "
+                    + "; ".join(reasons)
+                    + ".",
+                    hint_key="aimnet_rejected_input",
+                )
+
+        # AIMNET / custom-NNP path: whether the spin state is honored is the
+        # MODEL's to decide -- Auto3D resolves and sends a multiplicity either
+        # way -- and this function holds only an engine name, never the adapter
+        # that knows, so the line states every outcome, including that a model
+        # which is neither spin-aware nor an AIMNet2 model says nothing at all
+        # about it. Batched into ONE warning for the whole call instead of one
+        # per molecule.
+        if any(_is_open_shell(mol) for mol in mol_list):
             logger.warning(
                 "Open-shell species detected among the input molecules; %s "
                 "resolves each record's spin multiplicity (an explicit "
@@ -326,8 +473,8 @@ def check_engine_supports_molecules(
         raise ConfigurationError(
             f"{optimizing_engine} does not cover: {incompatible}. A molecule "
             "requires AIMNET or your own NNP if it has an element outside the "
-            "ANI training set, a nonzero net charge, or unpaired (radical) "
-            "electrons.",
+            "ANI training set, a nonzero net charge, unpaired (radical) "
+            "electrons, or an explicit open-shell multiplicity (> 1).",
             hint_key="aimnet_rejected_input",
         )
 

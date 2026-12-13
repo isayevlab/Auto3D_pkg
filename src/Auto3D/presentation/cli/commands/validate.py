@@ -6,11 +6,13 @@ import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
 from Auto3D.foundation.exceptions import InputValidationError
-from Auto3D.presentation.cli.console import console, emit_json
+from Auto3D.foundation.utils.sdf_io import _managed_supplier
+from Auto3D.presentation.cli.console import console, emit_json, error_console
 from Auto3D.presentation.cli.errors import handle_error
 
 
@@ -29,16 +31,17 @@ def validate_smiles_file(file_path: Path) -> ValidationResult:
     """Validate a SMILES file.
 
     Must reject exactly what the runner (encode_ids/iter_smi_records,
-    smi_io.py) rejects, or a passing `auto3d validate` is not trustworthy:
-    a line needs both a SMILES and an ID (whitespace-separated), and
-    '#'-prefixed lines are treated as comments -- both checks mirrored from
-    smi_io.iter_smi_records so the two never drift apart again.
+    smi_io.py, and WorkflowOrchestrator._prepare_chunks) rejects, or a passing
+    `auto3d validate` is not trustworthy: a line needs both a SMILES and a
+    unique ID (whitespace-separated), '#'-prefixed lines are treated as
+    comments, and empty (0-molecule) files are rejected.
     """
     from rdkit import Chem
 
     errors: list[tuple[int, str, str]] = []
     valid_count = 0
     total_count = 0
+    seen_ids: dict[str, int] = {}
 
     with open(file_path) as f:
         for i, line in enumerate(f, 1):
@@ -52,12 +55,36 @@ def validate_smiles_file(file_path: Path) -> ValidationResult:
                 errors.append((i, line[:50], "Missing molecule ID (expected 'SMILES ID')"))
                 continue
             smiles = parts[0]
+            mol_id = parts[1]
+
+            is_dup = mol_id in seen_ids
+            if not is_dup:
+                seen_ids[mol_id] = i
 
             mol = Chem.MolFromSmiles(smiles)
             if mol is None:
                 errors.append((i, smiles[:50], "Invalid SMILES"))
+                if is_dup:
+                    errors.append(
+                        (
+                            i,
+                            mol_id[:50],
+                            f"Duplicate molecule ID (first seen on line {seen_ids[mol_id]})",
+                        )
+                    )
+            elif is_dup:
+                errors.append(
+                    (
+                        i,
+                        mol_id[:50],
+                        f"Duplicate molecule ID (first seen on line {seen_ids[mol_id]})",
+                    )
+                )
             else:
                 valid_count += 1
+
+    if total_count == 0:
+        errors.append((0, file_path.name, "File contains no molecules"))
 
     return ValidationResult(
         valid=len(errors) == 0,
@@ -69,20 +96,52 @@ def validate_smiles_file(file_path: Path) -> ValidationResult:
 
 
 def validate_sdf_file(file_path: Path) -> ValidationResult:
-    """Validate an SDF file."""
+    """Validate an SDF file.
+
+    Mirrors ``encode_ids`` and ``WorkflowOrchestrator._prepare_chunks``:
+    rejects unparseable records, missing/blank ``_Name`` properties,
+    duplicate molecule names, and empty (0-molecule) files.
+    """
     from rdkit import Chem
 
     errors: list[tuple[int, str, str]] = []
     valid_count = 0
     total_count = 0
+    seen_ids: dict[str, int] = {}
 
-    suppl = Chem.SDMolSupplier(str(file_path), removeHs=False)
-    for i, mol in enumerate(suppl, 1):
-        total_count += 1
-        if mol is None:
-            errors.append((i, f"Molecule #{i}", "Failed to parse"))
-        else:
+    if file_path.stat().st_size == 0:
+        return ValidationResult(
+            valid=False,
+            file_format="SDF",
+            total_count=0,
+            valid_count=0,
+            errors=[(0, file_path.name, "File contains no molecules")],
+        )
+
+    with _managed_supplier(Chem.SDMolSupplier(str(file_path), removeHs=False)) as suppl:
+        for i, mol in enumerate(suppl, 1):
+            total_count += 1
+            if mol is None:
+                errors.append((i, f"Molecule #{i}", "Failed to parse"))
+                continue
+            mol_id = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
+            if not mol_id:
+                errors.append((i, f"Molecule #{i}", "Missing or blank molecule name (_Name)"))
+                continue
+            if mol_id in seen_ids:
+                errors.append(
+                    (
+                        i,
+                        mol_id[:50],
+                        f"Duplicate molecule name (first seen at record #{seen_ids[mol_id]})",
+                    )
+                )
+                continue
+            seen_ids[mol_id] = i
             valid_count += 1
+
+    if total_count == 0:
+        errors.append((0, file_path.name, "File contains no molecules"))
 
     return ValidationResult(
         valid=len(errors) == 0,
@@ -149,12 +208,12 @@ def execute_validate(input_file: Path, json_output: bool = False, verbose: int =
     try:
         suffix = input_file.suffix.lower()
 
-        # The status spinner is a Live render on the document stream, so it
-        # must not run while stdout is reserved for a JSON document.
+        # The status spinner runs on stderr (`error_console`) so stdout stays
+        # clean when piped, and is disabled under --json.
         spinner = (
             contextlib.nullcontext()
             if json_output
-            else console.status("[bold]Validating input file...")
+            else error_console.status("[bold]Validating input file...")
         )
         with spinner:
             if suffix == ".smi":
@@ -195,7 +254,7 @@ def execute_validate(input_file: Path, json_output: bool = False, verbose: int =
         elif result.valid:
             console.print(
                 Panel(
-                    f"[green]Valid {result.file_format} file[/green]\n\n"
+                    f"[green]Valid {escape_markup(result.file_format)} file[/green]\n\n"
                     f"Molecules: {result.total_count}\n"
                     f"All entries parsed successfully",
                     title="Validation Passed",
@@ -209,7 +268,7 @@ def execute_validate(input_file: Path, json_output: bool = False, verbose: int =
             error_table.add_column("Error")
 
             for line_num, content, msg in result.errors[:10]:
-                error_table.add_row(str(line_num), content, msg)
+                error_table.add_row(str(line_num), escape_markup(content), escape_markup(msg))
 
             more_msg = ""
             if len(result.errors) > 10:

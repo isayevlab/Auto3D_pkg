@@ -8,6 +8,9 @@ path) so the accepted formats and error behavior stay identical everywhere.
 
 from __future__ import annotations
 
+import os
+import warnings
+
 import torch
 
 from Auto3D.engines.models.contract import validate_custom_nnp
@@ -64,10 +67,32 @@ def load_custom_nnp(
         ModelLoadError: If the file cannot be loaded as either supported form,
             or if the loaded module violates the custom-NNP contract.
     """
+    if os.path.isdir(model_path):
+        raise ModelLoadError(f"Custom NNP path {model_path!r} is a directory, not a model file.")
     try:
         model: torch.nn.Module = torch.jit.load(model_path, map_location=device)
+    except (ValueError, OSError) as e:
+        if not os.path.isfile(model_path):
+            raise ModelLoadError(
+                f"Custom NNP at {model_path!r} does not exist or is not a regular file."
+            ) from e
+        raise ModelLoadError(
+            f"Custom NNP at {model_path} could not be loaded as a TorchScript archive: "
+            f"{type(e).__name__}: {e}"
+        ) from e
     except RuntimeError:
+        if not os.path.isfile(model_path):
+            raise ModelLoadError(
+                f"Custom NNP at {model_path!r} does not exist or is not a regular file."
+            ) from None
         # Not a TorchScript archive -> try an eager nn.Module checkpoint.
+        warnings.warn(
+            f"Loading custom NNP {model_path!r} via torch.load(..., weights_only=False) "
+            "because it is not a TorchScript archive; pickle deserialization can execute "
+            "arbitrary code. Only load model files from trusted sources.",
+            UserWarning,
+            stacklevel=2,
+        )
         try:
             model = torch.load(model_path, map_location=device, weights_only=False)
         except Exception as e:  # corrupt / unpicklable file

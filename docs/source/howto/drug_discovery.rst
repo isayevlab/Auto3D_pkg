@@ -14,7 +14,7 @@ docking and molecular dynamics workflows.
    ``main()`` returns::
 
       output = main(config)          # the real path to the output SDF
-      mols = list(Chem.SDMolSupplier(str(output)))
+      mols = list(Chem.SDMolSupplier(str(output), removeHs=False))
 
    From the shell, glob for it: ``<stem>_*/<stem>_out.sdf``.
 
@@ -225,7 +225,7 @@ helps identify the most stable tautomeric forms.
    output = get_stable_tautomers(config, tauto_k=3)
 
    # Analyze results
-   mols = list(Chem.SDMolSupplier(output))
+   mols = list(Chem.SDMolSupplier(output, removeHs=False))
    for mol in mols:
        name = mol.GetProp("_Name")
        rel_e = mol.GetProp("E_tautomer_relative(kcal/mol)")
@@ -267,7 +267,7 @@ Auto3D automatically enumerates unspecified stereocenters by default.
    auto3d run input.smi --k=1 --gpu
 
    # Disable enumeration to preserve input stereochemistry
-   auto3d run input.smi --k=1 --no-enumerate-isomer --gpu
+   auto3d run input.smi --k=1 --no-enumerate-isomers --gpu
 
    # Use OpenEye Omega for isomer generation (requires license)
    auto3d run input.smi --k=1 --isomer-engine=omega --gpu
@@ -343,7 +343,7 @@ Apply additional filtering after generation:
 
    from rdkit import Chem
 
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Filter by absolute energy threshold
    hartree_to_kcal = 627.509
@@ -384,7 +384,7 @@ Preparing for AutoDock Vina
    import subprocess
 
    # Load Auto3D output
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    for i, mol in enumerate(mols):
        name = mol.GetProp("_Name")
@@ -479,7 +479,7 @@ Preparing for GROMACS
    from rdkit import Chem
 
    # Load Auto3D output
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Export to MOL2 for ACPYPE/Antechamber
    Chem.MolToMolFile(mol, "ligand.mol2")
@@ -507,7 +507,7 @@ Preparing for OpenMM
    from rdkit import Chem
 
    # Load Auto3D output
-   mol = next(Chem.SDMolSupplier("output.sdf"))
+   mol = next(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Export to PDB
    Chem.MolToPDBFile(mol, "ligand.pdb")
@@ -543,7 +543,7 @@ Validation Checks
    from rdkit import Chem
    from rdkit.Chem import AllChem, Descriptors
 
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    for mol in mols:
        name = mol.GetProp("_Name")
@@ -569,7 +569,7 @@ Comparing Conformer Ensembles
    from rdkit.Chem import AllChem
    import numpy as np
 
-   mols = list(Chem.SDMolSupplier("output.sdf"))
+   mols = list(Chem.SDMolSupplier("output.sdf", removeHs=False))
 
    # Group by molecule ID. In a standard output.sdf the _Name is already the
    # molecule ID; the "id@tautN" form only appears in tautomer outputs, so
@@ -614,7 +614,7 @@ Best Practices
    .. code:: console
 
       # Disable isomer enumeration to keep defined stereochemistry
-      auto3d run chiral_compounds.smi --k=1 --no-enumerate-isomer --gpu
+      auto3d run chiral_compounds.smi --k=1 --no-enumerate-isomers --gpu
 
 5. **Energy windows**: Use ``window`` instead of ``k`` when energy cutoff matters
 

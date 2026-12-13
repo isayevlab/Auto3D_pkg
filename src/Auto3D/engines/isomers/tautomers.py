@@ -17,6 +17,7 @@ from rdkit.Chem.EnumerateStereoisomers import EnumerateStereoisomers, StereoEnum
 from rdkit.Chem.MolStandardize import rdMolStandardize
 
 from Auto3D.domain.stereochemistry import enantiomer_key
+from Auto3D.foundation.constants import MAX_STEREOISOMERS
 from Auto3D.foundation.utils.logging_config import get_logger
 from Auto3D.foundation.utils.smi_io import (
     combine_smi,
@@ -218,23 +219,260 @@ def _destroyed_stereo(
 
 
 def _clear_stereo(mol: Chem.Mol, atoms: set[int], bonds: set[int]) -> Chem.Mol:
-    """Clear by setter and re-perceive.
+    """Clear by setter and re-perceive, without collaterally wiping untouched bonds.
 
     Never branch on the stereo spelling: ``STEREOE``/``STEREOZ`` and
     ``STEREOCIS``/``STEREOTRANS`` are the same geometry under RDKit's two
     perception modes.
+
+    In a conjugated system (e.g. ``C/C=C/C=C/C``), clearing ``BondDir`` flags on
+    all single bonds incident to a cleared double bond also clears the shared
+    single bond supporting an adjacent *preserved* double bond, causing
+    ``AssignStereochemistry(..., force=True)`` to wipe the adjacent bond's E/Z
+    geometry. Preserved double bonds are therefore snapshotted beforehand and
+    restored whenever re-perception collaterally cleared them.
     """
     work = Chem.Mol(mol)
     for i in atoms:
         work.GetAtomWithIdx(i).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
-    for b in bonds:
-        bond = work.GetBondWithIdx(b)
-        bond.SetStereo(Chem.BondStereo.STEREONONE)
-        for atom in (bond.GetBeginAtom(), bond.GetEndAtom()):
-            for nb_bond in atom.GetBonds():
-                nb_bond.SetBondDir(Chem.BondDir.NONE)
+    preserved_bonds: list[tuple[int, Chem.BondStereo, list[int]]] = []
+    if bonds:
+        preserved_bonds = [
+            (bond.GetIdx(), bond.GetStereo(), list(bond.GetStereoAtoms()))
+            for bond in work.GetBonds()
+            if bond.GetIdx() not in bonds and bond.GetStereo() != Chem.BondStereo.STEREONONE
+        ]
+        for b in bonds:
+            bond = work.GetBondWithIdx(b)
+            bond.SetStereo(Chem.BondStereo.STEREONONE)
+            for atom in (bond.GetBeginAtom(), bond.GetEndAtom()):
+                for nb_bond in atom.GetBonds():
+                    nb_bond.SetBondDir(Chem.BondDir.NONE)
     Chem.AssignStereochemistry(work, cleanIt=True, force=True)
+    if preserved_bonds:
+        restored = False
+        for bidx, stereo, stereo_atoms in preserved_bonds:
+            bond = work.GetBondWithIdx(bidx)
+            if bond.GetStereo() == Chem.BondStereo.STEREONONE:
+                if len(stereo_atoms) == 2:
+                    bond.SetStereoAtoms(stereo_atoms[0], stereo_atoms[1])
+                bond.SetStereo(stereo)
+                restored = True
+        if restored:
+            Chem.AssignStereochemistry(work, cleanIt=True, force=False)
     return work
+
+
+def _build_tautomer_transition_graph(
+    reference: Chem.Mol,
+    tautomers: list[Chem.Mol],
+) -> tuple[int, list[set[int]], list[list[tuple]], list[tuple]]:
+    """Build the undirected one-step elementary tautomer transition graph.
+
+    Two states share an edge when they differ by a single prototropic 1-H shift:
+    exactly one atom loses 1 H and one atom gains 1 H, at least one of the two
+    atoms is a heteroatom (excluding allylic C-to-C shifts that RDKit's tautomer
+    transforms never perform), and the two endpoints are connected by either a
+    direct bond (1,2-shifts such as isocyanide/phosphonic) or a single connected
+    subgraph of changed/aromatic bonds containing every bond whose order changed
+    in the step.
+
+    Returns ``(ref_idx, adj, sigs, ref_sig)`` where node indices
+    ``0..len(tautomers)-1`` correspond to ``tautomers`` (with ``reference``
+    appended as an extra node if it was not already present verbatim).
+
+    Raises:
+        ValueError: If any tautomer does not share ``reference``'s atom count.
+    """
+    n_atoms = reference.GetNumAtoms()
+    for taut in tautomers:
+        if taut.GetNumAtoms() != n_atoms:
+            raise ValueError(
+                f"tautomer atom count ({taut.GetNumAtoms()}) differs from reference ({n_atoms})"
+            )
+
+    ref_sig = _local_signatures(reference)
+    sigs = [_local_signatures(taut) for taut in tautomers]
+    zs = [atom.GetAtomicNum() for atom in reference.GetAtoms()]
+
+    hs_list = [[atom.GetTotalNumHs() for atom in taut.GetAtoms()] for taut in tautomers]
+    bs_list: list[dict[tuple[int, int], float]] = [
+        {
+            (
+                min(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()),
+                max(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()),
+            ): bond.GetBondTypeAsDouble()
+            for bond in taut.GetBonds()
+        }
+        for taut in tautomers
+    ]
+    ref_hs = [atom.GetTotalNumHs() for atom in reference.GetAtoms()]
+    ref_bs = {
+        (
+            min(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()),
+            max(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()),
+        ): bond.GetBondTypeAsDouble()
+        for bond in reference.GetBonds()
+    }
+
+    ref_idx = next(
+        (
+            i
+            for i, (hs, bs) in enumerate(zip(hs_list, bs_list, strict=True))
+            if hs == ref_hs and bs == ref_bs
+        ),
+        None,
+    )
+    if ref_idx is None:
+        ref_idx = len(tautomers)
+        hs_list.append(ref_hs)
+        bs_list.append(ref_bs)
+        sigs.append(ref_sig)
+
+    n_nodes = len(hs_list)
+    aroms_list = [{edge for edge, order in bs.items() if order == 1.5} for bs in bs_list]
+    changing_atoms = [k for k in range(n_atoms) if len({hs[k] for hs in hs_list}) > 1]
+    all_bond_keys = set().union(*bs_list) if bs_list else set()
+    changing_bonds = [e for e in all_bond_keys if len({bs.get(e) for bs in bs_list}) > 1]
+
+    # Index states by deprotonated H-vector over changing atoms: two states
+    # differ by a 1-H transfer u -> v iff removing 1 H at u from state i equals
+    # removing 1 H at v from state j (with u != v).
+    buckets: dict[tuple[int, ...], list[tuple[int, int]]] = defaultdict(list)
+    for node_idx in range(n_nodes):
+        ch_h = [hs_list[node_idx][k] for k in changing_atoms]
+        for pos, atom_idx in enumerate(changing_atoms):
+            if ch_h[pos] > 0:
+                ch_h[pos] -= 1
+                buckets[tuple(ch_h)].append((node_idx, atom_idx))
+                ch_h[pos] += 1
+
+    adj: list[set[int]] = [set() for _ in range(n_nodes)]
+    for entries in buckets.values():
+        m = len(entries)
+        if m < 2:
+            continue
+        for p in range(m):
+            i, u = entries[p]
+            for q in range(p + 1, m):
+                j, v = entries[q]
+                if i == j or u == v or (zs[u] == 6 and zs[v] == 6) or j in adj[i]:
+                    continue
+                b1, b2 = bs_list[i], bs_list[j]
+                changed = {e for e in changing_bonds if b1.get(e) != b2.get(e)}
+                if not changed and reference.GetBondBetweenAtoms(u, v) is not None:
+                    adj[i].add(j)
+                    adj[j].add(i)
+                    continue
+                pi_edges = changed | aroms_list[i] | aroms_list[j]
+                if not pi_edges:
+                    continue
+                pi_adj: dict[int, set[int]] = defaultdict(set)
+                for a_idx, b_idx in pi_edges:
+                    pi_adj[a_idx].add(b_idx)
+                    pi_adj[b_idx].add(a_idx)
+                if u not in pi_adj or v not in pi_adj:
+                    continue
+                seen = {u}
+                stack = [u]
+                while stack:
+                    cur = stack.pop()
+                    for nb in pi_adj[cur]:
+                        if nb not in seen:
+                            seen.add(nb)
+                            stack.append(nb)
+                if v in seen and all(a_idx in seen and b_idx in seen for a_idx, b_idx in changed):
+                    adj[i].add(j)
+                    adj[j].add(i)
+
+    return ref_idx, adj, sigs, ref_sig
+
+
+def _apply_stereo_rules(
+    reference: Chem.Mol, tautomers: list[Chem.Mol], core: set[int]
+) -> list[Chem.Mol]:
+    """Clear unjustified stereo across ``tautomers`` using both the local
+    hydrogen-migration proxy and exact reachability in the one-step elementary
+    tautomer transition graph.
+
+    On acyclic cores, ``_destroyed_stereo`` already catches every migration
+    through a center; on cyclic cores (e.g. 2,3,4,5-tetrahydroxycyclohexanone),
+    the far arc of the ring can sit inside ``core`` even though no valid
+    proton-transfer step crosses it, bypassing ``_separates_shifted_regions``.
+    Checking reachability in the one-step elementary transition graph through
+    states where the stereo element remains intact guarantees that any center or
+    double bond planarized along every chemically valid route is cleared.
+    """
+    if not tautomers:
+        return []
+
+    ref_idx, adj, sigs, ref_sig = _build_tautomer_transition_graph(reference, tautomers)
+
+    atom_reachable: dict[int, set[int]] = {}
+    for atom in reference.GetAtoms():
+        i = atom.GetIdx()
+        if atom.GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED or i not in core:
+            continue
+        seen = {ref_idx}
+        stack = [ref_idx]
+        while stack:
+            cur = stack.pop()
+            for nb in adj[cur]:
+                if nb not in seen and sigs[nb][i] == ref_sig[i]:
+                    seen.add(nb)
+                    stack.append(nb)
+        atom_reachable[i] = seen
+
+    bond_reachable: dict[tuple[int, int], set[int]] = {}
+    for bond in reference.GetBonds():
+        if bond.GetStereo() == Chem.BondStereo.STEREONONE:
+            continue
+        u, v = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        if not ({u, v} <= core):
+            continue
+        bond_key = (min(u, v), max(u, v))
+        btype = bond.GetBondType()
+        seen = {ref_idx}
+        stack = [ref_idx]
+        while stack:
+            cur = stack.pop()
+            for nb in adj[cur]:
+                if nb in seen:
+                    continue
+                if nb == ref_idx:
+                    nb_bond = reference.GetBondBetweenAtoms(u, v)
+                else:
+                    nb_bond = tautomers[nb].GetBondBetweenAtoms(u, v)
+                if (
+                    nb_bond is not None
+                    and nb_bond.GetBondType() == btype
+                    and sigs[nb][u] == ref_sig[u]
+                    and sigs[nb][v] == ref_sig[v]
+                ):
+                    seen.add(nb)
+                    stack.append(nb)
+        bond_reachable[bond_key] = seen
+
+    cleaned: list[Chem.Mol] = []
+    for idx, taut in enumerate(tautomers):
+        atoms, bonds = _destroyed_stereo(reference, taut, core)
+        for atom in taut.GetAtoms():
+            i = atom.GetIdx()
+            if atom.GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED or i not in core:
+                continue
+            if i not in atom_reachable or idx not in atom_reachable[i]:
+                atoms.add(i)
+        for bond in taut.GetBonds():
+            if bond.GetStereo() == Chem.BondStereo.STEREONONE:
+                continue
+            u, v = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+            bond_key = (min(u, v), max(u, v))
+            if {u, v} <= core and (
+                bond_key not in bond_reachable or idx not in bond_reachable[bond_key]
+            ):
+                bonds.add(bond.GetIdx())
+        cleaned.append(_clear_stereo(taut, atoms, bonds) if (atoms or bonds) else taut)
+    return cleaned
 
 
 def _stereo_classes(mol: Chem.Mol) -> list[int]:
@@ -457,13 +695,67 @@ def _apply_stereo_rule(reference: Chem.Mol, tautomer: Chem.Mol, core: set[int]) 
     return _clear_stereo(tautomer, atoms, bonds)
 
 
-def _expand_cleared(mol: Chem.Mol) -> list[Chem.Mol]:
+def _expand_cleared(
+    mol: Chem.Mol,
+    *,
+    keep_unspecified: set[tuple] | None = None,
+    name: str | None = None,
+) -> list[Chem.Mol]:
     """Give each configuration of a cleared element its own record, mirror pairs
-    collapsed. Used when stereoisomer enumeration is switched off downstream."""
-    options = StereoEnumerationOptions(unique=True, onlyUnassigned=True)
-    isomers = list(EnumerateStereoisomers(mol, options=options))
+    collapsed. Used when stereoisomer enumeration is switched off downstream.
+
+    When ``keep_unspecified`` is given, those stereo elements (elements the user
+    intentionally left unspecified in the input) are temporarily masked during
+    enumeration and cleared back to unspecified afterward so only elements newly
+    opened by tautomerization are expanded.
+    """
+    work = Chem.Mol(mol)
+    mask_atoms: set[int] = set()
+    mask_bonds: set[int] = set()
+    if keep_unspecified:
+        for kind, key in keep_unspecified:
+            if kind == "atom":
+                atom = work.GetAtomWithIdx(key)
+                if atom.GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED:
+                    atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+                    mask_atoms.add(key)
+            elif kind == "bond":
+                u, v = key
+                bond = work.GetBondBetweenAtoms(u, v)
+                if bond is not None and bond.GetStereo() in (
+                    Chem.BondStereo.STEREONONE,
+                    Chem.BondStereo.STEREOANY,
+                ):
+                    nbs_u = [
+                        nb.GetIdx()
+                        for nb in work.GetAtomWithIdx(u).GetNeighbors()
+                        if nb.GetIdx() != v
+                    ]
+                    nbs_v = [
+                        nb.GetIdx()
+                        for nb in work.GetAtomWithIdx(v).GetNeighbors()
+                        if nb.GetIdx() != u
+                    ]
+                    if nbs_u and nbs_v:
+                        bond.SetStereoAtoms(nbs_u[0], nbs_v[0])
+                        bond.SetStereo(Chem.BondStereo.STEREOE)
+                        mask_bonds.add(bond.GetIdx())
+
+    options = StereoEnumerationOptions(
+        unique=True, maxIsomers=MAX_STEREOISOMERS, onlyUnassigned=True
+    )
+    isomers = list(EnumerateStereoisomers(work, options=options))
+    if len(isomers) >= MAX_STEREOISOMERS:
+        label = name if name is not None else Chem.MolToSmiles(mol)
+        logger.warning(
+            "Stereoisomer expansion hit the cap of %d for %r; results may be truncated.",
+            MAX_STEREOISOMERS,
+            label,
+        )
     by_key: dict[tuple, Chem.Mol] = {}
     for isomer in isomers:
+        if mask_atoms or mask_bonds:
+            isomer = _clear_stereo(isomer, mask_atoms, mask_bonds)
         by_key.setdefault(enantiomer_key(Chem.MolToSmiles(isomer)), isomer)
     return list(by_key.values())
 
@@ -548,12 +840,22 @@ class RDKitOrOEChemTautomerEngine:
 
         tautomerOptions = oequacpac.OETautomerOptions()
 
-        for mol in ifs.GetOEGraphMols():
-            for tautomer in oequacpac.OEGetReasonableTautomers(mol, tautomerOptions, self.pKaNorm):
-                oechem.OEWriteMolecule(ofs, tautomer)
+        try:
+            for mol in ifs.GetOEGraphMols():
+                for tautomer in oequacpac.OEGetReasonableTautomers(
+                    mol, tautomerOptions, self.pKaNorm
+                ):
+                    oechem.OEWriteMolecule(ofs, tautomer)
+        finally:
+            ofs.close()
+            ifs.close()
 
-        # Appending input_f smiles into output
-        combine_smi([self.input_f, self.output], self.output)
+        # When pKaNorm is False, merge input_f into output so the original
+        # input tautomer is retained alongside enumerated forms. When pKaNorm
+        # is True, do not re-append un-normalized input records next to the
+        # pH ~7.4 ionized outputs.
+        if not self.pKaNorm:
+            combine_smi([self.input_f, self.output], self.output)
 
     def rd_taut(self) -> None:
         """Enumerate tautomers using RDKit, keeping only justified stereo.
@@ -595,11 +897,19 @@ class RDKitOrOEChemTautomerEngine:
                 logger.warning(f"Skipping molecule {idx!r}: failed to parse {smi!r}")
                 continue
             result = enumerator.Enumerate(mol)
+            if result.status != rdMolStandardize.TautomerEnumeratorStatus.Completed:
+                logger.warning(
+                    "Tautomer enumeration for %r did not complete (status=%s, %d tautomers); "
+                    "results may be truncated.",
+                    idx,
+                    result.status,
+                    len(result),
+                )
             core = set(result.modifiedAtoms)
             try:
                 kept = [
                     taut
-                    for taut in (_apply_stereo_rule(mol, taut, core) for taut in result)
+                    for taut in _apply_stereo_rules(mol, list(result), core)
                     if not _contradicts_reference_stereo(mol, taut)
                 ]
             except ValueError as error:
@@ -667,7 +977,9 @@ class RDKitOrOEChemTautomerEngine:
         expanded: list[tuple[Chem.Mol, str]] = []
         warned: set[str] = set()
         for taut, idx in tautomers:
-            if not _stereo_elements(taut)[1] - open_in_input[idx]:
+            unspec = _stereo_elements(taut)[1]
+            newly_open = unspec - open_in_input[idx]
+            if not newly_open:
                 expanded.append((taut, idx))
                 continue
             if idx not in warned:
@@ -679,7 +991,10 @@ class RDKitOrOEChemTautomerEngine:
                     "species.",
                     idx,
                 )
-            expanded.extend((iso, idx) for iso in _expand_cleared(taut))
+            user_open = unspec & open_in_input[idx]
+            expanded.extend(
+                (iso, idx) for iso in _expand_cleared(taut, keep_unspecified=user_open, name=idx)
+            )
         return expanded
 
     def run(self) -> None:

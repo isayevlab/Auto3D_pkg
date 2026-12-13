@@ -5,6 +5,8 @@ This package provides tools for generating 3D conformers from SMILES/SDF files
 using neural network potentials (AIMNet2, ANI2x, ANI2xt).
 """
 
+from typing import TYPE_CHECKING, Any
+
 
 def _detect_version() -> str:
     """Read the installed distribution version, or "unknown" if not installed.
@@ -82,27 +84,45 @@ _LAZY_API: dict[str, tuple[str, str]] = {
 }
 
 
-# Lazy imports for public API
-def __getattr__(name: str):
-    """Lazy import for public API functions (see _LAZY_API).
+if TYPE_CHECKING:
+    from Auto3D.engines.model_factory import ModelFactory as ModelFactory
+    from Auto3D.engines.model_factory import create_model as create_model
+    from Auto3D.entry.ASE.geometry import opt_geometry as opt_geometry
+    from Auto3D.entry.ASE.thermo import calc_thermo as calc_thermo
+    from Auto3D.entry.auto3D import main as generate_conformers
+    from Auto3D.entry.auto3D import main as main
+    from Auto3D.entry.auto3D import smiles2mols as smiles2mols
+    from Auto3D.entry.SPE import calc_spe as calc_spe
+    from Auto3D.entry.tautomer import get_stable_tautomers as get_stable_tautomers
+    from Auto3D.entry.tautomer import select_tautomers as select_tautomers
+    from Auto3D.foundation.config import Auto3DOptions as Auto3DOptions
+    from Auto3D.foundation.config import OptimizationConfig as OptimizationConfig
+    from Auto3D.orchestration.workflow_workers import ProgressEvent as ProgressEvent
+else:
+    # Lazy imports for public API
+    def __getattr__(name: str) -> Any:
+        """Lazy import for public API functions (see _LAZY_API).
 
-    Design constraint, not a missed optimization: this **must not** cache the
-    resolved object into ``globals()``. Caching would turn every access after
-    the first into a snapshot, i.e. exactly the import-time binding that makes
-    ``from X import y`` capture a stub -- a test that touches ``Auto3D.main``
-    and then patches ``Auto3D.entry.auto3D.main`` would patch nothing, report
-    success, and fail somewhere else entirely (the mechanism written up at
-    length in ``tests/test_lazy_torchani_import.py``). After the first access
-    ``import_module`` is a ``sys.modules`` dict lookup, so a cache buys nothing
-    measurable. Pinned by
-    ``test_import_boundaries.py::test_getattr_does_not_cache_resolved_attributes``.
-    """
-    if name in _LAZY_API:
-        import importlib
+        Design constraint, not a missed optimization: this **must not** cache the
+        resolved object into ``globals()``. Caching would turn every access after
+        the first into a snapshot, i.e. exactly the import-time binding that makes
+        ``from X import y`` capture a stub -- a test that touches ``Auto3D.main``
+        and then patches ``Auto3D.entry.auto3D.main`` would patch nothing, report
+        success, and fail somewhere else entirely (the mechanism written up at
+        length in ``tests/test_lazy_torchani_import.py``). After the first access
+        ``import_module`` is a ``sys.modules`` dict lookup, so a cache buys nothing
+        measurable. Pinned by
+        ``test_import_boundaries.py::test_getattr_does_not_cache_resolved_attributes``.
+        """
+        if name in _LAZY_API:
+            import importlib
 
-        module_name, attr = _LAZY_API[name]
-        return getattr(importlib.import_module(module_name), attr)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+            module_name, attr = _LAZY_API[name]
+            return getattr(importlib.import_module(module_name), attr)
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+del TYPE_CHECKING, Any
 
 
 def __dir__() -> list[str]:

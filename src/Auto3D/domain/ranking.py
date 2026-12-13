@@ -15,6 +15,7 @@ from rdkit import Chem
 from Auto3D.domain.convergence import (
     converged_or_unfiltered,
     has_convergence_flag,
+    thermo_succeeded_or_unfiltered,
 )
 from Auto3D.domain.energy import (
     E_REL_KCAL_PROP,
@@ -22,6 +23,7 @@ from Auto3D.domain.energy import (
     E_TOT_PROP,
     G_HARTREE_PROP,
     G_REL_KCAL_PROP,
+    T_K_PROP,
     e_tot_hartree,
     gibbs_hartree,
 )
@@ -168,6 +170,7 @@ class InputCounts(NamedTuple):
     n_records: int
     n_unparsed: int
     n_unconverged: int
+    n_thermo_failed: int = 0
 
 
 class ConformerRanker:
@@ -179,15 +182,22 @@ class ConformerRanker:
     Args:
         input_path: Path to SDF file containing optimized isomers.
         out_path: Path for output SDF file with selected structures.
-        threshold: RMSD threshold for duplicate removal (Angstrom).
-        k: Select top-k structures per SMILES. None (or False) to disable.
-        window: Select structures within window kcal/mol of minimum.
-                None (or False) to disable.
+        threshold: RMSD threshold for duplicate removal (Angstrom). Must be > 0.
+        k: Select top-k structures per SMILES (>= 1). None to disable.
+        window: Select structures within window kcal/mol of minimum (>= 0.0).
+            None to disable.
         energy_cluster_window: Energy width in eV below which molecules are
             RMSD-compared to each other. A performance knob only -- see
             ``Auto3D.domain.filtering.filter_conformers``, which is Auto3D's
             one conformer filter. Defaults to
             ``Auto3D.foundation.constants.DEFAULT_ENERGY_CLUSTER_WINDOW``.
+        overwrite: Allow writing over an existing `out_path`. Defaults to
+            True, matching what every caller already assumes
+            -- including Auto3D's own pipeline, which always writes
+            into a job directory it just created. A direct caller pointing
+            `out_path` at a file worth keeping can pass False.
+        rank_by: Energy property to select on (``RANK_BY_ELECTRONIC`` or
+            ``RANK_BY_GIBBS``).
         duplicate_energy_tol: Energy tolerance in eV for the duplicate test --
             how far two optimizations of one minimum can land apart on the
             engine that produced these energies, which is a property of that
@@ -196,11 +206,12 @@ class ConformerRanker:
             carries the constant below). ``None`` for a caller with no engine
             to ask, which means
             ``Auto3D.foundation.constants.DEFAULT_DUPLICATE_ENERGY_TOL``.
-        overwrite: Allow writing over an existing `out_path`. Defaults to
-            True, matching what every caller already assumes
-            -- including Auto3D's own pipeline, which always writes
-            into a job directory it just created. A direct caller pointing
-            `out_path` at a file worth keeping can pass False.
+        strip_suffixes: Strip trailing ``_<isomer>_<conformer>`` suffixes from
+            ``_Name`` when grouping and writing output (via :func:`species_id`).
+            Defaults to True (for Auto3D optimizer outputs). Pass False when
+            re-ranking already-decoded or ``calc_thermo`` outputs so distinct
+            molecules whose titles happen to end in ``_<int>_<int>`` (e.g.
+            ``mol_1_2`` and ``mol_1_3``) are not merged.
     """
 
     def __init__(
@@ -214,6 +225,7 @@ class ConformerRanker:
         overwrite: bool = True,
         rank_by: str = RANK_BY_ELECTRONIC,
         duplicate_energy_tol: float | None = None,
+        strip_suffixes: bool = True,
     ) -> None:
         # Same guard the three API entry points run. ConformerRanker is a
         # documented public writer that reads `input_path` and, in `run()`,
@@ -238,6 +250,7 @@ class ConformerRanker:
         self.k = k
         self.window = window
         self.energy_cluster_window = energy_cluster_window
+        self.strip_suffixes = strip_suffixes
         # `None` is "no engine told me", not "no tolerance": the shipped
         # constant then stands in, which is what every caller that does not
         # pass one already got.
@@ -250,11 +263,10 @@ class ConformerRanker:
             )
         #: Which energy selection compares. Electronic by default: a Gibbs
         #: energy exists only after a thermochemistry run, so defaulting to it
-        #: would make the cheap path depend on the expensive one. Duplicate
-        #: detection is deliberately NOT switched with it -- that filter asks
-        #: whether two records are the same structure, which is a question
-        #: about the electronic energy and the geometry, not about which is
-        #: favored at temperature.
+        #: would make the cheap path depend on the expensive one. Passed down
+        #: to ``filter_conformers`` as ``energy_prop`` so duplicate removal
+        #: keeps the lowest-energy representative on the active ranking basis
+        #: (preserving ``k=1`` vs ``k>1`` prefix consistency).
         self.rank_by = rank_by
         self._read_energy_hartree, self._energy_prop, self._rel_prop = _RANK_BASES[rank_by]
         #: Run-level drop tally, keyed by ``Auto3D.domain.filtering.DROP_REASONS``.
@@ -265,6 +277,89 @@ class ConformerRanker:
         #: caller who invokes ``top_k``/``top_window`` directly.
         self._drop_totals: dict[str, int] = {}
 
+    def _group_name_for(self, raw_name: str) -> str:
+        """Map a record's ``_Name`` to its ranking group key."""
+        return species_id(raw_name) if self.strip_suffixes else raw_name.strip()
+
+    def _validate_configuration(self) -> None:
+        """Validate selector bounds, types, and mutual exclusivity up front.
+
+        Runs at the top of ``run()`` before reading any input records, using
+        ``is not None`` (never truthiness) so ``window=0.0`` is accepted,
+        ``k=0`` / ``k=-1`` / ``window=-1.0`` / ``threshold<=0`` / ``bool``
+        arguments are rejected with ``ConfigurationError``, and an empty input
+        without a selector fails cleanly instead of writing a 0-byte SDF.
+        """
+        if isinstance(self.threshold, bool) or not isinstance(self.threshold, (int, float)):
+            raise ConfigurationError(
+                f"threshold must be a positive finite number, got {self.threshold!r}", hint=""
+            )
+        if not math.isfinite(self.threshold) or self.threshold <= 0:
+            raise ConfigurationError(f"threshold must be > 0, got {self.threshold!r}", hint="")
+
+        if self.k is not None:
+            if isinstance(self.k, bool) or not isinstance(self.k, int):
+                raise ConfigurationError(f"k must be an integer >= 1, got {self.k!r}", hint="")
+            if self.k < 1:
+                raise ConfigurationError(f"k must be >= 1, got {self.k!r}", hint="")
+
+        if self.window is not None:
+            if isinstance(self.window, bool) or not isinstance(self.window, (int, float)):
+                raise ConfigurationError(
+                    f"window must be a finite number >= 0, got {self.window!r}", hint=""
+                )
+            if not math.isfinite(self.window) or self.window < 0:
+                raise ConfigurationError(
+                    f"window must be non-negative, got: {self.window} kcal/mol", hint=""
+                )
+
+        # Mutual exclusivity & presence check across SELECTOR_FIELDS. Uses
+        # `is not None` so `window=0.0` counts as provided (and conflicts with
+        # `k=1` rather than being silently ignored), while delegating to
+        # `config.check_selectors_mutually_exclusive` / `config.require_selector`
+        # so error wording and hint keys stay single-sourced.
+        selector_values = {name: getattr(self, name, None) for name in SELECTOR_FIELDS}
+        provided = {name: value for name, value in selector_values.items() if value is not None}
+        if len(provided) > 1:
+            check_selectors_mutually_exclusive(selector_values)
+            got = ", ".join(f"{name}={value!r}" for name, value in provided.items())
+            raise ConfigurationError(
+                f"Only one of {' or '.join(SELECTOR_FIELDS)} may be specified, got {got}"
+            )
+        if not provided:
+            require_selector(self.k, self.window)
+
+    def _check_gibbs_temperature_uniformity(self, name: str, mols: list[Chem.Mol]) -> None:
+        """Raise ``InputValidationError`` if a Gibbs-ranked group spans multiple ``T_K``."""
+        if self.rank_by != RANK_BY_GIBBS:
+            return
+        seen_numeric: set[float] = set()
+        seen_raw: set[str] = set()
+        display: set[str] = set()
+        for mol in mols:
+            if not mol.HasProp(T_K_PROP):
+                continue
+            raw = mol.GetProp(T_K_PROP).strip()
+            if not raw:
+                continue
+            display.add(raw)
+            try:
+                value = float(raw)
+            except ValueError:
+                seen_raw.add(raw)
+            else:
+                if math.isfinite(value):
+                    seen_numeric.add(value)
+                else:
+                    seen_raw.add(raw)
+        if len(seen_numeric) + len(seen_raw) > 1:
+            raise InputValidationError(
+                f"Records for {name!r} span multiple temperatures "
+                f"({', '.join(sorted(display))}); ranking by {G_HARTREE_PROP!r} "
+                "requires a uniform temperature per group because G(T) carries a -T*S term.",
+                hint="Split records by temperature or recompute thermochemistry at one T.",
+            )
+
     def _account(self, result: FilterResult) -> FilterResult:
         """Add ``result``'s drop counts to this run's tally, and return it."""
         for reason, count in result.dropped.items():
@@ -273,28 +368,26 @@ class ConformerRanker:
         return result
 
     def _filter_mols(self, mols: list[Chem.Mol]) -> FilterResult:
-        """Filter molecules to remove duplicates based on RMSD.
+        """Filter molecules to remove duplicates based on RMSD and active energy basis.
 
         Args:
             mols: List of RDKit Mol objects to filter.
 
         Returns:
-            A ``FilterResult``: unique molecules sorted by the ELECTRONIC
-            energy (``E_tot``) -- always, regardless of ``self.rank_by`` --
-            because duplicate detection is a geometry question, not a ranking
-            one. That order is only the RANKING order when ``rank_by`` is
-            RANK_BY_ELECTRONIC; callers that select on another basis (e.g.
-            ``top_k``/``top_window`` on RANK_BY_GIBBS) must re-sort ``kept``
-            on ``self._read_energy_hartree`` before truncating or referencing
-            ``kept[0]`` as the minimum -- see the re-sort in ``top_k`` and
-            ``top_window`` below. Also returns the per-reason drop counts the
-            "nothing survived" messages below need.
+            A ``FilterResult``: unique molecules sorted by ``self._energy_prop``
+            (lowest first) so duplicate removal retains the lowest-energy
+            representative on the active ranking basis (ensuring ``top_k(k=1)``
+            and ``top_k(k>1)[0]`` agree even when a duplicate pair swaps
+            electronic vs. Gibbs order). Callers still re-sort on
+            ``self._read_energy_hartree`` to preserve exact Hartree-precision
+            ordering.
         """
         return filter_conformers(
             mols,
             rmsd_threshold=self.threshold,
             energy_cluster_window=self.energy_cluster_window,
             energy_tol=self.duplicate_energy_tol,
+            energy_prop=self._energy_prop,
         )
 
     def _log_nothing_selected(self, name: str, result: FilterResult) -> None:
@@ -393,9 +486,12 @@ class ConformerRanker:
         Returns:
             List of RDKit Mol objects for top-k structures.
         """
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ConfigurationError(f"k must be an integer >= 1, got {k!r}", hint="")
         name = self._check_name_uniformity(list(df_group["names"]))
 
         df2 = self._sort_by_energy(df_group)
+        self._check_gibbs_temperature_uniformity(name, list(df2["mols"]))
 
         # Optimization: when k=1, skip the expensive RMSD dedup but still
         # apply the validity checks. Return the lowest-energy conformer that
@@ -462,14 +558,19 @@ class ConformerRanker:
         Returns:
             List of RDKit Mol objects within the energy window.
         """
-        names = list(df_group["names"])
-        if window < 0:
+        if isinstance(window, bool) or not isinstance(window, (int, float)):
+            raise ConfigurationError(
+                f"window must be a finite number >= 0, got {window!r}", hint=""
+            )
+        if not math.isfinite(window) or window < 0:
             raise ConfigurationError(
                 f"window must be non-negative, got: {window} kcal/mol", hint=""
             )
+        names = list(df_group["names"])
         name = self._check_name_uniformity(names)
 
         df2 = self._sort_by_energy(df_group)
+        self._check_gibbs_temperature_uniformity(name, list(df2["mols"]))
         result = self._account(self._filter_mols(list(df2["mols"])))
         out_mols = []
 
@@ -541,6 +642,7 @@ class ConformerRanker:
         n_records = 0
         n_unparsed = 0
         n_unconverged = 0
+        n_thermo_failed = 0
         n_unflagged = 0
         # Context-managed so the SDF file handle is released promptly rather than
         # left to GC. The mols are materialized into `mols` inside the block.
@@ -565,9 +667,16 @@ class ConformerRanker:
                 if not converged_or_unfiltered(mol):
                     n_unconverged += 1
                     continue
+                # Skip thermo-failed records (e.g. not_converged, transition_state,
+                # errored calc_thermo records) BEFORE requiring the ranking energy
+                # property, because failed thermo records legitimately omit G_hartree.
+                if not thermo_succeeded_or_unfiltered(mol):
+                    n_thermo_failed += 1
+                    continue
                 if not has_convergence_flag(mol):
                     n_unflagged += 1
-                name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
+                raw_name = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
+                name = raw_name.strip()
                 if not mol.HasProp(self._energy_prop):
                     hint = (
                         f"Add {E_TOT_PROP!r} (Hartree) to every record, or "
@@ -587,7 +696,7 @@ class ConformerRanker:
                         hint=hint,
                     )
                 mols.append(mol)
-                names.append(species_id(mol.GetProp("_Name")))
+                names.append(self._group_name_for(raw_name))
                 energies.append(self._energy_or_refuse(mol, position, name))
         if n_unflagged:
             logger.info(
@@ -600,7 +709,10 @@ class ConformerRanker:
 
         df = pd.DataFrame({"names": names, "energies": energies, "mols": mols})
         counts = InputCounts(
-            n_records=n_records, n_unparsed=n_unparsed, n_unconverged=n_unconverged
+            n_records=n_records,
+            n_unparsed=n_unparsed,
+            n_unconverged=n_unconverged,
+            n_thermo_failed=n_thermo_failed,
         )
         return df, counts
 
@@ -647,9 +759,9 @@ class ConformerRanker:
         """
         for field in SELECTOR_FIELDS:
             value = getattr(self, field, None)
-            if value:
+            if value is not None:
                 return getattr(self, _SELECTORS[field])(df_group, value)
-        # No field in SELECTOR_FIELDS was truthy, so this always raises.
+        # No field in SELECTOR_FIELDS was set, so this always raises.
         require_selector(self.k, self.window)
 
     def _write_results(self, results: list[Chem.Mol]) -> None:
@@ -661,6 +773,7 @@ class ConformerRanker:
         worker) leaves ``self.out_path`` exactly as it was rather than a
         half-written file.
         """
+        other_rel_prop = E_REL_KCAL_PROP if self._rel_prop == G_REL_KCAL_PROP else G_REL_KCAL_PROP
         with (
             atomic_write_path(self.out_path, suffix=".sdf") as tmp_path,
             Chem.SDWriter(tmp_path) as f,
@@ -668,24 +781,28 @@ class ConformerRanker:
             for mol in results:
                 # E_tot arrives in Hartree and leaves in Hartree: every Auto3D
                 # writer stores this property in Hartree (see
-                # Auto3D.domain.energy).
-                # Unit-labeled sibling so consumers can't misread E_tot's units
-                # (E_tot is kept unlabeled for backward compatibility).
-                mol.SetProp(E_TOT_HARTREE_PROP, mol.GetProp(E_TOT_PROP))
+                # Auto3D.domain.energy). Guarded because Gibbs-only inputs
+                # (e.g. external QM exports) may carry G_hartree without E_tot.
+                if mol.HasProp(E_TOT_PROP):
+                    mol.SetProp(E_TOT_HARTREE_PROP, mol.GetProp(E_TOT_PROP))
                 # Named for the basis it was measured on: publishing a Gibbs
                 # ranking as `E_rel(kcal/mol)` would label a dG with the
-                # electronic property's name.
+                # electronic property's name. Clear the non-selected relative
+                # energy so stale values from an upstream run cannot coexist
+                # with fresh ones.
                 mol.SetProp(
                     self._rel_prop,
                     str(float(mol.GetProp("E_rel(eV)")) * EV_TO_KCAL_PER_MOL),
                 )
+                if mol.HasProp(other_rel_prop):
+                    mol.ClearProp(other_rel_prop)
                 mol.ClearProp("E_rel(eV)")
-                # Strip the trailing <isomer>_<conformer> suffix, keeping the
-                # species id intact (see species_id()) so a disambiguated
-                # "KEY_2" is not re-collapsed onto "KEY" in the final output.
-                t = mol.GetProp("_Name")
-                t_simplified = species_id(t)
-                mol.SetProp("_Name", t_simplified)
+                # Strip the trailing <isomer>_<conformer> suffix when enabled,
+                # keeping the species id intact (see species_id()) so a
+                # disambiguated "KEY_2" is not re-collapsed onto "KEY".
+                if self.strip_suffixes and mol.HasProp("_Name"):
+                    t = mol.GetProp("_Name")
+                    mol.SetProp("_Name", species_id(t))
                 f.write(mol)
 
     def run(self) -> list[Chem.Mol]:
@@ -712,18 +829,7 @@ class ConformerRanker:
                 bare ``KeyError('E_tot')`` from inside RDKit.
         """
         logger.info("Begin to select structures that satisfy the requirements...")
-        # Delegated to Auto3D.foundation.config rather than re-implemented
-        # here: Auto3DOptions already enforces this same check via
-        # check_field_bounds, so this is one definition instead of a second
-        # copy that could drift from it and report the same misconfiguration
-        # two different ways depending on whether the caller came through a
-        # config object or constructed ConformerRanker directly. Reading the
-        # field names from SELECTOR_FIELDS also means a third selector added
-        # to that tuple is rejected here too, instead of being accepted by
-        # ConformerRanker(...) alone while Auto3DOptions refuses it.
-        check_selectors_mutually_exclusive(
-            {name: getattr(self, name, None) for name in SELECTOR_FIELDS}
-        )
+        self._validate_configuration()
         results = []
         # Fresh tally per run, so a ranker reused for a second file does not
         # report the first file's drops (see _account).
@@ -743,13 +849,14 @@ class ConformerRanker:
             # hand-maintained list of everything it MIGHT have been, which
             # would leave the reader to work out which, and which would have
             # to be edited by hand every time a filter was added. `_drop_totals` is the tally
-            # `top_k`/`top_window` fed as they ran; the two counts below are
+            # `top_k`/`top_window` fed as they ran; the counts below are
             # the drops `run` itself made, before grouping, which never reach a
             # filter and so are not double-counted.
             totals = dict(self._drop_totals)
             for reason, count in (
                 ("unparsed", counts.n_unparsed),
                 ("unconverged", counts.n_unconverged),
+                ("thermo_failed", counts.n_thermo_failed),
             ):
                 if count:
                     totals[reason] = totals.get(reason, 0) + count

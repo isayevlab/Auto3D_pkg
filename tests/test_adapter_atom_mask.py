@@ -252,3 +252,59 @@ def test_aimnet2_accepts_an_unpadded_equal_size_batch_without_a_mask():
         [_mol("C"), _mol("C")], adapter, torch.device("cpu")
     )
     adapter.forward(coords, species, charges)  # no slot is 0: nothing to misread
+
+
+def test_base_adapter_zeros_nan_forces_on_padded_slots_before_validation():
+    """NNP-6: NaN autograd derivatives on masked-out padded slots must be zeroed
+    BEFORE _validate_outputs, while NaN on real atoms must still raise NumericalError."""
+    from Auto3D.engines.models.adapter import BaseModelAdapter
+    from Auto3D.foundation.exceptions import NumericalError
+
+    class _GhostPairAdapter(BaseModelAdapter):
+        def _energy_graph(self, coords, species, charges, atom_mask=None, mults=None):
+            # Pairwise distance sqrt(sum((x_i - x_j)^2)) on distinct atoms i != j:
+            # two padded ghost atoms both at (0, 0, 0) give r2 = 0 -> inf grad in
+            # sqrt backward -> 0 * inf = NaN in torch.where backward on padded slots
+            # even though the energy masks them out.
+            n_atoms = coords.shape[1]
+            diff = coords[:, :, None, :] - coords[:, None, :, :]
+            eye = torch.eye(n_atoms, device=coords.device, dtype=coords.dtype).unsqueeze(0)
+            r2 = diff.pow(2).sum(dim=-1) + eye
+            dist = torch.sqrt(r2)
+            # Zero out self-pairs (diagonal) and any pair involving a padded slot.
+            real = (species != self.species_pad) if atom_mask is None else atom_mask
+            pair_mask = real[:, :, None] & real[:, None, :] & (eye == 0)
+            dist = torch.where(pair_mask, dist, torch.zeros_like(dist))
+            return dist.sum(dim=(1, 2))
+
+    adapter = _GhostPairAdapter(nn.Identity(), torch.device("cpu"))
+
+    # Real atoms are separated and away from coord_pad=(0,0,0); padded slots
+    # (atoms 2 and 3 of mol 1) sit identically at (0, 0, 0), triggering NaN
+    # gradient strictly on the padded slots.
+    coords = torch.tensor(
+        [
+            [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 1.0]],
+            [[1.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    species = torch.tensor([[6, 1, 1, 1], [8, 1, -1, -1]], dtype=torch.long)
+    charges = torch.zeros(2)
+    atom_mask = torch.tensor([[True, True, True, True], [True, True, False, False]])
+
+    # Premise check: without atom_mask, the padded ghost pair's NaN force trips validation.
+    with pytest.raises(NumericalError, match="NaN.*force"):
+        adapter.forward(coords, species, charges)
+
+    # With atom_mask, padded slots are zeroed BEFORE _validate_outputs -> succeeds cleanly.
+    energy, forces = adapter.forward(coords, species, charges, atom_mask=atom_mask)
+    assert torch.isfinite(energy).all()
+    assert torch.isfinite(forces).all()
+    assert torch.all(forces[1, 2:] == 0.0)
+
+    # Real atoms colliding (atom_mask=True on overlapping slots) MUST still raise!
+    bad_coords = coords.clone()
+    bad_coords[1, 1] = bad_coords[1, 0]
+    with pytest.raises(NumericalError, match="NaN.*force"):
+        adapter.forward(bad_coords, species, charges, atom_mask=atom_mask)
