@@ -17,6 +17,7 @@ so it lives here rather than in ``Auto3D.foundation``.
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -101,27 +102,31 @@ def optimizer_worker_indices(use_gpu: bool, gpu_idx: int | list[int]) -> list[in
     return [gpu_idx[0] if gpu_idx else 0]
 
 
+def _is_same_path(candidate: Path, target: Path) -> bool:
+    """Return True when ``candidate`` and ``target`` identify the same filesystem entry."""
+    try:
+        return os.path.samefile(candidate, target)
+    except OSError:
+        return candidate.resolve() == target.resolve()
+
+
 def housekeeping(job_name: str, folder: str, optimized_structures: str) -> None:
     """Move this job directory's metadata files into a folder.
 
-    Moves every entry of ``job_name`` except the optimized structures file
-    into ``folder``. **Nothing outside ``job_name`` is ever touched**, which
-    is a correctness requirement and not a style preference: the caller
-    (``workflow_workers.optim_rank_wrapper``) tars ``folder``, ``rmtree``s it,
-    and -- under the default ``verbose=False`` -- sends the tarball to trash
-    or, when that is unavailable (the cluster path), plainly ``os.remove``s
-    it. Whatever ends up in ``folder`` is therefore *deleted*.
+    Moves every entry of ``job_name`` except ``folder`` itself and the
+    optimized structures file into ``folder``. **Nothing outside ``job_name``
+    is ever touched**, which is a correctness requirement and not a style
+    preference: the caller (``workflow_workers.optim_rank_wrapper``) runs this
+    only when ``verbose=True``, tars ``folder`` into ``verbose.tar.gz``, and
+    ``rmtree``s ``folder`` afterwards. (When ``verbose=False``, intermediates
+    are removed directly via :func:`cleanup_intermediates` without creating or
+    tarring ``verbose/``.)
 
     The OpenEye logfiles (``oeomega_*``, ``flipper_*``) land inside the chunk
     directory -- ``isomer_engine.oe_isomer`` runs the OpenEye section
     with its working directory set to the directory it owns -- so the loop
     below collects them like any other metadata file, rather than sweeping
-    the **process working directory** (which for an ordinary
-    ``cd ~/project && auto3d run mols.smi --k 1`` is the user's own
-    directory, where a file named e.g. ``~/project/oeomega_settings.txt``
-    would otherwise be moved into the run's ``verbose`` folder and destroyed
-    with it, unrecoverably on the ``os.remove`` path, on *every* run, not
-    only OpenEye ones).
+    the **process working directory**.
 
     Each move is guarded individually: a single file that cannot be moved
     (permissions, a vanished file) must not abandon the rest of the sweep and
@@ -140,11 +145,38 @@ def housekeeping(job_name: str, folder: str, optimized_structures: str) -> None:
     Example:
         >>> housekeeping("/tmp/job1", "/tmp/job1/verbose", "/tmp/job1/output.sdf")
     """
-    files = list(Path(job_name).glob("*"))
-    for file in files:
-        if str(file) == optimized_structures:
+    folder_path = Path(folder)
+    output_path = Path(optimized_structures)
+    for entry in Path(job_name).iterdir():
+        if _is_same_path(entry, folder_path) or _is_same_path(entry, output_path):
             continue
         try:
-            shutil.move(str(file), folder)
+            shutil.move(str(entry), folder)
         except OSError:
-            logger.warning("Could not move %s into %s; leaving it where it is.", file, folder)
+            logger.warning("Could not move %s into %s; leaving it where it is.", entry, folder)
+
+
+def cleanup_intermediates(job_dir: str, optimized_structures: str) -> None:
+    """Directly delete intermediate files/directories inside ``job_dir``.
+
+    Preserves ``optimized_structures`` (compared via ``os.path.samefile`` with
+    ``Path.resolve()`` fallback) and leaves everything outside ``job_dir``
+    untouched. Used when ``verbose=False`` so non-verbose runs neither create
+    a ``verbose/`` staging directory nor compress intermediates into a tarball
+    only to delete it immediately afterwards.
+
+    Args:
+        job_dir: Chunk job directory containing intermediate files.
+        optimized_structures: Path to the final output file to preserve.
+    """
+    output_path = Path(optimized_structures)
+    for entry in Path(job_dir).iterdir():
+        if _is_same_path(entry, output_path):
+            continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError:
+            logger.warning("Could not remove %s; leaving it where it is.", entry)

@@ -241,3 +241,89 @@ def test_worker_progress_bars_off_restores_on_exception(monkeypatch):
             assert os.environ["AUTO3D_PROGRESS"] == "off"
             raise ValueError("boom")
     assert "AUTO3D_PROGRESS" not in os.environ
+
+
+def test_attach_run_log_handlers_propagates_debug_level():
+    from Auto3D.orchestration.workflow_workers import _attach_run_log_handlers
+
+    q: queue.Queue = queue.Queue()
+    auto3d_lo = logging.getLogger("auto3d")
+    auto3d_hi = logging.getLogger("Auto3D")
+    saved_levels = (auto3d_lo.level, auto3d_hi.level)
+    added = _attach_run_log_handlers(q, level=logging.DEBUG)
+    try:
+        assert auto3d_lo.level == logging.DEBUG
+        assert auto3d_hi.level == logging.DEBUG
+        logging.getLogger("Auto3D.test_debug_propagation").debug("debug trace")
+        assert not q.empty()
+        assert q.get_nowait().getMessage() == "debug trace"
+    finally:
+        for logger_name, handler in added:
+            logging.getLogger(logger_name).removeHandler(handler)
+        auto3d_lo.setLevel(saved_levels[0])
+        auto3d_hi.setLevel(saved_levels[1])
+
+
+def test_logger_process_respects_debug_level_closes_file_handler_and_skips_file_only_stderr(
+    tmp_path, capfd
+):
+    from Auto3D.orchestration.workflow_workers import logger_process
+
+    log_path = tmp_path / "Auto3D.log"
+    q: queue.Queue = queue.Queue()
+
+    debug_rec = logging.LogRecord(
+        name="Auto3D.test",
+        level=logging.DEBUG,
+        pathname=__file__,
+        lineno=1,
+        msg="debug line for run log",
+        args=(),
+        exc_info=None,
+    )
+    parent_warn = logging.LogRecord(
+        name="Auto3D.reconciliation",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="parent warning file only",
+        args=(),
+        exc_info=None,
+    )
+    parent_warn._auto3d_file_only = True
+    worker_warn = logging.LogRecord(
+        name="auto3d",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="worker warning reaches stderr",
+        args=(),
+        exc_info=None,
+    )
+
+    q.put(debug_rec)
+    q.put(parent_warn)
+    q.put(worker_warn)
+    q.put(None)
+
+    auto3d_lo = logging.getLogger("auto3d")
+    before_handlers = list(auto3d_lo.handlers)
+    before_level = auto3d_lo.level
+    try:
+        logger_process(q, str(log_path), level=logging.DEBUG)
+    finally:
+        auto3d_lo.setLevel(before_level)
+
+    # Handlers attached inside logger_process must have been removed & closed in finally.
+    assert list(auto3d_lo.handlers) == before_handlers
+
+    err = capfd.readouterr().err
+    log_text = log_path.read_text()
+
+    assert "debug line for run log" in log_text
+    assert "parent warning file only" in log_text
+    assert "worker warning reaches stderr" in log_text
+
+    assert "debug line for run log" not in err
+    assert "parent warning file only" not in err
+    assert "worker warning reaches stderr" in err

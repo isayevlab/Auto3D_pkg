@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from Auto3D.domain.id_mapping import decode_ids
-from Auto3D.engines.model_factory import ModelFactory
 from Auto3D.foundation.exceptions import OptimizationError
 from Auto3D.foundation.utils.logging_config import get_logger
 from Auto3D.foundation.utils.reconciliation import find_ids_not_in_sdf, find_smiles_not_in_sdf
@@ -185,9 +184,6 @@ class FinalizeMixin:
         # missing.
         self._reconcile_output(path_output)
 
-        # Clear model cache to free GPU memory
-        ModelFactory.clear_cache()
-
         return path_output
 
     def _reconcile_output(self, path_output: str) -> None:
@@ -202,8 +198,11 @@ class FinalizeMixin:
         Args:
             path_output: Path to the final, decoded output SDF.
         """
+        strip_tautomers = bool(self.config.enumerate_tautomer)
         if self.config.input_format == "smi":
-            missing = find_smiles_not_in_sdf(self.config.path, path_output)
+            missing = find_smiles_not_in_sdf(
+                self.config.path, path_output, strip_tautomers=strip_tautomers
+            )
             self.failures = [mol_id for mol_id, _smiles in missing]
         elif self.config.input_format == "sdf":
             # find_smiles_not_in_sdf reads its expected-IDs list from a .smi
@@ -211,7 +210,9 @@ class FinalizeMixin:
             # the SDF-native equivalent (reads _Name directly from the source
             # SDF), so SDF input gets the same reconciliation coverage instead
             # of silently skipping it.
-            self.failures = find_ids_not_in_sdf(self.config.path, path_output)
+            self.failures = find_ids_not_in_sdf(
+                self.config.path, path_output, strip_tautomers=strip_tautomers
+            )
         else:
             # _validate_input already rejects any other extension before this
             # point is ever reached.

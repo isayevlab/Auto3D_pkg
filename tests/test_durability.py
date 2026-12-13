@@ -1056,15 +1056,14 @@ class TestOutputOverwriteGuard:
 class TestHousekeepingStaysInsideTheJobDirectory:
     """`housekeeping` must never touch a file outside the directory it is given.
 
-    Everything `housekeeping` moves into `folder` is *deleted*:
-    `workflow_workers.optim_rank_wrapper` tars `folder`, `rmtree`s it and --
-    under the default `verbose=False` -- sends the tarball to trash, falling
-    back to a plain `os.remove` when `send2trash` is unavailable (the cluster
-    path). So the second loop this function used to carry, which globbed
-    `Path(".")` -- the *process working directory*, i.e. the user's own shell
-    directory for an ordinary `auto3d run` -- for `oeomega_*`/`flipper_*` and
-    moved the hits into `folder`, was a destructive write to a directory
-    Auto3D does not own. It ran on every run, not only OpenEye ones.
+    Everything `housekeeping` moves into `folder` is archived into
+    `verbose.tar.gz` (when `verbose=True`), while `verbose=False` removes
+    intermediates directly via `cleanup_intermediates`. So the second loop
+    `housekeeping` used to carry, which globbed `Path(".")` -- the *process
+    working directory*, i.e. the user's own shell directory for an ordinary
+    `auto3d run` -- for `oeomega_*`/`flipper_*` and moved the hits into
+    `folder`, was a destructive write to a directory Auto3D does not own. It
+    ran on every run, not only OpenEye ones.
 
     This is the third data-loss path of this effort and the second one that a
     search *by operation* still nearly missed: the earlier audit did grep
@@ -1187,6 +1186,137 @@ class TestHousekeepingStaysInsideTheJobDirectory:
         assert Path(os.getcwd()).resolve() == Path(os.path.realpath(project)), (
             "oe_isomer did not restore the working directory"
         )
+
+    def test_non_verbose_cleans_intermediates_directly_without_tarball(self, job_dir, monkeypatch):
+        """When verbose=False, intermediates are deleted directly with no verbose/ or tarball."""
+        import logging as logging_mod
+        import queue as queue_mod
+        import tarfile
+
+        import Auto3D.orchestration.workflow_workers as ww
+        from Auto3D.foundation.config import Auto3DOptions
+
+        chunk = job_dir / "job1"
+        chunk.mkdir()
+        chunk_smi = chunk / "c1.smi"
+        chunk_smi.write_text("CCO 0\n")
+        (chunk / "smiles_enumerated.smi").write_text("CCO 0\n")
+        nested_tmp = chunk / "rdk_tmp"
+        nested_tmp.mkdir()
+        (nested_tmp / "scratch.sdf").write_text("scratch\n")
+
+        class _WritingOptimizer:
+            def __init__(self, in_f, out_f, *, adapter, device, config, progress_cb=None):
+                self._out = out_f
+
+            def run(self):
+                Path(self._out).write_text("optimized\n")
+                return True
+
+        class _WritingRanker:
+            def __init__(self, input_path, out_path, threshold, **kwargs):
+                self._out = out_path
+
+            def run(self):
+                Path(self._out).write_bytes(b"RANKED OUTPUT\n")
+                return []
+
+        def _forbid_tar(*a, **k):
+            raise AssertionError("verbose=False must not create a verbose.tar.gz tarball")
+
+        monkeypatch.setattr(ww, "create_model", lambda *a, **k: FakeAdapter())
+        monkeypatch.setattr(ww, "Optimizer", _WritingOptimizer)
+        monkeypatch.setattr(ww, "ConformerRanker", _WritingRanker)
+        monkeypatch.setattr(tarfile, "open", _forbid_tar)
+
+        loggers = (logging_mod.getLogger("auto3d"), logging_mod.getLogger("Auto3D"))
+        saved = {lg: (list(lg.handlers), lg.level) for lg in loggers}
+        q: queue_mod.Queue = queue_mod.Queue()
+        q.put((str(chunk / "smiles_enumerated.sdf"), str(chunk_smi), str(chunk), 1))
+        q.put("Done")
+        args = Auto3DOptions(path="x.smi", k=1, use_gpu=False, verbose=False)
+        try:
+            ww.optim_rank_wrapper(
+                args,
+                args.to_optimization_config(batchsize_atoms=args.batchsize_atoms),
+                q,
+                queue_mod.Queue(),
+                gpu_idx=0,
+            )
+        finally:
+            for lg, (handlers, lvl) in saved.items():
+                lg.handlers[:] = handlers
+                lg.setLevel(lvl)
+
+        output = chunk / "c1_3d.sdf"
+        assert output.read_bytes() == b"RANKED OUTPUT\n"
+        assert sorted(p.name for p in chunk.iterdir()) == ["c1_3d.sdf"]
+        assert not (chunk / "verbose").exists()
+        assert not (chunk / "verbose.tar.gz").exists()
+
+    def test_verbose_true_preserves_tarball_and_removes_staging_dir(self, job_dir, monkeypatch):
+        """When verbose=True, intermediates are archived into verbose.tar.gz."""
+        import logging as logging_mod
+        import queue as queue_mod
+        import tarfile
+
+        import Auto3D.orchestration.workflow_workers as ww
+        from Auto3D.foundation.config import Auto3DOptions
+
+        chunk = job_dir / "job1"
+        chunk.mkdir()
+        chunk_smi = chunk / "c1.smi"
+        chunk_smi.write_text("CCO 0\n")
+        (chunk / "smiles_enumerated.smi").write_text("CCO 0\n")
+
+        class _WritingOptimizer:
+            def __init__(self, in_f, out_f, *, adapter, device, config, progress_cb=None):
+                self._out = out_f
+
+            def run(self):
+                Path(self._out).write_text("optimized\n")
+                return True
+
+        class _WritingRanker:
+            def __init__(self, input_path, out_path, threshold, **kwargs):
+                self._out = out_path
+
+            def run(self):
+                Path(self._out).write_bytes(b"RANKED OUTPUT\n")
+                return []
+
+        monkeypatch.setattr(ww, "create_model", lambda *a, **k: FakeAdapter())
+        monkeypatch.setattr(ww, "Optimizer", _WritingOptimizer)
+        monkeypatch.setattr(ww, "ConformerRanker", _WritingRanker)
+
+        loggers = (logging_mod.getLogger("auto3d"), logging_mod.getLogger("Auto3D"))
+        saved = {lg: (list(lg.handlers), lg.level) for lg in loggers}
+        q: queue_mod.Queue = queue_mod.Queue()
+        q.put((str(chunk / "smiles_enumerated.sdf"), str(chunk_smi), str(chunk), 1))
+        q.put("Done")
+        args = Auto3DOptions(path="x.smi", k=1, use_gpu=False, verbose=True)
+        try:
+            ww.optim_rank_wrapper(
+                args,
+                args.to_optimization_config(batchsize_atoms=args.batchsize_atoms),
+                q,
+                queue_mod.Queue(),
+                gpu_idx=0,
+            )
+        finally:
+            for lg, (handlers, lvl) in saved.items():
+                lg.handlers[:] = handlers
+                lg.setLevel(lvl)
+
+        output = chunk / "c1_3d.sdf"
+        tarball = chunk / "verbose.tar.gz"
+        assert output.read_bytes() == b"RANKED OUTPUT\n"
+        assert tarball.is_file()
+        assert not (chunk / "verbose").exists()
+        with tarfile.open(tarball, "r:gz") as tf:
+            names = set(tf.getnames())
+        assert "verbose/smiles_enumerated.smi" in names
+        assert "verbose/c1_3d.sdf" not in names
 
 
 class TestOmegaModeValidation:

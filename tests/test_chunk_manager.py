@@ -1014,5 +1014,131 @@ class TestLogging:
         mock_logger.info.assert_called_once_with("Test message")
 
 
+class TestHpcCgroupMultiGpuAndCpuCap:
+    """ARCH-5 regression tests for cgroup hierarchy walking, multi-GPU probing,
+    negative/empty gpu_idx guards, and CPU-RAM capping of chunk_size."""
+
+    def test_cgroup_v2_hierarchy_walks_ancestors_and_subtracts_current(self, tmp_path, monkeypatch):
+        from Auto3D.orchestration.chunk_manager import _cgroup_memory_limit_bytes
+
+        cg_root = tmp_path / "cgroup"
+        job_dir = cg_root / "slurm" / "uid_1000" / "job_42"
+        step_dir = job_dir / "step_0"
+        step_dir.mkdir(parents=True)
+
+        (cg_root / "memory.max").write_text("max\n")
+        # Ancestor job cgroup has 16 GiB limit with 6 GiB used -> 10 GiB headroom.
+        (job_dir / "memory.max").write_text(str(16 * 1024**3) + "\n")
+        (job_dir / "memory.current").write_text(str(6 * 1024**3) + "\n")
+        # Leaf step cgroup has 12 GiB limit with 1 GiB used -> 11 GiB headroom.
+        (step_dir / "memory.max").write_text(str(12 * 1024**3) + "\n")
+        (step_dir / "memory.current").write_text(str(1 * 1024**3) + "\n")
+
+        proc_cg = tmp_path / "proc_cgroup"
+        proc_cg.write_text("0::/slurm/uid_1000/job_42/step_0\n")
+
+        monkeypatch.setattr(Auto3D.orchestration.chunk_manager, "PROC_SELF_CGROUP_PATH", proc_cg)
+        monkeypatch.setattr(Auto3D.orchestration.chunk_manager, "CGROUP_FS_ROOT", cg_root)
+
+        assert _cgroup_memory_limit_bytes() == 10 * 1024**3
+
+    def test_cgroup_v1_hierarchy_walks_and_ignores_unlimited_sentinel(self, tmp_path, monkeypatch):
+        from Auto3D.orchestration.chunk_manager import _cgroup_memory_limit_bytes
+
+        cg_root = tmp_path / "cgroup"
+        v1_job = cg_root / "memory" / "slurm" / "job_7"
+        v1_step = v1_job / "step_0"
+        v1_step.mkdir(parents=True)
+
+        # Root has the classic v1 unlimited sentinel (PAGE_SIZE-aligned LLONG_MAX).
+        (cg_root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n")
+        (v1_job / "memory.limit_in_bytes").write_text(str(8 * 1024**3) + "\n")
+        (v1_job / "memory.usage_in_bytes").write_text(str(2 * 1024**3) + "\n")
+
+        proc_cg = tmp_path / "proc_cgroup"
+        proc_cg.write_text("4:memory:/slurm/job_7/step_0\n")
+
+        monkeypatch.setattr(Auto3D.orchestration.chunk_manager, "PROC_SELF_CGROUP_PATH", proc_cg)
+        monkeypatch.setattr(Auto3D.orchestration.chunk_manager, "CGROUP_FS_ROOT", cg_root)
+
+        assert _cgroup_memory_limit_bytes() == 6 * 1024**3
+
+    def test_gpu_free_memory_rejects_negative_index_without_indexing_cuda_visible_devices(
+        self, monkeypatch
+    ):
+        from Auto3D.orchestration.chunk_manager import _gpu_free_memory_gb
+
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+        monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+        called = []
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: called.append(1))
+
+        assert _gpu_free_memory_gb(-1) is None
+        assert not called
+
+    def test_multi_gpu_probes_all_devices_and_takes_minimum_vram(self, tmp_path, monkeypatch):
+        probed = []
+        vram_by_idx = {0: 40, 1: 12, 2: 24}
+
+        def fake_probe(idx):
+            probed.append(idx)
+            return vram_by_idx[idx]
+
+        monkeypatch.setattr(Auto3D.orchestration.chunk_manager, "_gpu_free_memory_gb", fake_probe)
+        monkeypatch.setattr(
+            Auto3D.orchestration.chunk_manager, "CGROUP_MEMORY_MAX_PATH", tmp_path / "absent"
+        )
+        monkeypatch.setattr(
+            Auto3D.orchestration.chunk_manager, "CGROUP_V1_LIMIT_PATH", tmp_path / "absent-v1"
+        )
+        monkeypatch.setattr(
+            Auto3D.orchestration.chunk_manager.psutil,
+            "virtual_memory",
+            lambda: MagicMock(total=128 * 1024**3, available=64 * 1024**3),
+        )
+
+        config = Auto3DOptions(path="test.smi", k=1, use_gpu=True, gpu_idx=[0, 1, 2])
+        manager = ChunkManager(config, tmp_path / "in.smi", "smi", tmp_path)
+        memory_gb, chunk_size, num_jobs = manager.calculate_memory_and_chunks()
+
+        assert probed == [0, 1, 2]
+        assert memory_gb == 12
+        assert num_jobs == 3
+        assert chunk_size == 12 * config.capacity
+
+    def test_gpu_chunk_size_capped_by_host_cpu_ram(self, tmp_path, monkeypatch):
+        """An 80 GB GPU on a 16 GB Slurm job must cap chunk_size by host CPU RAM
+        while keeping GPU memory_gb=80 for GPU batch sizing."""
+        monkeypatch.setattr(
+            Auto3D.orchestration.chunk_manager, "_gpu_free_memory_gb", lambda idx: 80
+        )
+        limit = tmp_path / "memory.max"
+        limit.write_text(str(16 * 1024**3) + "\n")
+        monkeypatch.setattr(Auto3D.orchestration.chunk_manager, "CGROUP_MEMORY_MAX_PATH", limit)
+        monkeypatch.setattr(
+            Auto3D.orchestration.chunk_manager.psutil,
+            "virtual_memory",
+            lambda: MagicMock(total=256 * 1024**3, available=128 * 1024**3),
+        )
+
+        config = Auto3DOptions(path="test.smi", k=1, use_gpu=True, gpu_idx=0, capacity=42)
+        manager = ChunkManager(config, tmp_path / "in.smi", "smi", tmp_path)
+        memory_gb, chunk_size, num_jobs = manager.calculate_memory_and_chunks()
+
+        assert memory_gb == 80
+        assert chunk_size == 16 * 42
+        assert num_jobs == 1
+
+    def test_chunk_manager_rejects_empty_and_negative_gpu_idx(self, tmp_path):
+        from Auto3D.foundation.exceptions import ConfigurationError
+
+        for bad_idx in ([], -1, [0, -2]):
+            config = Auto3DOptions(path="test.smi", k=1, use_gpu=True, gpu_idx=0)
+            config.gpu_idx = bad_idx
+            manager = ChunkManager(config, tmp_path / "in.smi", "smi", tmp_path)
+            with pytest.raises(ConfigurationError, match="gpu_idx"):
+                manager.calculate_memory_and_chunks()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

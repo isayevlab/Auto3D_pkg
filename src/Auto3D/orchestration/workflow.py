@@ -186,6 +186,7 @@ class WorkflowOrchestrator(RunLoggingMixin, SupervisorMixin, FinalizeMixin):
         self._logger_p: BaseProcess | None = None
         self._logging_manager: SyncManager | None = None
         self._log_handler: _DropOnFullQueueHandler | None = None
+        self._auto3d_log_handler: _DropOnFullQueueHandler | None = None
         # Absolute atom batch size for optimization: the config's per-gigabyte
         # `batchsize_atoms` scaled by the memory ChunkManager measures, set in
         # _prepare_chunks and handed to the workers as an OptimizationConfig in
@@ -382,6 +383,13 @@ class WorkflowOrchestrator(RunLoggingMixin, SupervisorMixin, FinalizeMixin):
         self.job_name = f"{input_file.stem}_{self.config.job_name}"
         self.job_dir = input_file.parent / self.job_name
 
+        if self.job_dir.resolve().parent != input_file.parent.resolve():
+            raise ConfigurationError(
+                f"Invalid job_name {self.config.job_name!r}: job directory {self.job_dir} "
+                f"escapes input directory {input_file.parent}.",
+                hint="",
+            )
+
         try:
             self.job_dir.mkdir()
         except FileExistsError:
@@ -444,23 +452,34 @@ class WorkflowOrchestrator(RunLoggingMixin, SupervisorMixin, FinalizeMixin):
     def _setup_logging(self) -> None:
         """Initialize logging infrastructure."""
         logging_path = self.job_dir / "Auto3D.log"
+        log_level = logging.DEBUG if self.config.verbose else logging.INFO
         self._logging_manager = self._start_manager()
-        self.logging_queue = self._logging_manager.Queue(999)
+        logging_queue = self._logging_manager.Queue(999)
+        self.logging_queue = logging_queue
 
         # Start logging process
         logger_p = self.mp_context.Process(
             target=logger_process,
-            args=(self.logging_queue, str(logging_path)),
+            args=(logging_queue, str(logging_path), log_level),
             daemon=True,
         )
         logger_p.start()
         self._logger_p = logger_p
 
-        # Configure main process logger
+        # Configure main process loggers: attach run-log queue handlers to both
+        # "auto3d" and "Auto3D" so parent diagnostics (id_mapping,
+        # reconciliation, sdf_io, etc.) reach Auto3D.log as well as worker logs.
+        # Mark them file_only=True so logger_process's stderr handler does not
+        # duplicate WARNING/ERROR lines already written by parent's stderr handler.
         self.logger = logging.getLogger("auto3d")
-        self._log_handler = _DropOnFullQueueHandler(self.logging_queue)
+        self._log_handler = _DropOnFullQueueHandler(logging_queue, file_only=True)
         self.logger.addHandler(self._log_handler)
-        self.logger.setLevel(logging.INFO)
+        self.logger.setLevel(log_level)
+
+        auto3d_logger = logging.getLogger("Auto3D")
+        self._auto3d_log_handler = _DropOnFullQueueHandler(logging_queue, file_only=True)
+        auto3d_logger.addHandler(self._auto3d_log_handler)
+        auto3d_logger.setLevel(log_level)
 
         # Log banner
         self._log_banner()
@@ -477,7 +496,7 @@ class WorkflowOrchestrator(RunLoggingMixin, SupervisorMixin, FinalizeMixin):
             input_path=self.input_path,
             input_format=self.config.input_format,
             job_dir=self.job_dir,
-            workflow_logger=self.logger,
+            workflow_logger=None if self._auto3d_log_handler is not None else self.logger,
         )
         chunk_info = chunk_manager.prepare_chunks()
         # Capture the memory-scaled batch size for the optimization workers.

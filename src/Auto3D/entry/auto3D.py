@@ -184,6 +184,9 @@ def smiles2mols(
         OptimizationError: If no input SMILES embedded a usable 3D conformer,
             so nothing reached the optimizer.
     """
+    # Configure logging based on verbose setting (matching main())
+    configure_logging(verbose=args.verbose)
+
     if args.use_parallel_embedding and not parallel_embedding:
         # One line, and only in this direction: the question a debug log has to
         # answer is why a run whose config asked for parallel embedding embedded
@@ -280,7 +283,19 @@ def smiles2mols(
         # range-checks gpu_idx for this entry point, but get_device is where
         # every other caller, incl. calc_spe/opt_geometry/calc_thermo, gets
         # that check).
-        idx = args.gpu_idx if isinstance(args.gpu_idx, int) else args.gpu_idx[0]
+        if isinstance(args.gpu_idx, int):
+            idx = args.gpu_idx
+        elif isinstance(args.gpu_idx, list):
+            if not args.gpu_idx:
+                if args.use_gpu:
+                    raise ConfigurationError("gpu_idx must not be empty when use_gpu=True.")
+                idx = 0
+            else:
+                idx = args.gpu_idx[0]
+        else:
+            raise ConfigurationError(
+                f"gpu_idx must be an integer or list of integers, got {args.gpu_idx!r}."
+            )
         device = get_device(idx, use_gpu=args.use_gpu)
         # `batchsize_atoms` on the config is a per-gigabyte figure, so this
         # entry point measures memory and scales it exactly as main() does --

@@ -175,5 +175,54 @@ def test_housekeeping_sweep_is_per_file_robust(tmp_path, monkeypatch):
     assert len(moved) == 1, f"Expected 1 moved file, got {[f.name for f in moved]}"
 
 
+def test_housekeeping_skips_verbose_folder_and_compares_resolved_paths(tmp_path, caplog):
+    """housekeeping must skip the destination folder itself without warning
+    and preserve optimized_structures even when spelled via a non-canonical path."""
+    import logging
+
+    job = tmp_path / "job"
+    job.mkdir()
+    verbose = job / "verbose"
+    verbose.mkdir()
+    output = job / "output.sdf"
+    output.write_text("ranked\n")
+    (job / "intermediate.smi").write_text("CCO 0\n")
+
+    non_canonical_output = str(job / "." / "output.sdf")
+    with caplog.at_level(logging.WARNING, logger="Auto3D"):
+        housekeeping(str(job), str(verbose), non_canonical_output)
+
+    assert output.exists()
+    assert (verbose / "intermediate.smi").exists()
+    assert not any("Could not move" in r.message for r in caplog.records), caplog.text
+
+
+def test_cleanup_intermediates_deletes_files_dirs_and_symlinks_preserving_output(tmp_path):
+    """cleanup_intermediates directly removes non-output entries without following dir symlinks."""
+    from Auto3D.orchestration.job_layout import cleanup_intermediates
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    precious = outside / "keep.txt"
+    precious.write_text("keep\n")
+
+    job = tmp_path / "job"
+    job.mkdir()
+    output = job / "chunk_3d.sdf"
+    output.write_text("ranked\n")
+    (job / "smiles_enumerated.smi").write_text("CCO 0\n")
+    subdir = job / "rdk_tmp"
+    subdir.mkdir()
+    (subdir / "tmp.sdf").write_text("tmp\n")
+    dir_link = job / "link_to_outside"
+    dir_link.symlink_to(outside)
+
+    cleanup_intermediates(str(job), str(job / "." / "chunk_3d.sdf"))
+
+    assert sorted(p.name for p in job.iterdir()) == ["chunk_3d.sdf"]
+    assert output.read_text() == "ranked\n"
+    assert precious.read_text() == "keep\n"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

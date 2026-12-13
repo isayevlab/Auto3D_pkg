@@ -243,28 +243,62 @@ class TestChunkCreation:
 
 
 class TestIsomerWrapperFailure:
-    """Tests that isomer_wrapper emits sentinels even when generation fails."""
+    """Tests that isomer_wrapper isolates per-chunk errors and always emits sentinels."""
 
     def test_isomer_wrapper_emits_sentinels_on_failure(self, monkeypatch):
-        """If isomer generation raises, every optimizer must still get a 'Done' sentinel."""
-
+        """Per-chunk errors are isolated and every optimizer still gets a 'Done' sentinel."""
         from Auto3D.entry.auto3D import isomer_wrapper
         from Auto3D.foundation.config import Auto3DOptions
 
         args = Auto3DOptions(path="x.smi", k=1, gpu_idx=[0, 1])
         args.input_format = "smi"
-        q = mp.Manager().Queue()
-        logq = mp.Manager().Queue()
+        q: queue.Queue = queue.Queue()
+        logq: queue.Queue = queue.Queue()
 
-        # chunk_info points at a nonexistent dir so engine.run() raises inside the worker
-        with pytest.raises(Exception):
+        # chunk_info points at a nonexistent dir so engine.run() raises inside the
+        # chunk loop; per-chunk isolation logs the failure and continues, then
+        # `finally` still emits one "Done" sentinel per GPU.
+        with _restored_worker_globals():
             isomer_wrapper([("/nonexistent/chunk.smi", "/nonexistent")], args, q, logq)
 
         drained = []
         while not q.empty():
             drained.append(q.get())
-        # one "Done" per GPU even though generation failed
-        assert drained.count("Done") == 2
+        assert drained == ["Done", "Done"]
+
+    def test_isomer_wrapper_reraises_config_error_and_emits_sentinels(self, tmp_path, monkeypatch):
+        """Configuration-class errors stop the worker and still emit 'Done' sentinels."""
+        import Auto3D.orchestration.workflow_workers as ww
+        from Auto3D.foundation.config import Auto3DOptions
+
+        class _BadConfigEngine:
+            def run(self):
+                raise ConfigurationError("invalid isomer configuration")
+
+        monkeypatch.setattr(
+            ww.IsomerEngineFactory, "create", staticmethod(lambda **kw: _BadConfigEngine())
+        )
+
+        args = Auto3DOptions(path="x.smi", k=1, gpu_idx=[0, 1])
+        args.input_format = "smi"
+        q: queue.Queue = queue.Queue()
+        logq: queue.Queue = queue.Queue()
+
+        with _restored_worker_globals(), pytest.raises(ConfigurationError, match="invalid isomer"):
+            ww.isomer_wrapper(
+                [
+                    (str(tmp_path / "c1.smi"), str(tmp_path)),
+                    (str(tmp_path / "c2.smi"), str(tmp_path)),
+                ],
+                args,
+                q,
+                logq,
+            )
+
+        drained = []
+        while not q.empty():
+            drained.append(q.get())
+        assert drained == ["Done", "Done"]
 
 
 @contextlib.contextmanager
@@ -1631,12 +1665,14 @@ class TestFinalizeOutputReconciliation:
         config.input_format = "smi"
         orch._reconcile_output(str(tmp_path / "out.sdf"))
         assert smi_calls, "find_smiles_not_in_sdf was not called from _reconcile_output"
+        assert smi_calls[0][1] == {"strip_tautomers": False}
         assert not id_calls
 
         smi_calls.clear()
         config.input_format = "sdf"
         orch._reconcile_output(str(tmp_path / "out.sdf"))
         assert id_calls, "find_ids_not_in_sdf was not called from _reconcile_output"
+        assert id_calls[0][1] == {"strip_tautomers": False}
         assert not smi_calls
 
 
@@ -2029,9 +2065,6 @@ def test_optim_rank_wrapper_applies_torch_config(tmp_path, monkeypatch):
 
 def test_shutdown_logging_removes_handler_and_stops_manager(tmp_path):
     """One handler and one SyncManager leaked per run."""
-    import logging
-    import multiprocessing as mp
-
     from Auto3D.foundation.config import Auto3DOptions
     from Auto3D.orchestration.workflow import WorkflowOrchestrator
 
@@ -2041,16 +2074,21 @@ def test_shutdown_logging_removes_handler_and_stops_manager(tmp_path):
         return sum(1 for c in mp.active_children() if c.name.startswith("SyncManager"))
 
     root = logging.getLogger("auto3d")
-    handlers_before, managers_before = list(root.handlers), _managers()
+    auto3d_root = logging.getLogger("Auto3D")
+    handlers_before = list(root.handlers)
+    auto3d_handlers_before = list(auto3d_root.handlers)
+    managers_before = _managers()
     orch = WorkflowOrchestrator(Auto3DOptions(path=str(tmp_path / "x.smi"), k=1, use_gpu=False))
     orch.job_dir = tmp_path
     try:
         orch._setup_logging()
         assert len(root.handlers) == len(handlers_before) + 1
+        assert len(auto3d_root.handlers) == len(auto3d_handlers_before) + 1
         assert _managers() == managers_before + 1
     finally:
         orch._shutdown_logging()
     assert list(root.handlers) == handlers_before
+    assert list(auto3d_root.handlers) == auto3d_handlers_before
     # Other tests may have leaked a Manager; compare to baseline, not zero.
     assert _managers() == managers_before
 
@@ -2194,6 +2232,23 @@ class TestWedgedChildrenAreEscalated:
         orch._shutdown_logging()
 
         assert stubborn.calls == ["join(10)", "terminate", "join(5)"]
+        assert orch._logger_p is None
+
+    def test_shutdown_logging_kills_a_logger_that_survives_terminate(self, tmp_path):
+        from Auto3D.foundation.config import Auto3DOptions
+        from Auto3D.orchestration.workflow import WorkflowOrchestrator
+
+        orch = WorkflowOrchestrator(Auto3DOptions(path=str(tmp_path / "x.smi"), k=1, use_gpu=False))
+        never_dies = _StubbornProcess()  # is_alive() is True forever
+        orch._logger_p = never_dies
+        orch.logging_queue = None
+        orch._log_handler = None
+        orch._auto3d_log_handler = None
+        orch._logging_manager = None
+
+        orch._shutdown_logging()
+
+        assert never_dies.calls == ["join(10)", "terminate", "join(5)", "kill", "join(5)"]
         assert orch._logger_p is None
 
     def test_terminate_workers_kills_a_worker_that_survives_terminate(self, tmp_path):
