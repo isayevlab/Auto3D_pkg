@@ -112,20 +112,15 @@ jobs:
         # comes from the top of this file, which is where the reason for
         # pinning it is written down.
         #
-        # `--index-strategy unsafe-best-match` is load-bearing, not tuning:
-        # uv's default stops at the first index that has a package at all, and
-        # the PyTorch index carries a `requests` (2.28.1) far below this
-        # project's floor, so the default resolves nothing and the install
-        # fails outright. The flag makes uv consider every version on every
-        # index -- which is exactly the posture `pip --extra-index-url` has had
-        # here all along, so it is not a regression, but the name is a warning
-        # rather than decoration and the alternative (pinning the CPU index to
-        # torch alone in pyproject.toml) would hand contributors on GPU boxes a
-        # CPU torch.
+        # `--index-strategy unsafe-best-match` makes uv consider every version
+        # across both PyPI and PyTorch's CPU wheel index rather than stopping at
+        # the first index that lists a package -- matching `pip --extra-index-url`
+        # so transitive packages published on both indexes resolve cleanly while
+        # torch arrives as its `+cpu` build.
         #
         # The resolution is unchanged, checked rather than assumed: uv and pip
-        # both land on torch 2.13.0+cpu and torchani 2.9.0, with no `nvidia_*`
-        # and no `triton`, and a freeze of each environment differs in nothing.
+        # both land on the `+cpu` torch build with no `nvidia_*` and no `triton`,
+        # and a freeze of each environment differs in nothing.
         run: |
           # No `pip install --upgrade pip` first: the only thing pip installs
           # here is uv, which the bundled pip handles, and the self-upgrade was
@@ -162,29 +157,12 @@ jobs:
         # repeating the whole measurement.
         run: pytest tests/ -q -m "not slow" --continue-on-collection-errors --durations=15
 
-      # Here rather than in `lint`, because this job is the only one that
-      # installs the dependencies. mypy resolves a third-party import to `Any`
-      # when the package is absent, so a dep-free run cannot see a wrong tensor,
-      # array or ASE argument at all -- it reported 40 errors where a run with
-      # the extras present reports 66, and the 26 it missed are precisely the
-      # ones a type checker is worth having here for.
-      #
-      # Only on the `ani` leg: near-identical reports are noise, and this is the
-      # leg with the most complete type information. Running it under 3.12 does
-      # not weaken the floor -- `python_version = "3.11"` in pyproject.toml is
-      # what decides the semantics checked, not the interpreter.
-      #
-      # Not on pull requests. The step ends in `|| true`, so it has never been
-      # able to fail one; what it produced was a count against a known backlog,
-      # on a path where 20 s is a sixth of the leg's budget. The signal is only
-      # worth having when somebody is going to read it, which is when the
-      # backlog is worked on -- so it stays on the weekly run and on manual
-      # dispatch, where nothing is waiting on the answer. Flipping `|| true`
-      # off is still what gates moving it back: a step that can fail a pull
-      # request belongs on a pull request.
-      - name: mypy (non-blocking until type debt is cleared)
-        if: matrix.ani && github.event_name != 'pull_request'
-        run: mypy src/Auto3D/ || true
+      # Run mypy in the `test` job (not `lint`) because third-party stubs and
+      # types (torch, rdkit, numpy, ase) are installed here. Blocking with zero
+      # type errors as of Auto3D 4.0.
+      - name: mypy
+        if: matrix.ani
+        run: mypy src/Auto3D/
 
   no-aimnet:
     # The conda-forge package will ship Auto3D's dependency set minus aimnet
@@ -410,11 +388,10 @@ jobs:
           for attempt in 1 2 3; do
             python - <<'PY' && break
           import sys
-          import torch
-          from Auto3D.engines.model_factory import create_model
+          from Auto3D import load_model
           try:
-              create_model("AIMNET", torch.device("cpu"))
-              create_model("aimnet2-nse", torch.device("cpu"))
+              load_model("aimnet2", device="cpu")
+              load_model("aimnet2-nse", device="cpu")
           except Exception as exc:
               print(f"::warning::AIMNet2 model unavailable on this attempt: {exc}")
               sys.exit(1)
