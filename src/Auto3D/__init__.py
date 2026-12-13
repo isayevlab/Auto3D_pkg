@@ -1,22 +1,15 @@
-"""
-Auto3D - Automatic generation of low-energy 3D molecular conformers.
+"""Auto3D — automatic generation of low-energy 3D molecular conformers.
 
-This package provides tools for generating 3D conformers from SMILES/SDF files
-using neural network potentials (AIMNet2, ANI2x, ANI2xt).
+Pure stdlib at import time; all public symbols resolve lazily via PEP 562
+``__getattr__`` while remaining statically typed for PEP 561 type checkers.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+from typing import Any as _Any
 
 
 def _detect_version() -> str:
-    """Read the installed distribution version, or "unknown" if not installed.
-
-    The ``importlib.metadata`` import lives inside this function on purpose: at
-    module level it would put ``version`` and ``PackageNotFoundError`` into the
-    package namespace, where they are reachable as ``Auto3D.version`` and
-    ``Auto3D.PackageNotFoundError`` -- two names this package never meant to
-    export. See ``tests/test_import_boundaries.py``.
-    """
+    """Return the installed Auto3D distribution version, or ``'unknown'``."""
     from importlib.metadata import PackageNotFoundError, version
 
     try:
@@ -25,118 +18,200 @@ def _detect_version() -> str:
         return "unknown"
 
 
-__version__ = _detect_version()
-
-# NOTE: this module imports nothing but the standard library, and that is a
-# tested property, not an accident (tests/test_import_boundaries.py). Importing
-# the package root is the cost every consumer pays unconditionally -- `auto3d
-# --help`, a build script reading `__version__`, a tool that merely lists
-# installed distributions -- and none of them need torch or rdkit.
-#
-# Each optional dependency is checked where it is load-bearing and where
-# its result is actually used, not here:
-#   * openeye  -> isomers/omega.py and isomers/tautomers.py (names used at
-#                 call time) and pipeline/input_checks.py (raises
-#                 DependencyError with a hint)
-#   * torchani -> pipeline/input_checks.py (same) and models/ani2xt.py
-#   * ANI2xt   -> constructed only through model_factory / models.adapter
-# Do not add a probe here. A dependency is checked where it is needed.
+__version__: str = _detect_version()
 
 __all__ = [
     "__version__",
-    # Core API
-    "main",
-    "generate_conformers",  # canonical alias for main()
-    "smiles2mols",
-    # Configuration
-    "Auto3DOptions",
-    "OptimizationConfig",
-    # Model creation
-    "create_model",
-    "ModelFactory",
-    # Property calculators
-    "calc_spe",
-    "opt_geometry",
-    "calc_thermo",
-    # Tautomers
-    "get_stable_tautomers",
+    # Core APIs
+    "generate_conformers",
+    "compute_energy",
+    "optimize_geometry",
+    "compute_thermo",
+    "generate_tautomers",
     "select_tautomers",
-    # Progress reporting
+    "validate_input",
+    "load_model",
+    "list_models",
+    "get_model_info",
+    "clear_model_cache",
+    "register_potential",
+    "register_family",
+    # Configs
+    "Auto3DConfig",
+    "SelectionConfig",
+    "IsomerConfig",
+    "TautomerConfig",
+    "OptimizationConfig",
+    "ComputeConfig",
+    "ThermoConfig",
+    # Results & Events
+    "FailedRecord",
+    "ConformerResult",
+    "EnergyResult",
+    "OptimizeResult",
+    "ThermoResult",
+    "MolThermoResult",
+    "TautomerResult",
+    "ValidationResult",
     "ProgressEvent",
+    # Protocols & Specs
+    "Potential",
+    "BackendSpec",
+    "Capabilities",
+    "BackendDisplay",
+    "DependencySpec",
+    "CustomModule",
+    "StepOptimizer",
+    "IsomerBackend",
+    "TautomerBackend",
+    "ThermoModel",
+    "ConformerFilter",
+    # Exceptions
+    "Auto3DError",
+    "ConfigurationError",
+    "InputValidationError",
+    "FileFormatError",
+    "DependencyError",
+    "GPUError",
+    "ModelError",
+    "ModelLoadError",
+    "NumericalError",
+    "OptimizationError",
+    "OutputExistsError",
 ]
 
-# name -> (module, attribute) for lazy public-API imports. generate_conformers is
-# the canonical, self-describing alias for main(); main stays for back-compat.
 _LAZY_API: dict[str, tuple[str, str]] = {
-    "main": ("Auto3D.entry.auto3D", "main"),
-    "generate_conformers": ("Auto3D.entry.auto3D", "main"),
-    "smiles2mols": ("Auto3D.entry.auto3D", "smiles2mols"),
-    "Auto3DOptions": ("Auto3D.foundation.config", "Auto3DOptions"),
+    # Core APIs
+    "generate_conformers": ("Auto3D.api.conformers", "generate_conformers"),
+    "compute_energy": ("Auto3D.api.energy", "compute_energy"),
+    "optimize_geometry": ("Auto3D.api.optimize", "optimize_geometry"),
+    "compute_thermo": ("Auto3D.api.thermo", "compute_thermo"),
+    "generate_tautomers": ("Auto3D.api.tautomers", "generate_tautomers"),
+    "select_tautomers": ("Auto3D.api.tautomers", "select_tautomers"),
+    "validate_input": ("Auto3D.domain.validation", "validate_input"),
+    "load_model": ("Auto3D.api.models", "load_model"),
+    "list_models": ("Auto3D.api.models", "list_models"),
+    "get_model_info": ("Auto3D.api.models", "get_model_info"),
+    "clear_model_cache": ("Auto3D.api.models", "clear_model_cache"),
+    "register_potential": ("Auto3D.api.models", "register_potential"),
+    "register_family": ("Auto3D.api.models", "register_family"),
+    # Configs
+    "Auto3DConfig": ("Auto3D.foundation.config", "Auto3DConfig"),
+    "SelectionConfig": ("Auto3D.foundation.config", "SelectionConfig"),
+    "IsomerConfig": ("Auto3D.foundation.config", "IsomerConfig"),
+    "TautomerConfig": ("Auto3D.foundation.config", "TautomerConfig"),
     "OptimizationConfig": ("Auto3D.foundation.config", "OptimizationConfig"),
-    "create_model": ("Auto3D.engines.model_factory", "create_model"),
-    "ModelFactory": ("Auto3D.engines.model_factory", "ModelFactory"),
-    "calc_spe": ("Auto3D.entry.SPE", "calc_spe"),
-    "opt_geometry": ("Auto3D.entry.ASE.geometry", "opt_geometry"),
-    "calc_thermo": ("Auto3D.entry.ASE.thermo", "calc_thermo"),
-    "get_stable_tautomers": ("Auto3D.entry.tautomer", "get_stable_tautomers"),
-    "select_tautomers": ("Auto3D.entry.tautomer", "select_tautomers"),
-    "ProgressEvent": ("Auto3D.orchestration.workflow_workers", "ProgressEvent"),
+    "ComputeConfig": ("Auto3D.foundation.config", "ComputeConfig"),
+    "ThermoConfig": ("Auto3D.foundation.config", "ThermoConfig"),
+    # Results & Events
+    "FailedRecord": ("Auto3D.io.results", "FailedRecord"),
+    "ConformerResult": ("Auto3D.io.results", "ConformerResult"),
+    "EnergyResult": ("Auto3D.io.results", "EnergyResult"),
+    "OptimizeResult": ("Auto3D.io.results", "OptimizeResult"),
+    "ThermoResult": ("Auto3D.io.results", "ThermoResult"),
+    "MolThermoResult": ("Auto3D.engines.thermo.runner", "MolThermoResult"),
+    "TautomerResult": ("Auto3D.io.results", "TautomerResult"),
+    "ValidationResult": ("Auto3D.io.results", "ValidationResult"),
+    "ProgressEvent": ("Auto3D.io.results", "ProgressEvent"),
+    # Protocols & Specs
+    "Potential": ("Auto3D.engines.potentials.protocol", "Potential"),
+    "BackendSpec": ("Auto3D.engines.potentials.spec", "BackendSpec"),
+    "Capabilities": ("Auto3D.engines.potentials.spec", "Capabilities"),
+    "BackendDisplay": ("Auto3D.engines.potentials.spec", "BackendDisplay"),
+    "DependencySpec": ("Auto3D.engines.potentials.spec", "DependencySpec"),
+    "CustomModule": ("Auto3D.engines.potentials.backends.custom", "CustomModule"),
+    "StepOptimizer": ("Auto3D.engines.batch_opt.steppers", "StepOptimizer"),
+    "IsomerBackend": ("Auto3D.engines.isomers.protocols", "IsomerBackend"),
+    "TautomerBackend": ("Auto3D.engines.isomers.protocols", "TautomerBackend"),
+    "ThermoModel": ("Auto3D.engines.thermo.rrho", "ThermoModel"),
+    "ConformerFilter": ("Auto3D.domain.filtering", "ConformerFilter"),
+    # Exceptions
+    "Auto3DError": ("Auto3D.foundation.exceptions", "Auto3DError"),
+    "ConfigurationError": ("Auto3D.foundation.exceptions", "ConfigurationError"),
+    "InputValidationError": ("Auto3D.foundation.exceptions", "InputValidationError"),
+    "FileFormatError": ("Auto3D.foundation.exceptions", "FileFormatError"),
+    "DependencyError": ("Auto3D.foundation.exceptions", "DependencyError"),
+    "GPUError": ("Auto3D.foundation.exceptions", "GPUError"),
+    "ModelError": ("Auto3D.foundation.exceptions", "ModelError"),
+    "ModelLoadError": ("Auto3D.foundation.exceptions", "ModelLoadError"),
+    "NumericalError": ("Auto3D.foundation.exceptions", "NumericalError"),
+    "OptimizationError": ("Auto3D.foundation.exceptions", "OptimizationError"),
+    "OutputExistsError": ("Auto3D.foundation.exceptions", "OutputExistsError"),
 }
 
 
 if TYPE_CHECKING:
-    from Auto3D.engines.model_factory import ModelFactory as ModelFactory
-    from Auto3D.engines.model_factory import create_model as create_model
-    from Auto3D.entry.ASE.geometry import opt_geometry as opt_geometry
-    from Auto3D.entry.ASE.thermo import calc_thermo as calc_thermo
-    from Auto3D.entry.auto3D import main as generate_conformers
-    from Auto3D.entry.auto3D import main as main
-    from Auto3D.entry.auto3D import smiles2mols as smiles2mols
-    from Auto3D.entry.SPE import calc_spe as calc_spe
-    from Auto3D.entry.tautomer import get_stable_tautomers as get_stable_tautomers
-    from Auto3D.entry.tautomer import select_tautomers as select_tautomers
-    from Auto3D.foundation.config import Auto3DOptions as Auto3DOptions
+    from Auto3D.api.conformers import generate_conformers as generate_conformers
+    from Auto3D.api.energy import compute_energy as compute_energy
+    from Auto3D.api.models import clear_model_cache as clear_model_cache
+    from Auto3D.api.models import get_model_info as get_model_info
+    from Auto3D.api.models import list_models as list_models
+    from Auto3D.api.models import load_model as load_model
+    from Auto3D.api.models import register_family as register_family
+    from Auto3D.api.models import register_potential as register_potential
+    from Auto3D.api.optimize import optimize_geometry as optimize_geometry
+    from Auto3D.api.tautomers import generate_tautomers as generate_tautomers
+    from Auto3D.api.tautomers import select_tautomers as select_tautomers
+    from Auto3D.api.thermo import compute_thermo as compute_thermo
+    from Auto3D.domain.filtering import ConformerFilter as ConformerFilter
+    from Auto3D.domain.validation import validate_input as validate_input
+    from Auto3D.engines.batch_opt.steppers import StepOptimizer as StepOptimizer
+    from Auto3D.engines.isomers.protocols import IsomerBackend as IsomerBackend
+    from Auto3D.engines.isomers.protocols import TautomerBackend as TautomerBackend
+    from Auto3D.engines.potentials.backends.custom import CustomModule as CustomModule
+    from Auto3D.engines.potentials.protocol import Potential as Potential
+    from Auto3D.engines.potentials.spec import BackendDisplay as BackendDisplay
+    from Auto3D.engines.potentials.spec import BackendSpec as BackendSpec
+    from Auto3D.engines.potentials.spec import Capabilities as Capabilities
+    from Auto3D.engines.potentials.spec import DependencySpec as DependencySpec
+    from Auto3D.engines.thermo.rrho import ThermoModel as ThermoModel
+    from Auto3D.engines.thermo.runner import MolThermoResult as MolThermoResult
+    from Auto3D.foundation.config import Auto3DConfig as Auto3DConfig
+    from Auto3D.foundation.config import ComputeConfig as ComputeConfig
+    from Auto3D.foundation.config import IsomerConfig as IsomerConfig
     from Auto3D.foundation.config import OptimizationConfig as OptimizationConfig
-    from Auto3D.orchestration.workflow_workers import ProgressEvent as ProgressEvent
+    from Auto3D.foundation.config import SelectionConfig as SelectionConfig
+    from Auto3D.foundation.config import TautomerConfig as TautomerConfig
+    from Auto3D.foundation.config import ThermoConfig as ThermoConfig
+    from Auto3D.foundation.exceptions import Auto3DError as Auto3DError
+    from Auto3D.foundation.exceptions import ConfigurationError as ConfigurationError
+    from Auto3D.foundation.exceptions import DependencyError as DependencyError
+    from Auto3D.foundation.exceptions import FileFormatError as FileFormatError
+    from Auto3D.foundation.exceptions import GPUError as GPUError
+    from Auto3D.foundation.exceptions import InputValidationError as InputValidationError
+    from Auto3D.foundation.exceptions import ModelError as ModelError
+    from Auto3D.foundation.exceptions import ModelLoadError as ModelLoadError
+    from Auto3D.foundation.exceptions import NumericalError as NumericalError
+    from Auto3D.foundation.exceptions import OptimizationError as OptimizationError
+    from Auto3D.foundation.exceptions import OutputExistsError as OutputExistsError
+    from Auto3D.io.results import ConformerResult as ConformerResult
+    from Auto3D.io.results import EnergyResult as EnergyResult
+    from Auto3D.io.results import FailedRecord as FailedRecord
+    from Auto3D.io.results import OptimizeResult as OptimizeResult
+    from Auto3D.io.results import ProgressEvent as ProgressEvent
+    from Auto3D.io.results import TautomerResult as TautomerResult
+    from Auto3D.io.results import ThermoResult as ThermoResult
+    from Auto3D.io.results import ValidationResult as ValidationResult
 else:
-    # Lazy imports for public API
-    def __getattr__(name: str) -> Any:
-        """Lazy import for public API functions (see _LAZY_API).
 
-        Design constraint, not a missed optimization: this **must not** cache the
-        resolved object into ``globals()``. Caching would turn every access after
-        the first into a snapshot, i.e. exactly the import-time binding that makes
-        ``from X import y`` capture a stub -- a test that touches ``Auto3D.main``
-        and then patches ``Auto3D.entry.auto3D.main`` would patch nothing, report
-        success, and fail somewhere else entirely (the mechanism written up at
-        length in ``tests/test_lazy_torchani_import.py``). After the first access
-        ``import_module`` is a ``sys.modules`` dict lookup, so a cache buys nothing
-        measurable. Pinned by
-        ``test_import_boundaries.py::test_getattr_does_not_cache_resolved_attributes``.
-        """
-        if name in _LAZY_API:
+    def __getattr__(name: str) -> _Any:
+        """Lazily resolve public symbols from ``_LAZY_API`` without caching in ``globals()``."""
+        target = _LAZY_API.get(name)
+        if target is not None:
             import importlib
 
-            module_name, attr = _LAZY_API[name]
+            module_name, attr = target
             return getattr(importlib.import_module(module_name), attr)
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-del TYPE_CHECKING, Any
-
-
 def __dir__() -> list[str]:
-    """Report the public API alongside whatever is genuinely present.
+    """Return sorted public exports plus any already-imported child submodules."""
+    import types
 
-    PEP 562 requires this to accompany ``__getattr__``: a module-level
-    ``__getattr__`` resolves names that are not in ``globals()``, and the
-    default ``dir()`` only sees ``globals()`` -- so without this, ``"main" in
-    dir(Auto3D)`` was False and neither tab-completion nor introspection could
-    find the public API.
-
-    The union (rather than ``sorted(__all__)``) matters because ``__dir__``
-    replaces the default entirely: imported submodules become real attributes
-    of the package, so ``Auto3D.presentation.cli`` after ``import Auto3D.presentation.cli`` must stay
-    visible.
-    """
-    return sorted(set(globals()) | set(__all__))
+    submodules = {
+        name
+        for name, obj in globals().items()
+        if not name.startswith("_") and isinstance(obj, types.ModuleType)
+    }
+    return sorted(set(__all__) | submodules)
