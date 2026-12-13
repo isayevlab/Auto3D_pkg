@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+import math
 import os
+import re
 
 import pandas as pd
 from rdkit import Chem
 
-from Auto3D.domain.energy import e_tot_hartree
+from Auto3D.domain.convergence import (
+    converged_or_unfiltered,
+    thermo_succeeded_or_unfiltered,
+)
+from Auto3D.domain.energy import E_REL_KCAL_PROP, e_tot_hartree
+from Auto3D.domain.multiplicity import resolve_multiplicity
 from Auto3D.domain.stereo_check import formula_key
 from Auto3D.entry.auto3D import main
 from Auto3D.foundation.config import Auto3DOptions, require_selector
 from Auto3D.foundation.constants import HARTREE_TO_KCAL_PER_MOL
 from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.utils.atomic_io import atomic_write_path
 from Auto3D.foundation.utils.logging_config import get_logger
 from Auto3D.foundation.utils.output_guard import check_output_overwrite
 from Auto3D.foundation.utils.sdf_io import iter_conformer_records
@@ -20,6 +28,49 @@ logger = get_logger(__name__)
 
 __all__ = ["select_tautomers", "get_stable_tautomers"]
 
+#: Extracts the ``@tautN`` tag from either ``id@tautN`` or
+#: ``id@tautN_<isomer>_<conformer>`` before ``strip_taut_suffix`` removes it.
+_TAUT_TAG_RE = re.compile(r"@taut\d+(?=(?:_\d+_\d+)?$)")
+
+
+def _validate_tautomer_selector(k: int | None, window: float | None) -> None:
+    """Validate tautomer selector bounds and mutual exclusivity up front.
+
+    Rejects booleans, non-integer or ``< 1`` ``k``, non-finite or ``<= 0``
+    ``window`` (checked via ``is not None`` so ``0.0`` and negative values
+    raise a clear range error instead of falling through truthiness), both
+    provided, and neither provided.
+    """
+    if isinstance(k, bool):
+        raise ConfigurationError(f"tauto_k must be an integer >= 1 or None, got {k!r}")
+    if isinstance(window, bool):
+        raise ConfigurationError(f"tauto_window must be a positive number or None, got {window!r}")
+    if k is not None and (not isinstance(k, int) or k < 1):
+        raise ConfigurationError(f"tauto_k must be >= 1, got {k!r}")
+    if window is not None and (
+        not isinstance(window, (int, float)) or not math.isfinite(window) or window <= 0
+    ):
+        raise ConfigurationError(f"tauto_window must be > 0, got {window!r}")
+    require_selector(k, window)
+
+
+def _tautomer_identity(mol: Chem.Mol, raw_title: str) -> tuple[str, str]:
+    """Return a distinct-tautomer key for a conformer record.
+
+    Uses the pre-stripped ``@tautN`` suffix when present (both ``id@tautN`` and
+    ``id@tautN_<isomer>_<conformer>``), otherwise falls back to canonical
+    non-isomeric heavy-atom connectivity SMILES so conformers of one tautomer
+    collapse to its lowest-energy representative before top-k/window slicing.
+    """
+    match = _TAUT_TAG_RE.search(raw_title)
+    if match is not None:
+        return ("tag", match.group(0))
+    try:
+        canon = Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=False)
+    except (ValueError, RuntimeError):
+        canon = Chem.MolToSmiles(mol, isomericSmiles=False)
+    return ("smiles", canon)
+
 
 def select_tautomers(
     sdf: str,
@@ -28,7 +79,7 @@ def select_tautomers(
     *,
     overwrite: bool = False,
 ) -> str:
-    """Select and Write the top-k or E <= window tautomers for each input SMILES
+    """Select and write the top-k or E <= window distinct tautomers per input molecule.
     Only k or window needs to be specified, NOT both.
 
     sdf: main function output
@@ -37,11 +88,14 @@ def select_tautomers(
 
     Args:
         sdf: Path to the SDF this function reads, normally ``main()``'s output.
-        k: Keep the top-k tautomers per input molecule, applied independently
-            within each `(formula, formal charge)` partition of an id group.
-        window: Keep tautomers within this kcal/mol window of the most stable
-            one, applied independently within each `(formula, formal charge)`
-            partition of an id group. Mutually exclusive with `k`.
+        k: Keep the top-k distinct tautomers per input molecule, applied
+            independently within each ``(formula, formal charge, multiplicity)``
+            partition of an id group (keeping the lowest-energy conformer of
+            each distinct tautomer before slicing).
+        window: Keep distinct tautomers within this kcal/mol window of the most
+            stable one, applied independently within each
+            ``(formula, formal charge, multiplicity)`` partition of an id group.
+            Mutually exclusive with `k`.
         overwrite: Allow replacing an existing
             ``<dir(sdf)>/<stem>_top_tautomers.sdf``. Keyword-only, and
             defaults to False because that name is one Auto3D *derives* rather
@@ -67,31 +121,21 @@ def select_tautomers(
 
     Raises:
         ConfigurationError: If both k and window are given, if neither is
-            given, if k < 1, or if the derived output path exists and
+            given, if k or window is a boolean or out of range (k < 1 or
+            window <= 0), or if the derived output path exists and
             `overwrite` is False. ``auto3d tautomers`` already rejects the
             both-given case in ``execute_tautomers`` before calling this
             function, but ``select_tautomers``/``get_stable_tautomers`` are
             also public Python API entry points that can be called directly,
             bypassing that CLI-level guard."""
     logger.info("Begin to select stable tautomers based on their conformer energies...")
-    results = []
-    # Checked before require_selector: require_selector treats a falsy k
-    # (0, like unset) as "not specified", which is the right call wherever
-    # Auto3DOptions' own FIELD_BOUNDS already refused k < 1 upstream -- but
-    # this function has no such upstream gate, so an explicitly-given k=0
-    # must be caught here first, as the real "tauto_k must be >= 1" problem
-    # it is, rather than reported as no selector given at all.
-    if (k is not None) and (k < 1):
-        raise ConfigurationError(f"tauto_k must be >= 1, got {k}")
-    # Checked here rather than inside the grouping loop below, because a
-    # loop-scoped check cannot fire for an input that yields no groups at
-    # all; a zero-record SDF needs the same explicit no-selection rejection
-    # as any other input.
-    require_selector(k, window)
+    results: list[Chem.Mol] = []
+    # Validate up front before checking output paths or reading input records.
+    _validate_tautomer_selector(k, window)
 
     # Resolved and gated up front, before the input is read and grouped:
     # refusing after all the work is done costs the user the run for nothing,
-    # and the writer at the bottom truncates the moment it opens.
+    # and the writer at the bottom replaces the destination atomically.
     folder = os.path.dirname(sdf)
     # splitext (not split(".")) so an input like 'mol.v2.sdf' keeps 'mol.v2'
     # instead of collapsing to 'mol' and risking output collisions.
@@ -110,93 +154,123 @@ def select_tautomers(
     # dummy atom is an R-group placeholder; ranking either against
     # explicit-H tautomers by electronic energy would compare two different
     # species.
-    mols = list(iter_conformer_records(sdf))
-    for mol in mols:
-        if mol.HasProp("E_rel(kcal/mol)"):
-            mol.ClearProp("E_rel(kcal/mol)")  # conformer-level energy, not tautomer-level
+    mols: list[Chem.Mol] = []
+    ids: list[str] = []
+    energies_ha: list[float] = []
+    taut_keys: list[tuple[str, str]] = []
+    n_unconverged = 0
+    n_bad_energy = 0
 
-    titles = [mol.GetProp("_Name") for mol in mols]
-    # Tautomers of one input molecule are named "id@tautN"; strip_taut_suffix
-    # is the single owner of that parse (Auto3D.foundation.utils.smi_io) --
-    # splitting on a bare '@' by hand would also truncate a user ID that
-    # legitimately contains '@' (an email-style ID, say), the same drift
-    # risk as foundation/results.py.
-    # .strip() FIRST, then strip_taut_suffix: the regex is end-anchored,
-    # so trailing whitespace after a "@tautN" suffix would
-    # otherwise stop it from matching at all (the same order
-    # id_mapping.decode_ids already uses).
-    ids = [strip_taut_suffix(title.strip()) for title in titles]
-    energies = [e_tot_hartree(mol) * HARTREE_TO_KCAL_PER_MOL for mol in mols]
-    df = pd.DataFrame({"id": ids, "energy": energies, "mol": mols})
-    for group_name, group in df.groupby("id"):
-        group = group.sort_values(by="energy")
-        out_mols0 = list(group["mol"])
+    for mol in iter_conformer_records(sdf):
+        if not converged_or_unfiltered(mol) or not thermo_succeeded_or_unfiltered(mol):
+            n_unconverged += 1
+            continue
+        try:
+            energy_ha = e_tot_hartree(mol)
+        except (KeyError, ValueError):
+            n_bad_energy += 1
+            continue
+        if not math.isfinite(energy_ha):
+            n_bad_energy += 1
+            continue
+        if mol.HasProp(E_REL_KCAL_PROP):
+            mol.ClearProp(E_REL_KCAL_PROP)  # conformer-level energy, not tautomer-level
 
-        # Partition by species identity BEFORE ranking. Grouping is on the
-        # base id alone, and two chemically different species can legitimately
-        # share one -- most notably a pKa-normalized protonation pair (e.g. an
-        # acid and its conjugate base) that tautomer enumeration deliberately
-        # keeps under the same id. Ranking across that boundary by electronic
-        # energy is not a tautomer-stability comparison: a formal-charge
-        # difference moves E_tot by hundreds of kcal/mol, so the neutral member
-        # would always "win" and silently defeat the pKa normalization this
-        # selection step exists to respect.
-        #
-        # The key is (element composition, formal charge) -- deliberately
-        # `formula_key`, not `Auto3D.domain.stereo_check.species_key`
-        # (a canonical SMILES). Tautomers are constitutional isomers of each
-        # other *by definition* -- keto and enol differ in exactly where a
-        # proton and a double bond sit -- so a connectivity-sensitive key
-        # never matches between them and would put every tautomer in its own
-        # singleton partition, silently turning "select the most stable
-        # tautomer" into "keep all of them", which is what let a bare enol
-        # (no C=O) survive selection alongside its keto partner and fail this
-        # module's own test. A genuine protonation-state pair still splits
-        # under `formula_key` + charge: the conjugate base has one fewer
-        # hydrogen, so its formula differs too. `out_mols0` is already
-        # energy-sorted (just above), and dict insertion preserves that order,
-        # so each partition's own list stays sorted ascending too.
-        partitions: dict[tuple[str, int], list] = {}
-        for mol in out_mols0:
-            key = (formula_key(mol), Chem.GetFormalCharge(mol))
-            partitions.setdefault(key, []).append(mol)
+        raw_title = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
+        # Tautomers of one input molecule are named "id@tautN"; strip_taut_suffix
+        # is the single owner of that parse (Auto3D.foundation.utils.smi_io) --
+        # splitting on a bare '@' by hand would also truncate a user ID that
+        # legitimately contains '@' (an email-style ID, say).
+        # .strip() FIRST, then strip_taut_suffix: the regex is end-anchored,
+        # so trailing whitespace after a "@tautN" suffix would otherwise stop it
+        # from matching at all.
+        mols.append(mol)
+        ids.append(strip_taut_suffix(raw_title))
+        energies_ha.append(energy_ha)
+        taut_keys.append(_tautomer_identity(mol, raw_title))
+
+    if n_unconverged:
+        logger.warning(
+            "Skipped %d unconverged or failed record(s) during tautomer selection.",
+            n_unconverged,
+        )
+    if n_bad_energy:
+        logger.warning(
+            "Skipped %d record(s) with missing or non-finite electronic energy during "
+            "tautomer selection.",
+            n_bad_energy,
+        )
+
+    df = pd.DataFrame({"id": ids, "energy": energies_ha, "taut_key": taut_keys, "mol": mols})
+    for group_name, group in df.groupby("id", sort=False):
+        group = group.sort_values(by="energy", kind="stable")
+
+        # Partition by species identity BEFORE ranking: (formula, formal charge,
+        # spin multiplicity). Two chemically different species can legitimately
+        # share one base id (e.g. a pKa-normalized acid/conjugate-base pair, or
+        # two spin states); ranking across that boundary by electronic energy is
+        # not a tautomer-stability comparison. `formula_key` (not `species_key`)
+        # keeps true constitutional-isomer tautomers in the same partition.
+        partitions: dict[tuple[str, int, int], list[tuple[Chem.Mol, float, tuple[str, str]]]] = {}
+        for mol, energy_ha, taut_key in zip(
+            group["mol"], group["energy"], group["taut_key"], strict=True
+        ):
+            key = (
+                formula_key(mol),
+                Chem.GetFormalCharge(mol),
+                resolve_multiplicity(mol, warn_open_shell=False),
+            )
+            partitions.setdefault(key, []).append((mol, energy_ha, taut_key))
 
         if len(partitions) > 1:
             logger.warning(
-                "Tautomer group %r spans %d distinct species/formal-charge "
+                "Tautomer group %r spans %d distinct species/formal-charge/multiplicity "
                 "states; ranking each separately rather than cross-comparing "
                 "their electronic energies.",
                 group_name,
                 len(partitions),
             )
 
-        for out_mols0_partition in partitions.values():
-            ref_energy = e_tot_hartree(out_mols0_partition[0]) * HARTREE_TO_KCAL_PER_MOL
-            # select top k
+        for partition_records in partitions.values():
+            # Within one partition, collapse conformers of the same distinct
+            # tautomer down to its lowest-energy conformer first (records are
+            # already stably sorted ascending by energy), then apply top-k or
+            # energy-window selection across distinct tautomers.
+            best_by_tautomer: list[tuple[Chem.Mol, float]] = []
+            seen_tautomers: set[tuple[str, str]] = set()
+            for mol, energy_ha, taut_key in partition_records:
+                if taut_key in seen_tautomers:
+                    continue
+                seen_tautomers.add(taut_key)
+                best_by_tautomer.append((mol, energy_ha))
+
+            ref_energy_ha = best_by_tautomer[0][1]
+            out_mols: list[Chem.Mol] = []
             if k is not None:
-                if k >= len(out_mols0_partition):
-                    out_mols = out_mols0_partition
-                else:
-                    out_mols = out_mols0_partition[:k]
-                for mol in out_mols:
-                    mol_energy = e_tot_hartree(mol) * HARTREE_TO_KCAL_PER_MOL
-                    e_rel = mol_energy - ref_energy
+                selected = best_by_tautomer[:k]
+                for mol, energy_ha in selected:
+                    e_rel = (energy_ha - ref_energy_ha) * HARTREE_TO_KCAL_PER_MOL
                     mol.SetProp("E_tautomer_relative(kcal/mol)", str(e_rel))
                     mol.SetProp("_Name", group_name)
-            # select E <= window -- window is not None here, guaranteed by the
-            # argument check above
+                    out_mols.append(mol)
             else:
-                out_mols = []
-                for mol in out_mols0_partition:
-                    mol_energy = e_tot_hartree(mol) * HARTREE_TO_KCAL_PER_MOL
-                    e_rel = mol_energy - ref_energy
-                    if e_rel <= window:
+                # window is not None and > 0 here, guaranteed by up-front validation.
+                assert window is not None
+                boundary_tol = 2.0 * math.ulp(abs(ref_energy_ha)) * HARTREE_TO_KCAL_PER_MOL
+                for mol, energy_ha in best_by_tautomer:
+                    e_rel = (energy_ha - ref_energy_ha) * HARTREE_TO_KCAL_PER_MOL
+                    if e_rel <= window + boundary_tol:
                         mol.SetProp("E_tautomer_relative(kcal/mol)", str(e_rel))
                         mol.SetProp("_Name", group_name)
                         out_mols.append(mol)
+                    else:
+                        break
             results += out_mols
 
-    with Chem.SDWriter(output_path) as w:
+    with (
+        atomic_write_path(output_path, suffix=".sdf") as tmp_path,
+        Chem.SDWriter(tmp_path) as w,
+    ):
         for mol in results:
             w.write(mol)
     logger.info("Done.")
@@ -209,20 +283,20 @@ def get_stable_tautomers(
 ) -> str:
     """Get stable tautomers for input molecules.
 
-    Generates low-energy conformers and selects the most stable tautomers
-    based on either top-k or energy window criteria.
+    Generates low-energy conformers and selects the most stable distinct
+    tautomers based on either top-k or energy window criteria.
 
     Args:
         args: Configuration options as an ``Auto3DOptions`` instance. A plain
             dict is *not* accepted: this forwards to :func:`Auto3D.entry.auto3D.main`,
             which reads attributes off the object.
-        tauto_k: Keep the top-k tautomers (mutually exclusive with
+        tauto_k: Keep the top-k distinct tautomers (mutually exclusive with
             tauto_window), applied independently within each
-            `(formula, formal charge)` partition of an id group.
-        tauto_window: Keep tautomers within this energy window (kcal/mol)
+            ``(formula, formal charge, multiplicity)`` partition of an id group.
+        tauto_window: Keep distinct tautomers within this energy window (kcal/mol)
             of the lowest energy tautomer (mutually exclusive with tauto_k),
-            applied independently within each `(formula, formal charge)`
-            partition of an id group.
+            applied independently within each
+            ``(formula, formal charge, multiplicity)`` partition of an id group.
 
     Returns:
         Path to the output SDF file containing stable tautomers.
@@ -233,6 +307,14 @@ def get_stable_tautomers(
         >>> args = Auto3DOptions(path="input.smi", k=1, enumerate_tautomer=True)
         >>> output = get_stable_tautomers(args, tauto_k=3)
     """
+    # Validate selectors BEFORE launching main(args) so invalid tauto_k or
+    # tauto_window fails immediately rather than after an expensive NNP run.
+    _validate_tautomer_selector(tauto_k, tauto_window)
+    if not args.enumerate_tautomer:
+        logger.warning(
+            "get_stable_tautomers was called with enumerate_tautomer=False; "
+            "main() will not enumerate tautomers before tautomer selection."
+        )
     out = main(args)
     out_tautomer = select_tautomers(out, tauto_k, tauto_window)
     return out_tautomer

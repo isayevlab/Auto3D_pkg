@@ -14,7 +14,8 @@ import logging
 
 import numpy as np
 from rdkit import Chem
-from rdkit.Chem import rdMolTransforms
+
+from Auto3D.foundation.constants import MIN_BONDED_FRACTION
 
 logger = logging.getLogger("auto3d")
 
@@ -88,23 +89,30 @@ UFF_BOND_RADII: dict[int, float] = {
 _REPORTED_UNTABULATED_ELEMENTS: set[int] = set()
 
 
-def check_connectivity(mol: Chem.Mol) -> bool:
-    """Check if there is a new bond formed or a bond broken in the molecule.
+def check_connectivity(mol: Chem.Mol, conf_id: int = -1) -> bool:
+    """Check if there is a new bond formed or a bond broken/collapsed in the molecule.
 
     This function validates molecular connectivity by comparing actual interatomic
-    distances against reference bond lengths based on UFF radii. It detects both
-    broken bonds (distances too large) and formed bonds (distances too small).
+    distances against reference bond lengths based on UFF radii. It detects broken
+    bonds (distances too large), collapsed covalent bonds (distances below
+    ``MIN_BONDED_FRACTION`` of their reference length), and formed non-bonded
+    contacts (distances too small).
 
     Args:
         mol: RDKit molecule object with conformer information.
+        conf_id: Conformer ID to inspect. Defaults to ``-1`` (RDKit's default
+            conformer).
 
     Returns:
-        True if connectivity is valid (no broken/formed bonds), False otherwise.
+        True if connectivity is valid (no broken/collapsed/formed bonds),
+        False otherwise.
 
     Note:
         Uses UFF bond radii from Rappe et al. JACS 1992. The radii neglect bond-order
-        and electronegativity corrections. Bond is considered broken if length > 1.25x
-        reference, and formed if distance < 1.1x reference.
+        and electronegativity corrections. A bonded pair is considered broken if
+        length > 1.25x reference or collapsed if length < ``MIN_BONDED_FRACTION``x
+        reference; a non-bonded pair is considered formed if distance < 1.1x
+        reference.
 
         Any atom pair involving an element outside that table is skipped, and the
         element is named in one WARNING the first time it is met in this process
@@ -123,52 +131,66 @@ def check_connectivity(mol: Chem.Mol) -> bool:
     # selection rule and its one qualification (hydrogen).
     Radii = UFF_BOND_RADII
 
-    atoms = [atom for atom in mol.GetAtoms()]
-    n = len(atoms)
-    for i in range(n):
-        for j in range(i + 1, n, 1):
-            atom_i = atoms[i]
-            atom_i_idx = atom_i.GetIdx()
-            atomic_num_i = atom_i.GetAtomicNum()
-            pos_i = mol.GetConformer().GetAtomPosition(atom_i_idx)
+    n = mol.GetNumAtoms()
+    if n < 2:
+        return True
 
-            atom_j = atoms[j]
-            atom_j_idx = atom_j.GetIdx()
-            atomic_num_j = atom_j.GetAtomicNum()
-            pos_j = mol.GetConformer().GetAtomPosition(atom_j_idx)
+    atomic_nums = [atom.GetAtomicNum() for atom in mol.GetAtoms()]
 
-            # Elements outside the UFF radii table (e.g. Na, K, Mg, Fe, Zn in
-            # salts/metal complexes) have no reference radius. Skip such pairs
-            # ("no opinion") rather than indexing the dict blindly, which would
-            # raise KeyError and crash the whole filtering pass -- but say so
-            # once per element, because "no opinion" on every pair means
-            # this function returns True for a geometry it never checked.
-            if atomic_num_i not in Radii or atomic_num_j not in Radii:
-                for z in (atomic_num_i, atomic_num_j):
-                    if z in Radii or z in _REPORTED_UNTABULATED_ELEMENTS:
-                        continue
-                    _REPORTED_UNTABULATED_ELEMENTS.add(z)
-                    logger.warning(
-                        "Element %s has no reference radius; connectivity checks "
-                        "skip pairs involving it.",
-                        Chem.GetPeriodicTable().GetElementSymbol(z),
-                    )
-                continue
+    # Report any untabulated elements (outside UFF_BOND_RADII) once per process
+    # rather than raising KeyError or silently returning True with no notice.
+    tabulated_indices: list[int] = []
+    for idx, z in enumerate(atomic_nums):
+        if z in Radii:
+            tabulated_indices.append(idx)
+        elif z not in _REPORTED_UNTABULATED_ELEMENTS:
+            _REPORTED_UNTABULATED_ELEMENTS.add(z)
+            logger.warning(
+                "Element %s has no reference radius; connectivity checks skip pairs involving it.",
+                Chem.GetPeriodicTable().GetElementSymbol(z),
+            )
 
-            bond = mol.GetBondBetweenAtoms(atom_i_idx, atom_j_idx)
-            reference_length = Radii[atomic_num_i] + Radii[atomic_num_j]
-            if bond:
-                # make sure the bond is not broken
-                length = rdMolTransforms.GetBondLength(
-                    mol.GetConformers()[0], atom_i_idx, atom_j_idx
-                )
-                if length > reference_length * 1.25:
-                    return False
-            else:
-                # make sure the bond is not formed
-                dist = np.linalg.norm(np.array(pos_i) - np.array(pos_j))
-                if dist < reference_length * 1.1:
-                    return False
+    m = len(tabulated_indices)
+    if m < 2:
+        return True
+
+    positions = mol.GetConformer(conf_id).GetPositions()
+    tab_pos = np.asarray(positions[tabulated_indices], dtype=np.float64)
+    if not np.all(np.isfinite(tab_pos)):
+        return False
+
+    diff = tab_pos[:, np.newaxis, :] - tab_pos[np.newaxis, :, :]
+    dist_matrix = np.sqrt(np.sum(diff * diff, axis=-1))
+
+    tab_radii = np.fromiter(
+        (Radii[atomic_nums[i]] for i in tabulated_indices), dtype=np.float64, count=m
+    )
+    ref_matrix = tab_radii[:, np.newaxis] + tab_radii[np.newaxis, :]
+
+    orig_to_tab = {orig_idx: tab_idx for tab_idx, orig_idx in enumerate(tabulated_indices)}
+    bonded = np.zeros((m, m), dtype=bool)
+    for bond in mol.GetBonds():
+        u = orig_to_tab.get(bond.GetBeginAtomIdx())
+        v = orig_to_tab.get(bond.GetEndAtomIdx())
+        if u is not None and v is not None:
+            bonded[u, v] = True
+            bonded[v, u] = True
+
+    triu = np.triu(np.ones((m, m), dtype=bool), k=1)
+    bonded_pairs = bonded & triu
+    if np.any(bonded_pairs):
+        bond_dists = dist_matrix[bonded_pairs]
+        bond_refs = ref_matrix[bonded_pairs]
+        if np.any(bond_dists > bond_refs * 1.25) or np.any(
+            bond_dists < bond_refs * MIN_BONDED_FRACTION
+        ):
+            return False
+
+    nonbonded_pairs = (~bonded) & triu
+    if np.any(nonbonded_pairs):
+        if np.any(dist_matrix[nonbonded_pairs] < ref_matrix[nonbonded_pairs] * 1.1):
+            return False
+
     return True
 
 
