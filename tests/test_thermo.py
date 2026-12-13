@@ -1,584 +1,956 @@
-import os
-import tempfile
-from unittest.mock import MagicMock, patch
+"""Tests for L3 thermochemistry engine: properties, vibrations, RRHO/qRRHO, relaxer, runner, ASE bridge, and live NNPs."""
 
+from __future__ import annotations
+
+import logging
+import math
+import warnings
+from collections.abc import Sequence
+from typing import Any
+
+import ase
+import ase.units as ase_units
 import numpy as np
 import pytest
 import torch
+from ase.thermochemistry import IdealGasThermo
+from helpers import DummyPotential, make_3d_mol, make_mol, make_mol_with_coords
+from numpy.typing import NDArray
 from rdkit import Chem
 
-import Auto3D
-import Auto3D.entry.ASE.thermo
-import Auto3D.entry.ASE.thermo.calculator
-from Auto3D.entry.ASE.geometry import opt_geometry
-from Auto3D.entry.ASE.thermo import calc_thermo
-from Auto3D.entry.ASE.thermo.calculator import model_name2model_calculator
-from Auto3D.entry.ASE.thermo.vibrations import vib_hessian
-from tests.helpers_pipeline_output import (
-    assert_opt_geometry_output,
-    write_perturbed_sdf,
+from Auto3D.domain.properties import (
+    CONVERGED_PROP,
+    E_REL_PROP,
+    E_TOT_PROP,
+    G_HARTREE_PROP,
+    G_REL_PROP,
+    STEREO_CHANGED_PROP,
+    THERMO_FAILED_PROP,
 )
+from Auto3D.engines.potentials.protocol import Potential
+from Auto3D.engines.thermo import rrho as rrho_mod
+from Auto3D.engines.thermo.ase_bridge import ASEBFGSRelaxer, Auto3DCalculator, mol_to_atoms
+from Auto3D.engines.thermo.hessian import compute_hessian, load_hessian_potential
+from Auto3D.engines.thermo.properties import (
+    CALLER_SUPPLIED_MASSES,
+    ISOTOPE_LABELED_MASSES,
+    MOST_ABUNDANT_MASSES,
+    STANDARD_ATOMIC_WEIGHTS,
+    GeometryClass,
+    MolecularGeometry,
+    SymmetryWarningState,
+    classify_geometry,
+    classify_mass_convention,
+    inertia_tensor_and_moments,
+    masses_from_mol,
+    symmetry_number_from_mol,
+)
+from Auto3D.engines.thermo.relaxer import NativeBFGSRelaxer, RelaxResult
+from Auto3D.engines.thermo.rrho import (
+    _WAVENUMBER_TO_EV,
+    DEFAULT_GRIMME_B_AV_KG_M2,
+    GrimmeQRRHOModel,
+    RRHOModel,
+    ThermoModel,
+    ThermoTerms,
+    TruhlarQRRHOModel,
+    _grimme_mode_entropy,
+    create_thermo_model,
+)
+from Auto3D.engines.thermo.runner import compute_mol_thermo, compute_thermo_mols
+from Auto3D.engines.thermo.vibrations import (
+    BENT_QUASILINEAR,
+    BENT_RECLASSIFIED,
+    CLASSICAL_ROTOR_FLOOR_AMU_A2_K,
+    Projection,
+    VibrationSpectrum,
+    analyze_spectrum,
+    project_hessian,
+)
+from Auto3D.foundation.config import ThermoConfig
+from Auto3D.foundation.constants import (
+    BOLTZMANN_K,
+    EV_TO_HARTREE,
+    GAS_CONSTANT_EV_PER_K,
+    PLANCK_H,
+    STANDARD_PRESSURE_PA,
+    STANDARD_TEMPERATURE_K,
+)
+from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.registry import Registry
 
-# Every real-model test below is marked @pytest.mark.slow individually
-# (thermodynamic calculations, each loading a real NNP). NOT a module-level
-# `pytestmark`: test_model_name2model_calculator_uses_factory below patches
-# both create_model and EnForce_ANI and loads no NNP, so it must run in the
-# fast tier -- a module-level mark would have swept it in regardless (its
-# test_SPE.py twin, test_calc_spe_uses_model_factory, had the same defect).
-#
-# Every opt_geometry/calc_thermo call below passes use_gpu=False on purpose.
-# Both default to use_gpu=True, and Auto3D 3.0 made "GPU requested but no CUDA
-# device visible" FATAL rather than a silent CPU fallback
-# (Auto3D.engines.models.policy.check_gpu_requested, called first thing inside each
-# function). The slow CI job runs on ubuntu-latest -- CPU-only, like every
-# runner in this repo -- so leaving the default in place would make each of
-# these raise GPUError instead of computing anything. `gpu_idx` is deliberately
-# NOT passed alongside it: get_device ignores gpu_idx entirely once
-# use_gpu=False (model_factory.get_device returns torch.device('cpu')), so
-# `gpu_idx=0, use_gpu=False` would read as a contradiction while meaning
-# nothing -- and 0 was the default anyway. Same shape as
-# tests/test_thermo_reference.py.
-
-folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-try:
-    import torchani
-
-    class userNNP1(torch.nn.Module):
-        def __init__(self):
-            super(userNNP1, self).__init__()
-            """This is an example NNP model that can be used with Auto3D.
-            You can initialize an NNP model however you want,
-            just make sure that:
-                - It contains the coord_pad and species_pad attributes 
-                (These values will be used when processing the molecules in batch.)
-                - The signature of the forward method is the same as below.
-            """
-            # Here I constructed an example NNP using ANI2x.
-            # In your case, you can replace this with your own NNP model.
-            self.model = torchani.models.ANI2x(periodic_table_index=True)
-
-            self.coord_pad = 0  # int, the padding value for coordinates
-            self.species_pad = -1  # int, the padding value for species.
-            # self.state_dict = None
-
-        def forward(
-            self, species: torch.Tensor, coords: torch.Tensor, charges: torch.Tensor
-        ) -> torch.Tensor:
-            """
-            Your NNP should take species, coords, and charges as input
-            and return the energies of the molecules.
-
-            species contains the atomic numbers of the atoms in the molecule: [B, N]
-            where B is the batch size, N is the number of atoms in the largest molecule.
-
-            coords contains the coordinates of the atoms in the molecule: [B, N, 3]
-            where B is the batch size, N is the number of atoms in the largest molecule,
-            and 3 represents the x, y, z coordinates.
-
-            charges contains the molecular charges: [B]
-
-            The forward function returns the energies of the molecules: [B],
-            output energy unit: eV"""
-
-            # an example for computing molecular energy, replace with your NNP model
-            energies = self.model((species, coords)).energies * 27.211386245988
-            return energies
-
-    test_userNNP1 = True
-except ImportError:
-    test_userNNP1 = False
+# ---------------------------------------------------------------------------
+# Helpers for constructing exact translation/rotation-invariant Hessians
+# ---------------------------------------------------------------------------
 
 
-class userNNP2(torch.nn.Module):
-    def __init__(self):
-        super(userNNP2, self).__init__()
-        """This is an example NNP model that can be used with Auto3D.
-        You can initialize an NNP model however you want,
-        just make sure that:
-            - It contains the coord_pad and species_pad attributes 
-            (These values will be used when processing the molecules in batch.)
-            - The signature of the forward method is the same as below.
-        """
-        # Example NNP wrapping the AIMNet2 CALCULATOR (includes external D3
-        # dispersion + Coulomb; the bare .model omits them), so energies match
-        # Auto3D's built-in AIMNET engine. The calculator is built lazily on the
-        # input device in forward() -- it freezes its device at construction, so
-        # building it lazily lets the saved model round-trip through torch.save
-        # and run on whatever device (incl. multi-GPU) Auto3D selects.
-        self._calc = None
-        self._calc_device = None
+def _spring_hessian(
+    coords: NDArray[np.float64],
+    pairs: Sequence[tuple[int, int, float]],
+) -> NDArray[np.float64]:
+    """Exact translation/rotation-invariant Hessian for pairwise harmonic springs at equilibrium."""
+    n = coords.shape[0]
+    hess = np.zeros((3 * n, 3 * n), dtype=np.float64)
+    for i, j, k in pairs:
+        diff = coords[j] - coords[i]
+        dist = float(np.linalg.norm(diff))
+        u = diff / dist
+        block = k * np.outer(u, u)
+        si = slice(3 * i, 3 * i + 3)
+        sj = slice(3 * j, 3 * j + 3)
+        hess[si, si] += block
+        hess[sj, sj] += block
+        hess[si, sj] -= block
+        hess[sj, si] -= block
+    return hess
 
-        self.coord_pad = 0  # int, the padding value for coordinates
-        # -1, NOT 0: atomic number 0 is a real element here (an R-group '*'
-        # atom), and the mask in forward() below is `species !=
-        # self.species_pad`, so a species_pad of 0 silently deletes every
-        # dummy atom from the batch -- a different molecule than the one
-        # submitted. Matches docs/source/howto/custom_nnp.rst.
-        self.species_pad = -1  # int, the padding value for species.
 
-    def forward(
-        self, species: torch.Tensor, coords: torch.Tensor, charges: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Your NNP should take species, coords, and charges as input
-        and return the energies of the molecules.
+def _apply_codata_2018_to_ase(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch ase.units with CODATA 2018 constants so IdealGasThermo matches Auto3D's constants."""
+    u2018 = ase_units.create_units("2018")
+    for key in ("_hplanck", "_k", "_e", "_amu", "kB", "Hartree", "m", "_c"):
+        if hasattr(ase_units, key) and key in u2018:
+            monkeypatch.setattr(ase_units, key, u2018[key])
 
-        species contains the atomic numbers of the atoms in the molecule: [B, N]
-        where B is the batch size, N is the number of atoms in the largest molecule.
 
-        coords contains the coordinates of the atoms in the molecule: [B, N, 3]
-        where B is the batch size, N is the number of atoms in the largest molecule,
-        and 3 represents the x, y, z coordinates.
+# ===========================================================================
+# 1. Molecular properties, isotope masses, and SymmetryWarningState
+# ===========================================================================
 
-        charges contains the molecular charges: [B]
 
-        The forward function returns the energies of the molecules: [B],
-        output energy unit: eV"""
+class TestThermoProperties:
+    def test_most_abundant_and_isotope_labeled_masses_and_classification(self) -> None:
+        # Unlabeled chloroform: Cl uses most-abundant 35Cl (~34.96885), NOT standard 35.45.
+        chcl3 = make_mol("ClC(Cl)Cl", add_hs=True)
+        masses, conv = masses_from_mol(chcl3)
+        assert conv == MOST_ABUNDANT_MASSES
+        assert classify_mass_convention(chcl3, masses) == MOST_ABUNDANT_MASSES
+        cl_idx = next(a.GetIdx() for a in chcl3.GetAtoms() if a.GetAtomicNum() == 17)
+        assert math.isclose(masses[cl_idx], 34.96885268, abs_tol=1e-4)
 
-        if self._calc is None or self._calc_device != species.device:
-            from aimnet.calculators import AIMNet2Calculator
+        # Standard atomic weights vs caller-supplied masses are classified distinctly.
+        pt = Chem.GetPeriodicTable()
+        std_weights = np.array([pt.GetAtomicWeight(a.GetAtomicNum()) for a in chcl3.GetAtoms()])
+        assert classify_mass_convention(chcl3, std_weights) == STANDARD_ATOMIC_WEIGHTS
+        assert classify_mass_convention(chcl3, masses + 0.5) == CALLER_SUPPLIED_MASSES
 
-            self._calc = AIMNet2Calculator("aimnet2", device=str(species.device))
-            self._calc_device = species.device
-        # Auto3D feeds padded (B, N) batches; use ragged mol_idx batching to drop
-        # padded atoms (AIMNet2 has no element for a padding slot and yields
-        # NaN if one reaches it).
-        b, n = species.shape
-        mask = species != self.species_pad
-        coord_flat = coords[mask]
-        numbers_flat = species[mask]
-        mol_idx = torch.arange(b, device=species.device).unsqueeze(1).expand(b, n)[mask]
-        # forces=False: return energy only; Auto3D's CustomModelAdapter computes
-        # forces via autograd (the calculator preserves the graph when coord
-        # requires grad).
-        out = self._calc(
-            dict(
-                coord=coord_flat,
-                numbers=numbers_flat,
-                charge=charges.to(coord_flat.dtype),
-                mol_idx=mol_idx,
+        # Isotope-labeled [13C] ethanol reports ISOTOPE_LABELED_MASSES.
+        eth13 = make_mol("[13CH3]CO", add_hs=True)
+        m13, conv13 = masses_from_mol(eth13)
+        assert conv13 == ISOTOPE_LABELED_MASSES
+        assert classify_mass_convention(eth13, m13) == ISOTOPE_LABELED_MASSES
+        assert math.isclose(m13[0], 13.003354835, abs_tol=1e-4)
+
+    def test_symmetry_warning_state_is_run_scoped(self, caplog: pytest.LogCaptureFixture) -> None:
+        state = SymmetryWarningState()
+        m1 = make_mol("O", name="w1")
+        m2 = make_mol("C", name="m2")
+        m_sym = make_mol("C", name="ch4", props={"symmetry_number": "12"})
+        m_bad = make_mol("C", name="bad", props={"symmetry_number": "999"})
+
+        with caplog.at_level(logging.WARNING, logger="Auto3D.engines.thermo.properties"):
+            assert symmetry_number_from_mol(m1, warning_state=state) == 1
+            assert symmetry_number_from_mol(m2, warning_state=state) == 1
+            assert symmetry_number_from_mol(m_sym, warning_state=state) == 12
+        # Default sigma=1 warning fired ONCE across both m1 and m2.
+        default_warns = [r for r in caplog.records if "No 'symmetry_number' property" in r.message]
+        assert len(default_warns) == 1
+
+        # Fresh run state emits the warning once again.
+        fresh = SymmetryWarningState()
+        with caplog.at_level(logging.WARNING, logger="Auto3D.engines.thermo.properties"):
+            assert symmetry_number_from_mol(m2, warning_state=fresh) == 1
+            assert symmetry_number_from_mol(m_bad, warning_state=fresh) == 1
+        default_warns_after = [
+            r for r in caplog.records if "No 'symmetry_number' property" in r.message
+        ]
+        assert len(default_warns_after) == 2
+        assert any("invalid 'symmetry_number'" in r.message for r in caplog.records)
+
+        # Geometry classification.
+        assert classify_geometry(np.array([[0.0, 0.0, 0.0]]), np.array([39.96])) == "monatomic"
+        assert (
+            classify_geometry(np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]), np.array([16.0, 16.0]))
+            == "linear"
+        )
+        h2o_xyz = np.array([[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]])
+        assert classify_geometry(h2o_xyz, np.array([16.0, 1.0, 1.0])) == "nonlinear"
+
+
+# ===========================================================================
+# 2. Vibrational projection, bent/quasilinear crossover, and saddle analysis
+# ===========================================================================
+
+
+class TestVibrations:
+    def test_eckart_sayvetz_projection_monatomic_linear_and_nonlinear(self) -> None:
+        # Monatomic Ar -> 0 modes.
+        proj_ar = project_hessian(None, np.array([[0.0, 0.0, 0.0]]), np.array([39.9624]))
+        assert proj_ar.wavenumbers_cm == ()
+        assert proj_ar.mode_geometry == "monatomic"
+        assert proj_ar.projection_warning is False
+
+        # Linear O2 with exact harmonic stretch k=70 eV/A^2 -> 1 mode, zero discarded residual.
+        o2_xyz = np.array([[0.0, 0.0, 0.0], [1.21, 0.0, 0.0]], dtype=np.float64)
+        o2_m = np.array([15.99491461957, 15.99491461957], dtype=np.float64)
+        h_o2 = _spring_hessian(o2_xyz, [(0, 1, 70.0)])
+        proj_o2 = project_hessian(h_o2, o2_xyz, o2_m, name="O2")
+        assert len(proj_o2.wavenumbers_cm) == 1
+        assert proj_o2.mode_geometry == "linear"
+        assert proj_o2.projection_warning is False
+        assert proj_o2.max_discarded_cm < 1e-5
+        assert proj_o2.wavenumbers_cm[0] > 1400.0
+
+        # Nonlinear H2O with 3 pairwise springs -> 3 positive internal modes, 6 zero external modes.
+        h2o_xyz = np.array(
+            [[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+            dtype=np.float64,
+        )
+        h2o_m = np.array([15.99491461957, 1.00782503223, 1.00782503223], dtype=np.float64)
+        h_h2o = _spring_hessian(h2o_xyz, [(0, 1, 45.0), (0, 2, 45.0), (1, 2, 10.0)])
+        proj_h2o = project_hessian(h_h2o, h2o_xyz, h2o_m, name="H2O")
+        assert len(proj_h2o.wavenumbers_cm) == 3
+        assert proj_h2o.mode_geometry == "nonlinear"
+        assert proj_h2o.projection_warning is False
+        assert proj_h2o.max_discarded_cm < 1e-3
+
+    def test_bent_reclassification_and_quasilinear_rotor_floor_g_continuity(self) -> None:
+        masses = np.array([12.0, 15.99491461957, 15.99491461957], dtype=np.float64)
+        temp = STANDARD_TEMPERATURE_K
+        floor = CLASSICAL_ROTOR_FLOOR_AMU_A2_K / temp
+
+        # 1. Bent inside 0.25 A window with I_min > floor -> BENT_RECLASSIFIED (3N-6, nonlinear rotor).
+        bent_xyz = np.array([[0.0, 0.12, 0.0], [-1.16, 0.0, 0.0], [1.16, 0.0, 0.0]])
+        assert classify_geometry(bent_xyz, masses) == "linear"
+        moments_bent, _ = inertia_tensor_and_moments(bent_xyz, masses)
+        assert float(moments_bent[0]) > floor
+        h_bent = _spring_hessian(bent_xyz, [(0, 1, 80.0), (0, 2, 80.0), (1, 2, 15.0)])
+        proj_bent = project_hessian(h_bent, bent_xyz, masses, temperature_k=temp, name="bent")
+        assert proj_bent.linearity_verdict == BENT_RECLASSIFIED
+        assert proj_bent.mode_geometry == "nonlinear"
+        assert proj_bent.rotor_geometry == "nonlinear"
+        assert len(proj_bent.wavenumbers_cm) == 3
+
+        # 2. Quasilinear tiny bend with I_min < floor -> BENT_QUASILINEAR (3N-6, linear rotor).
+        quasi_xyz = np.array([[0.0, 0.01, 0.0], [-1.16, 0.0, 0.0], [1.16, 0.0, 0.0]])
+        assert classify_geometry(quasi_xyz, masses) == "linear"
+        moments_q, _ = inertia_tensor_and_moments(quasi_xyz, masses)
+        assert 0.0 < float(moments_q[0]) < floor
+        h_quasi = _spring_hessian(quasi_xyz, [(0, 1, 80.0), (0, 2, 80.0), (1, 2, 15.0)])
+        proj_q = project_hessian(h_quasi, quasi_xyz, masses, temperature_k=temp, name="quasi")
+        assert proj_q.linearity_verdict == BENT_QUASILINEAR
+        assert proj_q.mode_geometry == "nonlinear"
+        assert proj_q.rotor_geometry == "linear"
+        assert len(proj_q.wavenumbers_cm) == 3
+
+        # 3. Verify exact Gibbs free energy continuity right at the quantum-rotor crossover:
+        # At I_0 = floor = h^2 / (8 pi^3 k_B T), choosing an equilateral bend where I_1 ~= I_2,
+        # G_nonlinear - G_linear vanishes continuously (quantum-rotor crossover condition).
+        # For a symmetric bent triatomic with C at (0, dy, 0) and O at (+-L, 0, 0):
+        # I_0 = (m_C * 2*m_O / M_tot) * dy^2 -> solve for dy such that I_0 == floor.
+        m_c, m_o = masses[0], masses[1]
+        m_tot = m_c + 2.0 * m_o
+        dy_cross = math.sqrt(floor * m_tot / (m_c * 2.0 * m_o))
+        # Large L ensures I_1 and I_2 agree closely (I_2 = I_1 + I_0 -> ratio (I_1/I_2)^0.5 ~ 1).
+        cross_xyz = np.array([[0.0, dy_cross, 0.0], [-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+        geom_cross = MolecularGeometry(cross_xyz, (6, 8, 8), masses, 0, 1, 2, MOST_ABUNDANT_MASSES)
+        spec_cross = VibrationSpectrum(
+            (500.0, 1200.0, 2300.0), (500.0, 1200.0, 2300.0), 0, 0, 0, 0.0, False, False
+        )
+        rrho = RRHOModel()
+        g_lin = rrho.evaluate(
+            geometry=geom_cross,
+            spectrum=spec_cross,
+            rotor_geometry="linear",
+            electronic_energy_ev=-100.0,
+            temperature_k=temp,
+        ).gibbs_ev
+        g_nonlin = rrho.evaluate(
+            geometry=geom_cross,
+            spectrum=spec_cross,
+            rotor_geometry="nonlinear",
+            electronic_energy_ev=-100.0,
+            temperature_k=temp,
+        ).gibbs_ev
+        # Only residual is the O(I_0 / I_2) difference between sqrt(I_1 * I_2) and I_2 (< 1e-6 eV).
+        assert abs(g_nonlin - g_lin) < 1e-5
+
+    def test_analyze_spectrum_soft_inversion_ts_and_higher_order_saddle(self) -> None:
+        # Soft imaginary mode (< 50 cm^-1) inverted to |nu|.
+        proj_soft = Projection(
+            (-22.5, 110.0, 500.0), "nonlinear", "nonlinear", "nonlinear", 0.0, 22.5, False
+        )
+        sp_soft = analyze_spectrum(proj_soft, imag_cutoff_cm=50.0)
+        assert sp_soft.n_imaginary == 1
+        assert sp_soft.n_inverted == 1
+        assert sp_soft.n_removed == 0
+        assert sp_soft.max_imag_cm == pytest.approx(22.5)
+        assert sp_soft.real_wavenumbers_cm == (22.5, 110.0, 500.0)
+        assert sp_soft.is_transition_state is False
+        assert sp_soft.is_higher_order_saddle is False
+
+        # True first-order TS (1 mode >= 50 cm^-1).
+        proj_ts = Projection(
+            (-280.0, -15.0, 400.0), "nonlinear", "nonlinear", "nonlinear", 0.0, 15.0, False
+        )
+        sp_ts = analyze_spectrum(proj_ts, imag_cutoff_cm=50.0)
+        assert sp_ts.n_imaginary == 2
+        assert sp_ts.n_inverted == 1
+        assert sp_ts.n_removed == 1
+        assert sp_ts.max_imag_cm == pytest.approx(280.0)
+        assert sp_ts.is_transition_state is True
+        assert sp_ts.is_higher_order_saddle is False
+        assert sp_ts.real_wavenumbers_cm == (15.0, 400.0)
+
+        # Higher-order saddle (n_removed >= 2).
+        proj_ho = Projection(
+            (-350.0, -120.0, 400.0), "nonlinear", "nonlinear", "nonlinear", 0.0, 120.0, False
+        )
+        sp_ho = analyze_spectrum(proj_ho, imag_cutoff_cm=50.0)
+        assert sp_ho.n_removed == 2
+        assert sp_ho.is_transition_state is True
+        assert sp_ho.is_higher_order_saddle is True
+
+
+# ===========================================================================
+# 3. RRHO cross-verification (< 1e-10 Ha vs ASE CODATA 2018), Truhlar, Grimme, plugin
+# ===========================================================================
+
+
+class TestRRHOAndQRRHO:
+    def test_cross_verify_rrho_against_ase_codata2018_under_1e10_hartree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _apply_codata_2018_to_ase(monkeypatch)
+        rrho = RRHOModel()
+        temp = 298.15
+        pres = STANDARD_PRESSURE_PA
+
+        # Build representative geometries across all 8 chemical/physical regimes.
+        eth_mol = make_3d_mol("CCO", name="eth", seed=42)
+        eth_xyz = np.asarray(eth_mol.GetConformer().GetPositions(), dtype=np.float64)
+        eth_z = tuple(int(a.GetAtomicNum()) for a in eth_mol.GetAtoms())
+        eth_m, _ = masses_from_mol(eth_mol)
+
+        eth13_mol = make_3d_mol("[13CH3]CO", name="eth13", seed=42)
+        eth13_xyz = np.asarray(eth13_mol.GetConformer().GetPositions(), dtype=np.float64)
+        eth13_z = tuple(int(a.GetAtomicNum()) for a in eth13_mol.GetAtoms())
+        eth13_m, _ = masses_from_mol(eth13_mol)
+
+        ch4_mol = make_3d_mol("C", name="ch4", seed=42)
+        ch4_xyz = np.asarray(ch4_mol.GetConformer().GetPositions(), dtype=np.float64)
+        ch4_z = tuple(int(a.GetAtomicNum()) for a in ch4_mol.GetAtoms())
+        ch4_m, _ = masses_from_mol(ch4_mol)
+
+        cases: list[
+            tuple[
+                str,
+                NDArray[np.float64],
+                tuple[int, ...],
+                NDArray[np.float64],
+                GeometryClass,
+                int,
+                int,
+                tuple[float, ...],
+                bool,
+            ]
+        ] = [
+            (
+                "monatomic_Ar",
+                np.array([[0.0, 0.0, 0.0]]),
+                (18,),
+                np.array([39.9623831237]),
+                "monatomic",
+                1,
+                1,
+                (),
+                False,
             ),
-            forces=False,
+            (
+                "linear_triplet_O2",
+                np.array([[0.0, 0.0, 0.0], [1.2075, 0.0, 0.0]]),
+                (8, 8),
+                np.array([15.99491461957, 15.99491461957]),
+                "linear",
+                2,
+                3,
+                (1580.19,),
+                False,
+            ),
+            (
+                "nonlinear_H2O",
+                np.array([[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]]),
+                (8, 1, 1),
+                np.array([15.99491461957, 1.00782503223, 1.00782503223]),
+                "nonlinear",
+                2,
+                1,
+                (1594.7, 3657.1, 3755.9),
+                False,
+            ),
+            (
+                "nonlinear_CH4_sigma12",
+                ch4_xyz,
+                ch4_z,
+                ch4_m,
+                "nonlinear",
+                12,
+                1,
+                (1306.0, 1306.0, 1306.0, 1534.0, 1534.0, 2917.0, 3019.0, 3019.0, 3019.0),
+                False,
+            ),
+            (
+                "nonlinear_ethanol",
+                eth_xyz,
+                eth_z,
+                eth_m,
+                "nonlinear",
+                1,
+                1,
+                tuple(200.0 + 150.0 * i for i in range(21)),
+                False,
+            ),
+            (
+                "nonlinear_13C_ethanol",
+                eth13_xyz,
+                eth13_z,
+                eth13_m,
+                "nonlinear",
+                1,
+                1,
+                tuple(195.0 + 148.0 * i for i in range(21)),
+                False,
+            ),
+            (
+                "quasilinear_CO2",
+                np.array([[0.0, 0.005, 0.0], [-1.16, 0.0, 0.0], [1.16, 0.0, 0.0]]),
+                (6, 8, 8),
+                np.array([12.0, 15.99491461957, 15.99491461957]),
+                "linear",
+                2,
+                1,
+                (667.0, 1333.0, 2349.0),
+                False,
+            ),
+            (
+                "transition_state_H2O",
+                np.array([[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]]),
+                (8, 1, 1),
+                np.array([15.99491461957, 1.00782503223, 1.00782503223]),
+                "nonlinear",
+                2,
+                1,
+                (-350.0, 1600.0, 3700.0),
+                True,
+            ),
+        ]
+
+        for label, xyz, zs, masses, rotor_geom, sigma, mult, raw_freqs, is_ts in cases:
+            e_elec = -1234.5678
+            real_freqs = tuple(f for f in raw_freqs if f > 0.0)
+            spec = VibrationSpectrum(
+                raw_wavenumbers_cm=raw_freqs,
+                real_wavenumbers_cm=real_freqs,
+                n_imaginary=1 if is_ts else 0,
+                n_inverted=0,
+                n_removed=1 if is_ts else 0,
+                max_imag_cm=350.0 if is_ts else 0.0,
+                is_transition_state=is_ts,
+                is_higher_order_saddle=False,
+            )
+            geom = MolecularGeometry(xyz, zs, masses, 0, mult, sigma, MOST_ABUNDANT_MASSES)
+            terms = rrho.evaluate(
+                geometry=geom,
+                spectrum=spec,
+                rotor_geometry=rotor_geom,
+                electronic_energy_ev=e_elec,
+                temperature_k=temp,
+                pressure_pa=pres,
+            )
+
+            atoms = ase.Atoms(numbers=list(zs), positions=xyz)
+            atoms.set_masses(masses)
+            vib_e: list[complex | float] = [
+                (complex(0.0, abs(nu) * _WAVENUMBER_TO_EV) if nu < 0.0 else nu * _WAVENUMBER_TO_EV)
+                for nu in raw_freqs
+            ]
+            # IdealGasThermo drops the first 3N-n_vib entries when len(vib_energies) > n_vib,
+            # or uses all entries when exact real count is passed; for TS we pass the imaginary mode
+            # with ignore_imag_modes=True (ASE >= 3.23).
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                ase_thermo = IdealGasThermo(
+                    vib_energies=vib_e,
+                    potentialenergy=e_elec,
+                    atoms=atoms,
+                    geometry=rotor_geom,
+                    symmetrynumber=sigma,
+                    spin=(mult - 1) / 2.0,
+                    ignore_imag_modes=is_ts,
+                )
+            zpe_ase = float(ase_thermo.get_ZPE_correction()) * EV_TO_HARTREE
+            h_ase = float(ase_thermo.get_enthalpy(temp, verbose=False)) * EV_TO_HARTREE
+            s_ase = float(ase_thermo.get_entropy(temp, pres, verbose=False)) * EV_TO_HARTREE
+            g_ase = float(ase_thermo.get_gibbs_energy(temp, pres, verbose=False)) * EV_TO_HARTREE
+
+            assert abs(terms.zpe_hartree - zpe_ase) < 1e-10, f"{label} ZPE mismatch"
+            assert abs(terms.enthalpy_hartree - h_ase) < 1e-10, f"{label} H mismatch"
+            assert abs(terms.entropy_hartree_per_k - s_ase) < 1e-10, f"{label} S mismatch"
+            assert abs(terms.gibbs_hartree - g_ase) < 1e-10, f"{label} G mismatch"
+
+    def test_truhlar_grimme_and_custom_thermo_model_plugin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        xyz = np.array([[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]])
+        masses = np.array([15.99491461957, 1.00782503223, 1.00782503223])
+        geom = MolecularGeometry(xyz, (8, 1, 1), masses, 0, 1, 2, MOST_ABUNDANT_MASSES)
+        freqs = (15.0, 60.0, 1500.0)
+        spec = VibrationSpectrum(freqs, freqs, 0, 0, 0, 0.0, False, False)
+        temp = 298.15
+
+        t_rrho = RRHOModel().evaluate(
+            geometry=geom,
+            spectrum=spec,
+            rotor_geometry="nonlinear",
+            electronic_energy_ev=-100.0,
+            temperature_k=temp,
         )
-        return out["energy"].reshape(-1)
-
-
-def test_model_name2model_calculator_uses_factory():
-    """model_name2model_calculator should use ModelFactory.
-
-    It also hands the factory's adapter DIRECTLY to the ASE ``Calculator``, with
-    no ``EnForce_ANI`` in between. That wrapper only forwarded one unpadded
-    single-molecule call while hiding the adapter, which is why the calculator
-    then had to be told the species convention separately, as an engine-name
-    string that could disagree with the model it was wrapping. Both objects
-    returned here now wrap the same adapter, so ``calc_thermo``'s fmax pre-check
-    and its ASE relaxation cannot end up talking to two different models.
-    """
-    from tests.helpers_adapter import AdapterModuleMixin
-
-    class _StubAdapter(AdapterModuleMixin, torch.nn.Module):
-        """Conforming, and carries a real parameter for Calculator to read."""
-
-        def __init__(self):
-            super().__init__()
-            self.anchor = torch.nn.Parameter(torch.zeros(1))
-
-        def forward(self, coords, species, charges, atom_mask=None):
-            return torch.zeros(coords.shape[0]), torch.zeros_like(coords)
-
-    stub = _StubAdapter()
-    with patch.object(
-        Auto3D.entry.ASE.thermo.calculator, "create_model", return_value=stub
-    ) as mock_factory:
-        model_adapter, calc = model_name2model_calculator("AIMNET", torch.device("cpu"))
-
-    mock_factory.assert_called_once_with("AIMNET", torch.device("cpu"))
-    # The factory's adapter is what actually comes back, rather than something
-    # constructed internally. Asserting only on the mock call record proves the
-    # factory ran, not that its result was used.
-    assert model_adapter is stub
-    # ...and it is the same object the calculator computes through, which is what
-    # makes one species convention structurally guaranteed.
-    assert calc.adapter is stub
-    assert not hasattr(calc, "model_name")
-
-
-#: Cyclooctane thermochemistry from a wB97m-D4/Def2-TZVPP calculation, in Hartree.
-#: Used by every test below that compares against QM rather than against another
-#: Auto3D engine.
-REFERENCE_G_HARTREE = -314.49236715
-REFERENCE_H_HARTREE = -314.45168666
-
-#: Entropy the reference numbers imply: G = H - T*S, so S = (H - G)/T. At 298.15 K
-#: this is 1.3644e-4 Hartree/K (85.6 cal/mol/K), a plausible cyclooctane value.
-REFERENCE_T_K = 298.15
-REFERENCE_S_HARTREE_PER_K = (REFERENCE_H_HARTREE - REFERENCE_G_HARTREE) / REFERENCE_T_K
-
-
-def assert_thermo_record(mol, *, reference_G=None, reference_H=None):
-    """Check a calc_thermo output record's three thermochemical properties.
-
-    What each assertion here does and does not establish, because the loose one
-    used to be the only one and reads stronger than it is:
-
-    * **G and H against QM** (when a reference is given) is a *smoke bound*, not a
-      validation: the 0.02 Hartree window is **12.5 kcal/mol** wide, on absolute
-      totals near -314 Hartree. It catches a grossly wrong total energy or a
-      missing thermal correction and nothing finer. It is far too wide to see a
-      frequency error, a ZPE error, or the mass-convention change (which moves
-      cyclooctane by 0.0014 kcal/mol) -- in either direction.
-    * **G == H - T*S** is exact, not approximate: ASE's ``IdealGasThermo``
-      computes G that way, and the residual through the SDF's string round-trip
-      measures 6e-14 Hartree. This is what pins the *units of the property
-      names*: ``S_hartree_per_K`` is Hartree per kelvin, not Hartree, and a
-      downstream ``G = H - T*S`` reconstruction being off by a factor of T is the
-      failure ``do_mol_thermo``'s own comment warns about. Nothing checked it.
-    * **S against the reference-implied S** is the only assertion that constrains
-      the entropy directly. The old G/H pair bounded it to roughly +-50%, since
-      T*S for cyclooctane is 25.5 kcal/mol against a 12.5 kcal/mol window on each
-      of G and H. The 10% band here is deliberate rather than tight: Auto3D uses
-      sigma=1 when a molecule carries no ``symmetry_number`` property, and if the
-      reference calculation used cyclooctane's rotational symmetry number instead,
-      R*ln(8) alone accounts for 4.8% of S.
-    """
-    G = float(mol.GetProp("G_hartree"))
-    H = float(mol.GetProp("H_hartree"))
-    S = float(mol.GetProp("S_hartree_per_K"))
-    T = float(mol.GetProp("T_K"))
-
-    assert T == pytest.approx(REFERENCE_T_K), f"unexpected temperature {T} K"
-
-    assert G == pytest.approx(H - T * S, abs=1e-9), (
-        f"G ({G}) is not H - T*S ({H - T * S}); the three reported properties "
-        f"disagree, so at least one of them is not in the unit its name gives"
-    )
-
-    assert S > 0, f"entropy must be positive, got {S} Hartree/K"
-    assert S == pytest.approx(REFERENCE_S_HARTREE_PER_K, rel=0.10), (
-        f"entropy {S:.6e} Hartree/K is more than 10% from the "
-        f"{REFERENCE_S_HARTREE_PER_K:.6e} the QM reference implies"
-    )
-
-    if reference_G is not None:
-        assert abs(reference_G - G) <= 0.02, (
-            f"G {G} is more than 0.02 Hartree (12.5 kcal/mol) from the reference {reference_G}"
+        t_truhlar = TruhlarQRRHOModel(cutoff_cm=100.0).evaluate(
+            geometry=geom,
+            spectrum=spec,
+            rotor_geometry="nonlinear",
+            electronic_energy_ev=-100.0,
+            temperature_k=temp,
         )
-    if reference_H is not None:
-        assert abs(reference_H - H) <= 0.02, (
-            f"H {H} is more than 0.02 Hartree (12.5 kcal/mol) from the reference {reference_H}"
+        t_grimme = GrimmeQRRHOModel(cutoff_cm=100.0).evaluate(
+            geometry=geom,
+            spectrum=spec,
+            rotor_geometry="nonlinear",
+            electronic_energy_ev=-100.0,
+            temperature_k=temp,
         )
 
+        # Truhlar & Grimme keep ZPE and H strictly unfloored (identical to RRHO).
+        assert t_truhlar.zpe_ev == pytest.approx(t_rrho.zpe_ev, abs=1e-14)
+        assert t_truhlar.enthalpy_ev == pytest.approx(t_rrho.enthalpy_ev, abs=1e-14)
+        assert t_grimme.zpe_ev == pytest.approx(t_rrho.zpe_ev, abs=1e-14)
+        assert t_grimme.enthalpy_ev == pytest.approx(t_rrho.enthalpy_ev, abs=1e-14)
+
+        # Truhlar floors 2 modes (< 100 cm^-1), lowering entropy vs RRHO, with exact G = H - T*S.
+        assert t_truhlar.n_raised_modes == 2
+        assert t_truhlar.entropy_ev_per_k < t_rrho.entropy_ev_per_k
+        assert math.isclose(
+            t_truhlar.gibbs_ev,
+            t_truhlar.enthalpy_ev - temp * t_truhlar.entropy_ev_per_k,
+            rel_tol=0.0,
+            abs_tol=1e-13,
+        )
+
+        # Grimme damped free-rotor entropy approaches a finite ceiling as nu -> 0 monotonically.
+        nu_grid = [1000.0, 300.0, 100.0, 50.0, 20.0, 5.0, 1.0, 1e-3, 1e-9, 0.0]
+        entropies = [
+            _grimme_mode_entropy(
+                nu,
+                temp,
+                cutoff_cm=100.0,
+                alpha=4.0,
+                b_av_kg_m2=DEFAULT_GRIMME_B_AV_KG_M2,
+            )
+            for nu in nu_grid
+        ]
+        assert all(math.isfinite(s) for s in entropies)
+        # Strictly monotone increasing as frequency decreases to 0.
+        for a, b in zip(entropies, entropies[1:], strict=False):
+            assert b >= a - 1e-15
+        expected_ceiling = GAS_CONSTANT_EV_PER_K * (
+            0.5
+            + 0.5
+            * math.log(
+                8.0
+                * math.pi**3
+                * DEFAULT_GRIMME_B_AV_KG_M2
+                * BOLTZMANN_K
+                * temp
+                / (PLANCK_H * PLANCK_H)
+            )
+        )
+        assert entropies[-1] == pytest.approx(expected_ceiling, rel=1e-12)
+        assert entropies[-2] == pytest.approx(expected_ceiling, rel=1e-7)
+
+        # Custom ThermoModel plugin registration on isolated registry.
+        class _ConstantOffsetModel:
+            @property
+            def name(self) -> str:
+                return "offset_test"
+
+            def evaluate(
+                self,
+                *,
+                geometry: MolecularGeometry,
+                spectrum: VibrationSpectrum,
+                rotor_geometry: GeometryClass,
+                electronic_energy_ev: float,
+                temperature_k: float,
+                pressure_pa: float = STANDARD_PRESSURE_PA,
+            ) -> ThermoTerms:
+                base = RRHOModel().evaluate(
+                    geometry=geometry,
+                    spectrum=spectrum,
+                    rotor_geometry=rotor_geometry,
+                    electronic_energy_ev=electronic_energy_ev,
+                    temperature_k=temperature_k,
+                    pressure_pa=pressure_pa,
+                )
+                return ThermoTerms(
+                    electronic_energy_ev=base.electronic_energy_ev,
+                    zpe_ev=base.zpe_ev,
+                    enthalpy_ev=base.enthalpy_ev,
+                    entropy_ev_per_k=base.entropy_ev_per_k,
+                    gibbs_ev=base.gibbs_ev + 0.5,
+                    temperature_k=base.temperature_k,
+                    pressure_pa=base.pressure_pa,
+                    n_raised_modes=0,
+                    convention="OffsetTest",
+                )
+
+        isolated: Registry[Any, str] = Registry(kind="thermo model", case_insensitive=True)
+        monkeypatch.setattr(rrho_mod, "THERMO_MODELS", isolated)
+        isolated.register(
+            "offset_test", lambda *, low_freq_cutoff_cm=100.0: _ConstantOffsetModel(), "custom"
+        )
+
+        custom: ThermoModel = create_thermo_model("OFFSET_TEST")
+        t_custom = custom.evaluate(
+            geometry=geom,
+            spectrum=spec,
+            rotor_geometry="nonlinear",
+            electronic_energy_ev=-100.0,
+            temperature_k=temp,
+        )
+        assert t_custom.convention == "OffsetTest"
+        assert t_custom.gibbs_ev == pytest.approx(t_rrho.gibbs_ev + 0.5)
+
+
+# ===========================================================================
+# 4. Relaxer & thermo runner: convergence, pristine rollback, temp validation, isolation
+# ===========================================================================
+
+
+class _FixedOutcomeRelaxer:
+    """Test double relaxer returning caller-supplied coords and convergence status."""
+
+    def __init__(
+        self, coords: NDArray[np.float64], *, converged: bool = True, fmax: float = 0.0
+    ) -> None:
+        self._coords = coords
+        self._converged = converged
+        self._fmax = fmax
+
+    def relax(
+        self,
+        coords: NDArray[np.float64],
+        atomic_numbers: Sequence[int],
+        charge: int,
+        multiplicity: int,
+        potential: Potential,
+        *,
+        force_tol: float,
+        max_steps: int,
+    ) -> RelaxResult:
+        del coords, atomic_numbers, charge, multiplicity, potential, force_tol, max_steps
+        return RelaxResult(
+            coords=self._coords.copy(),
+            energy_ev=-50.0,
+            fmax=self._fmax,
+            steps=3,
+            converged=self._converged,
+        )
+
+
+class TestRelaxerAndRunner:
+    def test_native_bfgs_relaxer_converges_and_validates(self) -> None:
+        eq = np.array([[0.0, 0.0, 0.12], [0.0, 0.76, -0.47], [0.0, -0.76, -0.47]], dtype=np.float64)
+        pot = DummyPotential(spring_k=10.0, target_coords=eq, dtype=torch.float64)
+        start = eq + np.array([[0.15, -0.05, 0.08], [-0.1, 0.05, 0.0], [0.05, 0.1, -0.04]])
+
+        relaxer = NativeBFGSRelaxer()
+        res = relaxer.relax(start, (8, 1, 1), 0, 1, pot, force_tol=1e-6, max_steps=50)
+        assert res.converged is True
+        assert res.fmax <= 1e-6
+        np.testing.assert_allclose(res.coords, eq, atol=1e-6)
+
+        # Monatomic returns immediately with 0 steps.
+        res_mono = relaxer.relax(
+            np.array([[1.0, 2.0, 3.0]]), (18,), 0, 1, pot, force_tol=1e-4, max_steps=10
+        )
+        assert res_mono.converged is True and res_mono.steps == 0 and res_mono.fmax == 0.0
+
+        # Tiny max_steps returns converged=False.
+        res_unconv = relaxer.relax(start, (8, 1, 1), 0, 1, pot, force_tol=1e-9, max_steps=1)
+        assert res_unconv.converged is False
+
+    def test_post_relaxation_failures_keep_pristine_input_coords(self) -> None:
+        cfg = ThermoConfig(temperature=298.15)
+        pot = DummyPotential(spring_k=10.0, provide_analytic_hessian=True, dtype=torch.float64)
+
+        # 1. Relaxation not converged -> Converged=False, Thermo_failed=not_converged, pristine coords.
+        chiral = make_3d_mol(
+            "C[C@H](F)Cl",
+            name="chiral",
+            props={G_HARTREE_PROP: "-999.0", G_REL_PROP: "1.0", "symmetry_number": "1"},
+        )
+        pristine = np.asarray(chiral.GetConformer().GetPositions(), dtype=np.float64).copy()
+        res_unconv = compute_mol_thermo(
+            chiral,
+            pot,
+            cfg,
+            relaxer=_FixedOutcomeRelaxer(pristine + 0.5, converged=False, fmax=0.2),
+        )
+        assert res_unconv.failed_reason == "not_converged"
+        assert res_unconv.mol.GetProp(CONVERGED_PROP) == "False"
+        assert res_unconv.mol.GetProp(THERMO_FAILED_PROP) == "not_converged"
+        assert not res_unconv.mol.HasProp(G_HARTREE_PROP)
+        np.testing.assert_allclose(
+            res_unconv.mol.GetConformer().GetPositions(), pristine, atol=1e-12
+        )
+
+        # 2. Stereo inversion during relaxation -> Stereo_changed=True, Thermo_failed=stereo_changed, pristine coords.
+        mirrored = pristine.copy()
+        mirrored[:, 0] *= -1.0
+        res_stereo = compute_mol_thermo(
+            chiral,
+            pot,
+            cfg,
+            relaxer=_FixedOutcomeRelaxer(mirrored, converged=True),
+        )
+        assert res_stereo.failed_reason == "stereo_changed"
+        assert res_stereo.mol.GetProp(STEREO_CHANGED_PROP) == "True"
+        assert res_stereo.mol.GetProp(THERMO_FAILED_PROP) == "stereo_changed"
+        np.testing.assert_allclose(
+            res_stereo.mol.GetConformer().GetPositions(), pristine, atol=1e-12
+        )
+
+        # 3. Connectivity broken during relaxation -> Thermo_failed=connectivity, pristine coords.
+        h2 = make_mol_with_coords(
+            "[H][H]",
+            [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            name="h2",
+            add_hs=False,
+            props={"symmetry_number": "2"},
+        )
+        h2_pristine = np.asarray(h2.GetConformer().GetPositions(), dtype=np.float64).copy()
+        stretched = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=np.float64)
+        res_conn = compute_mol_thermo(
+            h2, pot, cfg, relaxer=_FixedOutcomeRelaxer(stretched, converged=True)
+        )
+        assert res_conn.failed_reason == "connectivity"
+        assert res_conn.mol.GetProp(THERMO_FAILED_PROP) == "connectivity"
+        np.testing.assert_allclose(
+            res_conn.mol.GetConformer().GetPositions(), h2_pristine, atol=1e-12
+        )
+
+    def test_temperature_rejection_exception_isolation_and_input_order(self) -> None:
+        cfg = ThermoConfig(temperature=298.15, relative_gibbs=True)
+        h2_a = make_mol_with_coords(
+            "[H][H]",
+            [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            name="h2",
+            add_hs=False,
+            props={"symmetry_number": "2"},
+        )
+        pot_ok = DummyPotential(
+            spring_k=40.0,
+            target_coords=np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]]),
+            provide_analytic_hessian=True,
+            dtype=torch.float64,
+        )
+
+        # Non-finite / non-positive temperatures rejected immediately.
+        bad_temps: tuple[Any, ...] = (float("inf"), float("-inf"), float("nan"), 0.0, -50.0, True)
+        for bad_t in bad_temps:
+            with pytest.raises(ConfigurationError):
+                compute_mol_thermo(h2_a, pot_ok, cfg, temperature=bad_t)
+            with pytest.raises(ConfigurationError):
+                compute_thermo_mols([h2_a], pot_ok, cfg, temperature=bad_t)
+
+        # Batch exception isolation + exact input-order preservation across:
+        #   [0] valid h2 ("first"),
+        #   [1] defective no-conformer mol ("no_conf"),
+        #   [2] mol whose temperature callable raises ("bad_temp_cb"),
+        #   [3] valid h2 ("last").
+        m0 = make_mol_with_coords(
+            "[H][H]",
+            [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            name="first",
+            add_hs=False,
+            props={"symmetry_number": "2"},
+        )
+        m1 = make_mol("O", name="no_conf", add_hs=True)
+        m2 = make_mol_with_coords(
+            "[H][H]",
+            [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            name="bad_temp_cb",
+            add_hs=False,
+            props={"symmetry_number": "2"},
+        )
+        m3 = make_mol_with_coords(
+            "[H][H]",
+            [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            name="last",
+            add_hs=False,
+            props={"symmetry_number": "2"},
+        )
+
+        def _per_mol_temp(mol: Chem.Mol) -> float:
+            if mol.GetProp("_Name") == "bad_temp_cb":
+                raise ValueError("corrupt mol_info temperature")
+            return 298.15
+
+        results = compute_thermo_mols([m0, m1, m2, m3], pot_ok, cfg, temperature=_per_mol_temp)
+        assert [r.mol.GetProp("_Name") for r in results] == [
+            "first",
+            "no_conf",
+            "bad_temp_cb",
+            "last",
+        ]
+        assert results[0].failed_reason is None
+        assert results[0].mol.HasProp(G_HARTREE_PROP)
+        assert results[0].mol.HasProp(E_REL_PROP)
+        assert results[0].mol.HasProp(G_REL_PROP)
+
+        assert results[1].failed_reason == "no_conformer"
+        assert results[1].mol.GetProp(THERMO_FAILED_PROP) == "no_conformer"
+
+        assert results[2].failed_reason == "ValueError"
+        assert results[2].mol.GetProp(THERMO_FAILED_PROP) == "ValueError"
+
+        assert results[3].failed_reason is None
+        assert results[3].mol.HasProp(G_HARTREE_PROP)
+
+
+# ===========================================================================
+# 5. ASE interoperability bridge: Auto3DCalculator cache invalidation & ASEBFGSRelaxer
+# ===========================================================================
+
+
+class TestASEBridge:
+    def test_calculator_charge_and_spin_cache_invalidation_and_ase_relaxer(self) -> None:
+        pot = DummyPotential(
+            spring_k=5.0,
+            base_energy_ev=-10.0,
+            charge_coeff=2.0,
+            mult_coeff=1.25,
+            dtype=torch.float64,
+        )
+        eth13 = make_3d_mol("[13CH3]CO", name="eth13")
+        atoms = mol_to_atoms(eth13)
+        assert math.isclose(float(atoms.get_masses()[0]), 13.003354835, abs_tol=1e-4)
+
+        calc = Auto3DCalculator(pot, charge=0, multiplicity=1)
+        atoms.calc = calc
+
+        e_q0_m1 = float(atoms.get_potential_energy())
+        calls_1 = pot.energy_and_forces_calls
+        # Repeated call on identical state hits ASE cache (0 new potential calls).
+        assert float(atoms.get_potential_energy()) == pytest.approx(e_q0_m1)
+        assert pot.energy_and_forces_calls == calls_1
+
+        # Changing charge invalidates cache and triggers recomputation (+2.0 eV).
+        calc.set_charge(1)
+        e_q1_m1 = float(atoms.get_potential_energy())
+        assert pot.energy_and_forces_calls == calls_1 + 1
+        assert e_q1_m1 == pytest.approx(e_q0_m1 + 2.0)
+
+        # Changing spin multiplicity invalidates cache and triggers recomputation (+2 * 1.25 eV).
+        calc.multiplicity = 3
+        e_q1_m3 = float(atoms.get_potential_energy())
+        assert pot.energy_and_forces_calls == calls_1 + 2
+        assert e_q1_m3 == pytest.approx(e_q1_m1 + 2.5)
+
+        with pytest.raises(ValueError):
+            calc.set_charge(True)
+        with pytest.raises(ValueError):
+            calc.set_multiplicity(0)
+
+        # ASEBFGSRelaxer converges to the same minimum as NativeBFGSRelaxer.
+        eq = np.array([[0.0, 0.0, 0.12], [0.0, 0.76, -0.47], [0.0, -0.76, -0.47]], dtype=np.float64)
+        pot_h = DummyPotential(spring_k=10.0, target_coords=eq, dtype=torch.float64)
+        start = eq + np.array([[0.12, -0.04, 0.06], [-0.08, 0.03, 0.0], [0.04, 0.07, -0.03]])
+        res_ase = ASEBFGSRelaxer().relax(
+            start, (8, 1, 1), 0, 1, pot_h, force_tol=1e-6, max_steps=50
+        )
+        res_nat = NativeBFGSRelaxer().relax(
+            start, (8, 1, 1), 0, 1, pot_h, force_tol=1e-6, max_steps=50
+        )
+        assert res_ase.converged is True and res_nat.converged is True
+        np.testing.assert_allclose(res_ase.coords, eq, atol=1e-6)
+        np.testing.assert_allclose(res_ase.coords, res_nat.coords, atol=1e-5)
+
+
+# ===========================================================================
+# 6. Live real-NNP thermochemistry tests (@pytest.mark.slow)
+# ===========================================================================
+
 
 @pytest.mark.slow
-def test_calc_thermo_aimnet():
-    """AIMNET thermochemistry for cyclooctane against a wB97m-D4/Def2-TZVPP run.
+class TestLiveNNPThermo:
+    def test_aimnet2_analytic_hessian_and_symmetric_ch4_sigma12(self) -> None:
+        pot = load_hessian_potential("aimnet2", "cpu")
+        assert pot.spec.capabilities.has_analytic_hessian is True
 
-    See `assert_thermo_record` for what the three checks establish. The two that
-    matter most are new: the entropy is now constrained directly (nothing read
-    `S_hartree_per_K` at all before), and G, H and S are required to be mutually
-    consistent, which is what pins their documented units.
-    """
-    path = os.path.join(folder, "tests/files/cyclooctane.sdf")
+        water = make_3d_mol("O", name="water", seed=42, props={"symmetry_number": "2"})
+        ch4_s1 = make_3d_mol("C", name="ch4_s1", seed=42, props={"symmetry_number": "1"})
+        ch4_s12 = make_3d_mol("C", name="ch4_s12", seed=42, props={"symmetry_number": "12"})
+        cfg = ThermoConfig(temperature=298.15, force_tol=1e-3, max_steps=300)
 
-    out = calc_thermo(path, "AIMNET", opt_tol=0.003, use_gpu=False)
-    mol = next(Chem.SDMolSupplier(out, removeHs=False))
+        results = compute_thermo_mols([water, ch4_s1, ch4_s12], pot, cfg)
+        for res in results:
+            assert res.failed_reason is None
+            assert res.terms is not None
+            assert res.spectrum is not None
+            assert res.spectrum.n_removed == 0
+            assert res.mol.GetProp(THERMO_FAILED_PROP) == ""
 
-    assert_thermo_record(mol, reference_G=REFERENCE_G_HARTREE, reference_H=REFERENCE_H_HARTREE)
-    try:
-        os.remove(out)
-    except OSError:
-        pass
+        # Exact symmetry correction: G(sigma=12) - G(sigma=1) == k_B * T * ln(12).
+        g_s1 = float(results[1].mol.GetProp(G_HARTREE_PROP))
+        g_s12 = float(results[2].mol.GetProp(G_HARTREE_PROP))
+        expected_dg = GAS_CONSTANT_EV_PER_K * 298.15 * math.log(12.0) * EV_TO_HARTREE
+        assert abs((g_s12 - g_s1) - expected_dg) < 1e-10
 
+    def test_ani2xt_fp64_consistent_pes_and_grimme_vs_truhlar(self) -> None:
+        pot_ani = load_hessian_potential("ANI2xt", "cpu")
+        assert pot_ani.dtype == torch.float64
+        assert pot_ani.spec.capabilities.has_analytic_hessian is False
 
-@pytest.mark.slow
-def test_vib_hessian_includes_external_dispersion():
-    """Regression guard: the AIMNET vibrational Hessian must run the full energy
-    pipeline (external D3 dispersion + Coulomb), not the bare aimnet nn.Module.
+        # Verify fp64 autograd Hessian + single consistent fp64 PES on water.
+        water = make_3d_mol("O", name="water", seed=42, props={"symmetry_number": "2"})
+        cfg_truhlar = ThermoConfig(
+            temperature=298.15, force_tol=1e-3, max_steps=300, thermo_model="truhlar"
+        )
+        res_w = compute_mol_thermo(water, pot_ani, cfg_truhlar)
+        assert res_w.failed_reason is None
+        assert res_w.terms is not None
+        assert math.isfinite(float(res_w.mol.GetProp(E_TOT_PROP)))
+        assert math.isfinite(float(res_w.mol.GetProp(G_HARTREE_PROP)))
+        relaxed_xyz = np.asarray(res_w.mol.GetConformer().GetPositions(), dtype=np.float64)
+        hess = compute_hessian(relaxed_xyz, (8, 1, 1), 0, 1, pot_ani)
+        assert hess.shape == (9, 9) and np.all(np.isfinite(hess))
 
-    For aimnet2 the registry .pt externalizes D3 and Coulomb as separate modules
-    (calc.has_external_dftd3 / has_external_coulomb are True). Differentiating
-    the bare module via torch.autograd.functional.hessian (the old .jpt-era path)
-    silently drops those terms; D3 is attractive at bonding range, so dropping it
-    stiffens every bond and shifts C-H stretches up by ~4% (~130 cm-1 here).
-
-    The fixed vib_hessian asks the adapter for its native analytic Hessian
-    (``AIMNet2Adapter.analytic_hessian``, D3 + Coulomb included) rather than
-    differentiating anything. This test computes BOTH paths on a real molecule
-    and asserts:
-      1. they differ by a physically significant margin in the top frequency
-         (the missing-D3 signature), and
-      2. the fixed (full-pipeline) path is the LOWER one (D3 is attractive, so
-         including it softens the bonds).
-    Measured separation on cyclooctane: ~138 cm-1 (3087 vs 3225). The 30 cm-1
-    threshold cleanly clears the legitimate fp32/model-version noise (~a few cm-1)
-    while catching any regression to the bare-module path.
-    """
-    path = os.path.join(folder, "tests/files/cyclooctane.sdf")
-    mol = next(Chem.SDMolSupplier(path, removeHs=False))
-
-    _, calculator = model_name2model_calculator("AIMNET")
-    device = torch.device("cpu")
-    # This is exactly what calc_thermo loads and passes to vib_hessian: an
-    # AIMNet2Adapter, whose analytic_hessian runs the full pipeline. It used to be
-    # the bare AIMNet2Calculator, reached through an adapter property that existed
-    # only for this call, with vib_hessian then dispatching on its TYPE.
-    from Auto3D.engines.models.adapter import AIMNet2Adapter
-    from Auto3D.entry.ASE.thermo.driver import _load_hessian_model
-
-    adapter = _load_hessian_model("AIMNET", device)
-    assert isinstance(adapter, AIMNet2Adapter)
-    assert adapter.analytic_hessian is not None
-    # Sanity: this model really does externalize the terms the bug would drop.
-    aimnet_calc = adapter._calc
-    assert aimnet_calc.has_external_dftd3
-    assert aimnet_calc.has_external_coulomb
-
-    # --- Fixed path: the adapter's analytic Hessian (D3 + Coulomb included) ---
-    fixed_vib = vib_hessian(mol, calculator, adapter)
-    fixed_freq = fixed_vib.get_frequencies().real
-    fixed_max = float(np.nanmax(fixed_freq))
-
-    # --- Buggy path: differentiate the bare aimnet nn.Module (drops externals) ---
-    coord = mol.GetConformer().GetPositions()
-    species = [a.GetSymbol() for a in mol.GetAtoms()]
-    from ase import Atoms
-    from ase.vibrations import VibrationsData
-    from rdkit.Chem import rdmolops
-
-    charge = rdmolops.GetFormalCharge(mol)
-    atoms = Atoms(species, coord)
-    num_atoms = len(species)
-    coord_t = torch.tensor(coord).to(device).unsqueeze(0)
-    numbers = torch.tensor([[a.GetAtomicNum() for a in mol.GetAtoms()]]).to(device)
-    charge_t = torch.tensor([charge]).to(device)
-    bare_model = aimnet_calc.model
-
-    def _bare_energy(c):
-        return bare_model(dict(coord=c, numbers=numbers, charge=charge_t))["energy"]
-
-    bare_hess = torch.autograd.functional.hessian(_bare_energy, coord_t)
-    bare_hess = bare_hess.detach().cpu().view(num_atoms, 3, num_atoms, 3).numpy()
-    bare_freq = VibrationsData(atoms, bare_hess).get_frequencies().real
-    bare_max = float(np.nanmax(bare_freq))
-
-    # 1. The two paths must differ by the missing-D3 signature (>> fp32 noise).
-    assert (bare_max - fixed_max) > 30, (
-        f"vib_hessian top frequency ({fixed_max:.1f} cm-1) is suspiciously close "
-        f"to the bare-module path ({bare_max:.1f} cm-1); the external D3/Coulomb "
-        f"terms appear to be missing from the differentiated function."
-    )
-    # 2. Including the attractive D3 term must SOFTEN, not stiffen, the bonds.
-    assert fixed_max < bare_max
-
-
-#: Uniform expansion applied to the DA.sdf geometries before they are handed
-#: to ``opt_geometry`` below. ``tests/files/DA.sdf`` is *already* a relaxed
-#: structure (its stored fmax is 0.0028 eV/A, far below the 0.1 eV/A tolerance
-#: these tests use), so optimizing it unchanged is entitled to move nothing and
-#: "the geometry changed" would not be assertable. A 5% expansion about each
-#: molecule's own centroid stretches every bond by ~0.07 A -- restoring forces
-#: of order 1 eV/A, an order of magnitude above the tolerance -- so the
-#: optimizer cannot converge without pulling the atoms back. Measured
-#: displacement of the perturbation itself is 0.05-0.17 A per atom; the 0.01 A
-#: floor asserted afterwards therefore has several times its own margin.
-DA_EXPANSION = 1.05
-DA_MIN_RELAXATION = 0.01
-
-
-def _perturbed_DA(tmp_path) -> tuple[str, list]:
-    """Stage a displaced copy of DA.sdf in ``tmp_path``, ready to optimize.
-
-    Keeping the filename ``DA.sdf`` preserves ``opt_geometry``'s derived output
-    name (``DA_<model>_opt.sdf``, written beside its input) while moving it out
-    of ``tests/files/``, where these tests used to leave it behind whenever
-    they failed -- and where two of them wrote to the same path.
-    """
-    source = os.path.join(folder, "tests/files/DA.sdf")
-    return write_perturbed_sdf(source, tmp_path / "DA.sdf", DA_EXPANSION)
-
-
-@pytest.mark.slow
-def test_opt_geometry1(tmp_path):
-    """ANI2x relaxes a displaced geometry and annotates it correctly."""
-    path, inputs = _perturbed_DA(tmp_path)
-    out = opt_geometry(path, "ANI2x", opt_tol=0.1, opt_steps=5000, use_gpu=False)
-    assert_opt_geometry_output(
-        out, input_mols=inputs, moved_at_least=DA_MIN_RELAXATION, label="ANI2x"
-    )
-
-
-@pytest.mark.slow
-def test_opt_geometry2(tmp_path):
-    """ANI2xt relaxes a displaced geometry and annotates it correctly."""
-    path, inputs = _perturbed_DA(tmp_path)
-    out = opt_geometry(path, "ANI2xt", opt_tol=0.1, opt_steps=5000, use_gpu=False)
-    assert_opt_geometry_output(
-        out, input_mols=inputs, moved_at_least=DA_MIN_RELAXATION, label="ANI2xt"
-    )
-
-
-@pytest.mark.slow
-def test_opt_geometry3(tmp_path):
-    """AIMNet2 relaxes a displaced geometry and annotates it correctly."""
-    path, inputs = _perturbed_DA(tmp_path)
-    out = opt_geometry(path, "AIMNET", opt_tol=0.1, opt_steps=5000, use_gpu=False)
-    assert_opt_geometry_output(
-        out, input_mols=inputs, moved_at_least=DA_MIN_RELAXATION, label="AIMNET"
-    )
-
-
-@pytest.mark.slow
-def test_opt_geometry_with_patience_and_batchsize():
-    """Test opt_geometry with explicit patience and batchsize_atoms parameters."""
-    path = os.path.join(folder, "tests/files/DA.sdf")
-    out = opt_geometry(
-        path,
-        "AIMNET",
-        opt_tol=0.1,
-        opt_steps=100,
-        patience=50,
-        batchsize_atoms=512,
-        use_gpu=False,
-    )
-    assert os.path.exists(out)
-    try:
-        os.remove(out)
-    except OSError:
-        pass
-
-
-@pytest.mark.slow
-@pytest.mark.skipif(not test_userNNP1, reason="TorchANI is not  installed.")
-def test_opt_geometry4(tmp_path):
-    """A scripted custom NNP relaxes a displaced geometry through opt_geometry."""
-    path, inputs = _perturbed_DA(tmp_path)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        model_path = os.path.join(tmpdir, "myNNP.pt")
-        myNNP = userNNP1()
-        myNNP_jit = torch.jit.script(myNNP)
-        myNNP_jit.save(model_path)
-
-        out = opt_geometry(path, model_path, opt_tol=0.1, opt_steps=5000, use_gpu=False)
-    assert_opt_geometry_output(
-        out, input_mols=inputs, moved_at_least=DA_MIN_RELAXATION, label="scripted userNNP1"
-    )
-
-
-@pytest.mark.slow
-def test_opt_geometry5(tmp_path):
-    """An eager AIMNet2-backed custom NNP relaxes a displaced geometry."""
-    path, inputs = _perturbed_DA(tmp_path)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        model_path = os.path.join(tmpdir, "myNNP.pt")
-        myNNP = userNNP2()
-        # AIMNet2-based models are not torch.jit.script-able; save eager.
-        torch.save(myNNP, model_path)
-
-        out = opt_geometry(path, model_path, opt_tol=0.1, opt_steps=5000, use_gpu=False)
-    assert_opt_geometry_output(
-        out, input_mols=inputs, moved_at_least=DA_MIN_RELAXATION, label="eager userNNP2"
-    )
-
-
-@pytest.mark.slow
-@pytest.mark.skipif(not test_userNNP1, reason="TorchANI is not  installed.")
-def test_calc_thermo_userNNP1():
-    # load wB97m-D4/Def2-TZVPP output file
-    # Note that this is not the target DFT level for ANI2x
-    # The purpose is just to verify the correctness of ani2x_jit
-    path = os.path.join(folder, "tests/files/cyclooctane.sdf")
-
-    # compute thermodynamic properties with ani2x_jit
-    with tempfile.TemporaryDirectory() as tmpdir:
-        model_path = os.path.join(tmpdir, "myNNP.pt")
-        myNNP = userNNP1()
-        myNNP_jit = torch.jit.script(myNNP)
-        myNNP_jit.save(model_path)
-        out = calc_thermo(path, model_path, opt_tol=0.003, use_gpu=False)
-    mol = next(Chem.SDMolSupplier(out, removeHs=False))
-
-    G_out = float(mol.GetProp("G_hartree"))
-    H_out = float(mol.GetProp("H_hartree"))
-
-    # compute thermodynamic properties with ani2x
-    out2 = calc_thermo(path, "ANI2x", opt_tol=0.003, use_gpu=False)
-    mol2 = next(Chem.SDMolSupplier(out2, removeHs=False))
-    G_out2 = float(mol2.GetProp("G_hartree"))
-    H_out2 = float(mol2.GetProp("H_hartree"))
-
-    assert abs(G_out - G_out2) <= 0.02
-    assert abs(H_out - H_out2) <= 0.02
-    try:
-        os.remove(out)
-    except OSError:
-        pass
-    try:
-        os.remove(out2)
-    except OSError:
-        pass
-
-
-@pytest.mark.slow
-def test_calc_thermo_userNNP2():
-    # load wB97m-D4/Def2-TZVPP output file
-    path = os.path.join(folder, "tests/files/cyclooctane.sdf")
-
-    # compare Auto3D output with the above
-    with tempfile.TemporaryDirectory() as tmpdir:
-        model_path = os.path.join(tmpdir, "myNNP.pt")
-        myNNP = userNNP2()
-        # AIMNet2-based models are not torch.jit.script-able; save eager.
-        torch.save(myNNP, model_path)
-        out = calc_thermo(path, model_path, opt_tol=0.003, use_gpu=False)
-    mol = next(Chem.SDMolSupplier(out, removeHs=False))
-
-    # The example wraps the full AIMNet2 calculator (with D3), so thermochemistry
-    # matches the D3-inclusive reference; also exercises the eager custom-NNP load.
-    assert_thermo_record(mol, reference_G=REFERENCE_G_HARTREE, reference_H=REFERENCE_H_HARTREE)
-    try:
-        os.remove(out)
-    except OSError:
-        pass
-
-
-if __name__ == "__main__":
-    print()
-    # test_calc_thermo_aimnet()
-    test_calc_thermo_userNNP1()
-    test_calc_thermo_userNNP2()
-
-    # from Auto3D.entry.ASE.thermo.calculator import mol2aimnet_input
-
-    # device = torch.device('cpu')
-    # path = os.path.join(folder, 'tests/files/cyclooctane.sdf')
-    # e_ref = -314.689736079491
-    # supp = Chem.SDMolSupplier(path, removeHs=False)
-    # print(f'Number of conformers: {len(supp)}')
-    # mol = supp[0]
-
-    # # original ani2x
-    # ani2x = torchani.models.ANI2x()
-    # dct = mol2aimnet_input(mol, device)
-    # dct['coord'].requires_grad = True
-    # out = aimnet2(dct)
-    # e = out['energy']
-    # f = - torch.autograd.grad(e, dct['coord'])[0]
-    # print(e)
-    # print(f)
-
-    # myNNP2
-    # myNNP = userNNP2()
-    # myNNP_jit = torch.jit.script(myNNP)
-    # myNNP_jit.save('/home/jack/Auto3D_pkg/example/myNNP2.pt')
-
-    # myNNP = torch.jit.load('/home/jack/Auto3D_pkg/example/myNNP2.pt', map_location=device).double()
-
-    # my_e = myNNP(dct['numbers'], dct['coord'], dct['charge'])
-    # print(my_e)
-
-    # my_f = - torch.autograd.grad(my_e, dct['coord'])[0]
-    # print(my_f)
-
-    # f_diff = torch.sum(torch.abs(f - my_f))
-    # print(f_diff)
+        # Compare Grimme vs Truhlar on ethanol with AIMNet2 analytic Hessian.
+        pot_aimnet = load_hessian_potential("aimnet2", "cpu")
+        ethanol = make_3d_mol("CCO", name="ethanol", seed=42, props={"symmetry_number": "1"})
+        cfg_grimme = cfg_truhlar.with_overrides(thermo_model="grimme")
+        res_truhlar = compute_mol_thermo(ethanol, pot_aimnet, cfg_truhlar)
+        res_grimme = compute_mol_thermo(ethanol, pot_aimnet, cfg_grimme)
+        assert res_truhlar.failed_reason is None and res_grimme.failed_reason is None
+        assert res_truhlar.terms is not None and res_grimme.terms is not None
+        # Both share identical unfloored ZPE and H, but distinct qRRHO entropy & Gibbs energy.
+        assert res_truhlar.terms.zpe_hartree == pytest.approx(
+            res_grimme.terms.zpe_hartree, abs=1e-9
+        )
+        assert res_truhlar.terms.enthalpy_hartree == pytest.approx(
+            res_grimme.terms.enthalpy_hartree, abs=1e-9
+        )
+        assert res_truhlar.terms.entropy_hartree_per_k != res_grimme.terms.entropy_hartree_per_k
+        assert "qRRHO-Truhlar" in res_truhlar.mol.GetProp("Thermo_convention")
+        assert "qRRHO-Grimme" in res_grimme.mol.GetProp("Thermo_convention")
