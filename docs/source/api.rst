@@ -1,173 +1,139 @@
 API Reference
 =============
 
-This section documents the public API of Auto3D.
+This page documents the public API of Auto3D 4.0.
 
-A name is public if and only if it appears below, at the dotted path given here.
-Anything absent is internal: import it from the module that defines it and expect
-it to move. ``Auto3D.__all__`` is a narrower thing again -- the top-level
-convenience barrel, and the only re-export barrel in the package. Every name it
-exports is listed here; the reverse does not hold, and is not meant to. Most of
-what follows (the exception classes, ``get_device``, ``CustomNNP``) is public at
-its module path and deliberately has no top-level alias, so there is exactly one
-supported way to import it.
-
-Both directions are enforced by ``tests/test_import_boundaries.py``: every path
-listed here must resolve, and nothing may be exported from ``Auto3D.__all__``
-without appearing here (``__version__`` excepted -- a version string, not an
-API object).
-
-No package ``__init__.py`` re-exports a name, and that is enforced too, with
-three exceptions below: ``Auto3D.engines.isomers.IsomerEngineFactory``,
-``Auto3D.entry.ASE.thermo.calc_thermo``, and the backend adapter classes
-documented at ``Auto3D.engines.models.adapter`` itself. Each one's documented
-dotted path *is* the package path -- so each re-export is the public surface
-rather than a convenience alias for it. ``Auto3D.presentation.cli`` (six names) and
-``Auto3D.engines.models`` (seven) were the last two package barrels; both are empty as of
-3.0, and none of their thirteen names was documented here. Import from the module
-that defines each one: ``Auto3D.presentation.cli.app``, ``Auto3D.presentation.cli.console``,
-``Auto3D.engines.models.adapter``, ``Auto3D.engines.models.contract``.
+All symbols exported by ``Auto3D.__all__`` (except the ``__version__`` metadata
+string) are listed below at their canonical 4.0 module paths and are also
+importable directly from the top-level ``Auto3D`` package via PEP 562 lazy
+resolution (zero torch/RDKit import overhead on bare ``import Auto3D``).
 
 Core Functions
 --------------
 
-The main entry points for Auto3D:
+Conformer generation, single-point energies, geometry optimization,
+thermochemistry, tautomer analysis, and input validation:
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.entry.auto3D.main
-   Auto3D.entry.auto3D.smiles2mols
-   Auto3D.foundation.results.WorkflowResult
+   Auto3D.api.conformers.generate_conformers
+   Auto3D.api.energy.compute_energy
+   Auto3D.api.optimize.optimize_geometry
+   Auto3D.api.thermo.compute_thermo
+   Auto3D.api.tautomers.generate_tautomers
+   Auto3D.api.tautomers.select_tautomers
+   Auto3D.domain.validation.validate_input
 
-``generate_conformers`` is the canonical, self-describing name for ``main()``.
-It exists only as a top-level alias -- ``main`` remains the function's name in
-``Auto3D.entry.auto3D`` -- so it is documented at the path it is importable from:
+Model Discovery, Loading, and Registration
+------------------------------------------
+
+Inspect, load, cache, and register neural network potentials:
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.generate_conformers
+   Auto3D.api.models.load_model
+   Auto3D.api.models.list_models
+   Auto3D.api.models.get_model_info
+   Auto3D.api.models.clear_model_cache
+   Auto3D.api.models.register_potential
+   Auto3D.api.models.register_family
 
 Configuration
 -------------
 
-Classes for configuring Auto3D:
+Frozen, strictly validated Pydantic v2 configuration models
+(``extra="forbid"``):
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.foundation.config.Auto3DOptions
+   Auto3D.foundation.config.Auto3DConfig
+   Auto3D.foundation.config.SelectionConfig
+   Auto3D.foundation.config.IsomerConfig
+   Auto3D.foundation.config.TautomerConfig
    Auto3D.foundation.config.OptimizationConfig
+   Auto3D.foundation.config.ComputeConfig
+   Auto3D.foundation.config.ThermoConfig
 
-Model Creation
---------------
+Results and Progress Events
+---------------------------
 
-Factory functions and classes for creating neural network potential models:
-
-.. autosummary::
-   :toctree: generated
-
-   Auto3D.engines.model_factory.ModelFactory
-   Auto3D.engines.model_factory.create_model
-   Auto3D.engines.model_factory.get_device
-
-Model contracts
----------------
-
-Two interfaces meet at the model boundary. The first is what a user-supplied
-neural network potential must implement; it is enforced when the model file is
-loaded, so a model that does not match is rejected before any conformer work
-starts:
+Immutable result dataclasses returned by the public API functions:
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.engines.models.contract.CustomNNP
+   Auto3D.io.results.FailedRecord
+   Auto3D.io.results.ConformerResult
+   Auto3D.io.results.EnergyResult
+   Auto3D.io.results.OptimizeResult
+   Auto3D.io.results.ThermoResult
+   Auto3D.engines.thermo.runner.MolThermoResult
+   Auto3D.io.results.TautomerResult
+   Auto3D.io.results.ValidationResult
+   Auto3D.io.results.ValidationIssue
+   Auto3D.io.results.ProgressEvent
 
-The second is what :func:`~Auto3D.engines.model_factory.create_model` returns.
-Its **consumer half** is public and frozen: ``forward(coords, species, charges,
-atom_mask=None, *, mults=None)`` returning ``(energies, forces)`` in eV,
-``energy(coords, species, charges, atom_mask=None, *, mults=None)`` returning
-graph-connected energies never narrower than the dtype of ``coords`` (no
-silent downcast -- a backend that computes wider may still return wider;
-AIMNet2 returns float64 energies whatever dtype it is handed), and
-``to_species(atomic_numbers)``. Code that calls a model Auto3D built may rely
-on those three. ``mults`` (3.2.2) is the spin multiplicity per molecule, or
-``None`` when every molecule is a singlet; a backend without a spin input
-ignores it, and a caller written against 3.2.1 is unaffected -- a singlet is
-never passed, so the keyword is omitted from the call entirely rather than
-sent as ``None``. For an implementer: a structural adapter (a test double, or
-anything written outside Auto3D) that does not declare ``mults`` keeps working
-until an open-shell record reaches it, at which point it raises a
-``TypeError`` naming the keyword rather than quietly returning the
-closed-shell answer. Every other member
-(``analytic_hessian``, ``to_double``, the two padding attributes) is supplied by
-``Auto3D.engines.models.adapter.BaseModelAdapter`` and may change between
-releases; only Auto3D's own adapters implement the interface.
+Protocols, Specs, and Extension Points
+--------------------------------------
 
-The pin test (``tests/test_public_api.py``) freezes parameter names and
-defaults for all four adapter classes; it does not call any of them or assert
-on a return value. The dtype and graph-connectivity rules above are pinned
-per adapter instead, in ``tests/test_model_adapter.py`` (``TestEnergyIsDtypePreserving``,
-for ANI2x, ANI2xt and the custom-NNP adapter) and ``tests/test_spe_energy_only.py``
-(the structural check that AIMNet2's energy stays on its own ``forward``).
+Structural protocols and metadata descriptors for neural network potentials,
+custom modules, optimizers, isomer/tautomer backends, thermochemistry models,
+and conformer filters:
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.engines.models.contract.ModelAdapter
+   Auto3D.engines.potentials.protocol.Potential
+   Auto3D.engines.potentials.spec.BackendSpec
+   Auto3D.engines.potentials.spec.BackendFamily
+   Auto3D.engines.potentials.spec.Capabilities
+   Auto3D.engines.potentials.spec.BackendDisplay
+   Auto3D.engines.potentials.spec.DependencySpec
+   Auto3D.engines.potentials.batch.MolecularBatch
+   Auto3D.engines.potentials.backends.custom.CustomModule
+   Auto3D.engines.batch_opt.steppers.StepOptimizer
+   Auto3D.engines.isomers.protocols.IsomerBackend
+   Auto3D.engines.isomers.protocols.TautomerBackend
+   Auto3D.engines.thermo.rrho.ThermoModel
+   Auto3D.engines.thermo.rrho.RRHOModel
+   Auto3D.engines.thermo.rrho.TruhlarQRRHOModel
+   Auto3D.engines.thermo.rrho.GrimmeQRRHOModel
+   Auto3D.engines.thermo.rrho.ThermoTerms
+   Auto3D.domain.filtering.ConformerFilter
 
-Both live in ``Auto3D.engines.models.contract``; neither is reachable from
-``Auto3D.engines.models`` itself (the package barrel was removed in 3.0).
+Plugin Registry Helpers
+-----------------------
 
-Isomer Generation
------------------
-
-Factory for creating isomer enumeration engines:
-
-.. autosummary::
-   :toctree: generated
-
-   Auto3D.engines.isomers.IsomerEngineFactory
-
-Tautomer Enumeration
---------------------
-
-Functions for tautomer enumeration and selection:
-
-.. autosummary::
-   :toctree: generated
-
-   Auto3D.entry.tautomer.get_stable_tautomers
-   Auto3D.entry.tautomer.select_tautomers
-
-Progress Reporting
-------------------
-
-The schema of the events ``main()``'s optional ``progress_callback`` receives:
+Additional programmatic registration entry points (each registry also
+discovers ``importlib.metadata`` entry points automatically):
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.orchestration.workflow_workers.ProgressEvent
+   Auto3D.engines.batch_opt.steppers.register_stepper
+   Auto3D.engines.isomers.registry.register_isomer_backend
+   Auto3D.engines.isomers.registry.register_tautomer_backend
 
-Utility Functions
------------------
+Optional ASE Bridge
+-------------------
 
-Helper functions for energy calculations and analysis:
+Available when ``Auto3D[ase]`` is installed (native thermochemistry does not
+require ASE):
 
 .. autosummary::
    :toctree: generated
 
-   Auto3D.entry.SPE.calc_spe
-   Auto3D.entry.ASE.geometry.opt_geometry
-   Auto3D.entry.ASE.thermo.calc_thermo
+   Auto3D.engines.thermo.ase_bridge.Auto3DCalculator
+   Auto3D.engines.thermo.ase_bridge.ASEBFGSRelaxer
+   Auto3D.engines.thermo.ase_bridge.mol_to_atoms
 
 Exceptions
 ----------
 
-Custom exception classes for error handling:
+Domain exception hierarchy (mapped directly to CLI exit codes):
 
 .. autosummary::
    :toctree: generated
@@ -175,10 +141,11 @@ Custom exception classes for error handling:
    Auto3D.foundation.exceptions.Auto3DError
    Auto3D.foundation.exceptions.ConfigurationError
    Auto3D.foundation.exceptions.InputValidationError
+   Auto3D.foundation.exceptions.OutputExistsError
+   Auto3D.foundation.exceptions.FileFormatError
+   Auto3D.foundation.exceptions.DependencyError
+   Auto3D.foundation.exceptions.GPUError
    Auto3D.foundation.exceptions.ModelError
    Auto3D.foundation.exceptions.ModelLoadError
    Auto3D.foundation.exceptions.NumericalError
    Auto3D.foundation.exceptions.OptimizationError
-   Auto3D.foundation.exceptions.FileFormatError
-   Auto3D.foundation.exceptions.DependencyError
-   Auto3D.foundation.exceptions.GPUError

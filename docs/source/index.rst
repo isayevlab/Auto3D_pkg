@@ -1,13 +1,13 @@
-.. Auto3D documentation master file, created by
-   sphinx-quickstart on Thu Aug 31 21:10:46 2023.
-   You can adapt this file completely to your liking, but it should at least
-   contain the root `toctree` directive.
+.. Auto3D documentation master file.
 
 Welcome to Auto3D's documentation!
 ==================================
 
 .. note::
-   **AIMNet2 clarification**: The default model in Auto3D is AIMNet2 since version 2.2.1. If you specify ``optimizing_engine="AIMNET"``, it uses AIMNet2. The old AIMNet model has been deprecated since Auto3D 2.2.1. Specialized AIMNet2 registry models (``aimnet2-2025``, ``aimnet2-nse``, ``aimnet2-pd``) are also available -- run ``auto3d models list``.
+   **Auto3D 4.0**: The default potential is ``aimnet2`` (case-insensitive alias
+   ``AIMNET``). Specialized AIMNet2 registry models (``aimnet2-2025``,
+   ``aimnet2-nse``, ``aimnet2-pd``) are also available -- run
+   ``auto3d models list``. Upgrading from 3.x? See :doc:`migration-4.0`.
 
 **Auto3D**
 ==========
@@ -32,23 +32,24 @@ Welcome to Auto3D's documentation!
 Introduction
 ============
 
-**Auto3D** is a Python package for generating low-energy conformers from
-SMILES/SDF. It automates the stereoisomer enumeration and duplicate
-filtering process, 3D building process, fast geometry optimization and
-ranking process using ANI and AIMNet neural network atomistic
-potentials. Auto3D can be imported as a Python library, or be executed
-from the terminal.
+**Auto3D** is a Python package for generating low-energy 3D conformers from
+SMILES, SDF files, or in-memory RDKit molecules. It automates tautomer and
+stereoisomer enumeration, 3D embedding, batched neural-network-potential
+geometry optimization (AIMNet2, ANI2x, ANI2xt, or pluggable custom potentials),
+native ASE-free ideal-gas RRHO/qRRHO thermochemistry, duplicate removal, and
+energy ranking. Auto3D is first-class both as a Python library and as a
+command-line tool.
 
 
 Contents
-==================
+========
+
 .. toctree::
    :maxdepth: 2
    :caption: Getting Started
 
    installation
-   migration
-   migration-3.0
+   migration-4.0
    usage
    cli
    advanced_usage

@@ -1,0 +1,591 @@
+"""Tests for L3 potentials: security, device resolution, batches, custom modules, plugins, and live NNPs."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import warnings
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from helpers import (
+    DummyPotential,
+    LegacyTransposedModule,
+    LinearCustomModule,
+    MissingPadAttrsModule,
+    PaddedPoisonCustomModule,
+    WrongArityModule,
+    make_3d_mol,
+    make_dummy_spec,
+    make_mol,
+    make_mol_with_coords,
+)
+
+from Auto3D.engines import torch_config
+from Auto3D.engines.potentials import registry as pot_registry
+from Auto3D.engines.potentials.backends import aimnet2 as aimnet2_mod
+from Auto3D.engines.potentials.backends.ani import ANI2X_SPEC, ANI2XT_SPEC
+from Auto3D.engines.potentials.batch import MolecularBatch
+from Auto3D.engines.potentials.policy import is_open_shell, is_zwitterion, validate_molecules
+from Auto3D.engines.potentials.protocol import Potential
+from Auto3D.engines.potentials.registry import (
+    PotentialRegistry,
+    create_potential,
+    list_potentials,
+    preflight_potential,
+    register_family,
+    register_potential,
+    resolve_potential,
+)
+from Auto3D.engines.potentials.spec import BackendSpec
+from Auto3D.engines.thermo.hessian import compute_hessian
+from Auto3D.foundation.exceptions import ConfigurationError, GPUError, ModelLoadError
+
+# ===========================================================================
+# 1. CWD-hijack immunity & explicit filesystem path guards
+# ===========================================================================
+
+
+class TestResolutionSecurity:
+    def test_cwd_hijack_immunity_and_directory_guards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Plant hostile files & directories matching built-in names in CWD.
+        for hostile in ("aimnet2", "AIMNET", "ANI2x", "ANI2xt"):
+            (tmp_path / hostile).write_text("malicious payload", encoding="utf-8")
+        hostile_dir = tmp_path / "model_dir"
+        hostile_dir.mkdir()
+        real_custom = tmp_path / "my_custom.pt"
+        real_custom.write_bytes(b"placeholder")
+
+        monkeypatch.chdir(tmp_path)
+
+        for name in ("aimnet2", "AIMNET", "ANI2x", "ANI2xt"):
+            resolved = resolve_potential(name)
+            assert resolved.is_custom_path is False
+
+        # Bare directory in CWD is refused.
+        with pytest.raises(ConfigurationError, match="directory"):
+            resolve_potential("model_dir")
+
+        # Explicit path to directory is refused.
+        with pytest.raises(ConfigurationError, match="directory"):
+            resolve_potential(f"./{hostile_dir.name}")
+        with pytest.raises(ConfigurationError, match="directory"):
+            resolve_potential(str(hostile_dir))
+
+        # Explicit path to nonexistent file is refused.
+        with pytest.raises(ConfigurationError, match="does not exist"):
+            resolve_potential("./nonexistent.pt")
+
+        # Explicit or bare regular custom file (not colliding with built-in) resolves as custom.
+        assert resolve_potential("./my_custom.pt").is_custom_path is True
+        assert resolve_potential("my_custom.pt").is_custom_path is True
+
+        # Empty potential name rejected.
+        with pytest.raises(ConfigurationError):
+            resolve_potential("   ")
+
+
+# ===========================================================================
+# 2. Offline mode & checksum error diagnostics
+# ===========================================================================
+
+
+class TestOfflineAndChecksumDiagnostics:
+    def test_offline_env_raises_immediate_model_load_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty_cache = tmp_path / "empty_cache"
+        empty_cache.mkdir()
+        monkeypatch.setenv("AIMNET_CACHE_DIR", str(empty_cache))
+        monkeypatch.setenv("AUTO3D_OFFLINE", "1")
+
+        with pytest.raises(ModelLoadError) as exc_info:
+            preflight_potential("aimnet2")
+        assert exc_info.value.model_name is not None
+        assert exc_info.value.cache_dir == str(empty_cache)
+        assert "Offline mode" in str(exc_info.value)
+
+    def test_warm_cache_sha256_passes_offline_without_network(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        payload = b"verified-model-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        (cache_dir / "fake_model.pt").write_bytes(payload)
+
+        fake_registry = {
+            "models": {"aimnet2_wb97m_d3": {"file": "fake_model.pt", "sha256": digest}},
+            "aliases": {"aimnet2": "aimnet2_wb97m_d3"},
+        }
+        monkeypatch.setenv("AIMNET_CACHE_DIR", str(cache_dir))
+        monkeypatch.setattr(aimnet2_mod, "_load_aimnet_registry", lambda path=None: fake_registry)
+
+        aimnet2_mod.preflight_aimnet2("aimnet2_wb97m_d3", offline=True)
+
+    def test_remote_url_vs_local_cache_checksum_diagnostics(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aimnet.calculators.model_registry as aimnet_reg
+
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        monkeypatch.setenv("AIMNET_CACHE_DIR", str(cache_dir))
+        monkeypatch.setattr(aimnet2_mod, "_load_aimnet_registry", lambda path=None: None)
+
+        # Remote URL checksum mismatch -> "Downloaded artifact".
+        def _fail_remote(_canonical: str) -> str:
+            raise ValueError("Checksum mismatch downloading https://example.org/model.pt")
+
+        monkeypatch.setattr(aimnet_reg, "get_registry_model_path", _fail_remote)
+        with pytest.raises(ModelLoadError) as exc_remote:
+            aimnet2_mod.preflight_aimnet2("aimnet2_wb97m_d3", offline=False)
+        assert "Downloaded artifact" in str(exc_remote.value)
+        assert exc_remote.value.cache_dir == str(cache_dir)
+
+        # Local cache checksum mismatch (no URL) -> "Cached artifact" + removal guidance.
+        def _fail_local(_canonical: str) -> str:
+            raise ValueError("Checksum mismatch for /tmp/cache/model.pt")
+
+        monkeypatch.setattr(aimnet_reg, "get_registry_model_path", _fail_local)
+        with pytest.raises(ModelLoadError) as exc_local:
+            aimnet2_mod.preflight_aimnet2("aimnet2_wb97m_d3", offline=False)
+        assert "Cached artifact" in str(exc_local.value)
+        assert "Remove the corrupted file" in str(exc_local.value)
+
+
+# ===========================================================================
+# 3. Device resolution
+# ===========================================================================
+
+
+class TestDeviceResolution:
+    def test_resolve_devices_auto_vs_fatal_cuda_and_bounds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # When CUDA is unavailable: "auto" falls back to CPU; explicit "cuda"/"cuda:0" is fatal.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        assert torch_config.resolve_devices("auto") == [torch.device("cpu")]
+        assert torch_config.resolve_devices("cpu") == [torch.device("cpu")]
+
+        with pytest.raises(GPUError) as exc_cuda:
+            torch_config.resolve_devices("cuda")
+        assert exc_cuda.value.reason == "gpu_unavailable"
+
+        with pytest.raises(GPUError) as exc_idx:
+            torch_config.resolve_devices("cuda:0")
+        assert exc_idx.value.reason == "gpu_unavailable"
+
+        # When 1 CUDA device is visible: "auto"/"cuda" -> cuda:0; "cuda:99" -> out of range.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+        assert torch_config.resolve_devices("auto") == [torch.device("cuda:0")]
+        assert torch_config.resolve_devices("cuda") == [torch.device("cuda:0")]
+        assert torch_config.resolve_devices(["cuda:0"]) == [torch.device("cuda:0")]
+
+        with pytest.raises(GPUError) as exc_oob:
+            torch_config.resolve_devices("cuda:99")
+        assert exc_oob.value.reason == "gpu_index_out_of_range"
+
+        # Invalid specifications raise ConfigurationError.
+        with pytest.raises(ConfigurationError):
+            torch_config.resolve_devices("tpu:0")
+        with pytest.raises(ConfigurationError):
+            torch_config.resolve_devices([])
+
+
+# ===========================================================================
+# 4. MolecularBatch & capability-driven validate_molecules
+# ===========================================================================
+
+
+class TestMolecularBatchAndPolicy:
+    def test_molecular_batch_to_ragged_and_scatter_forces(self) -> None:
+        water = make_3d_mol("O", name="w")  # 3 atoms
+        methane = make_3d_mol("C", name="m")  # 5 atoms
+        pot = DummyPotential(device="cpu")
+        batch = MolecularBatch.from_mols([water, methane], pot, torch.device("cpu"))
+
+        assert batch.batch_size == 2
+        assert batch.max_atoms == 5
+        assert batch.mults is None
+        assert int(batch.atom_mask[0].sum().item()) == 3
+        assert int(batch.atom_mask[1].sum().item()) == 5
+
+        ragged = batch.to_ragged()
+        assert ragged.coords.shape == (8, 3)
+        assert ragged.species.shape == (8,)
+        assert ragged.mol_idx.tolist() == [0, 0, 0, 1, 1, 1, 1, 1]
+
+        flat_forces = torch.arange(24, dtype=torch.float32).reshape(8, 3) + 1.0
+        scattered = batch.scatter_forces(flat_forces, flat_indices=ragged.flat_indices)
+        scattered_via_ragged = ragged.scatter_forces(flat_forces)
+        assert torch.equal(scattered, scattered_via_ragged)
+        assert scattered.shape == (2, 5, 3)
+        # Real atom slots match; padded slots [0, 3:] are strictly zero.
+        assert torch.equal(scattered[0, :3], flat_forces[:3])
+        assert torch.equal(scattered[0, 3:], torch.zeros((2, 3)))
+        assert torch.equal(scattered[1, :5], flat_forces[3:])
+
+    def test_validate_molecules_ani_rxn_pd_zwitterion_and_spin(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # ANI: accepts neutral closed-shell CHNOFSCl; rejects Br, charge, radical, and explicit mult>1.
+        validate_molecules([make_mol("CCO", name="ok")], ANI2X_SPEC)
+
+        with pytest.raises(ConfigurationError, match="Br"):
+            validate_molecules([make_mol("CBr", name="bromo")], ANI2X_SPEC)
+
+        with pytest.raises(ConfigurationError, match="formal charge"):
+            validate_molecules([make_mol("[NH4+]", name="amm")], ANI2X_SPEC)
+
+        with pytest.raises(ConfigurationError, match="open-shell"):
+            validate_molecules([make_mol("[CH3]", name="methyl_rad")], ANI2XT_SPEC)
+
+        # Explicit SDF multiplicity > 1 (closed-shell-drawn triplet O2) rejected on ANI!
+        triplet_o2 = make_mol("O=O", name="o2_triplet", props={"multiplicity": "3"})
+        assert is_open_shell(triplet_o2) is True
+        with pytest.raises(ConfigurationError, match="open-shell"):
+            validate_molecules([triplet_o2], ANI2X_SPEC)
+
+        # Zwitterion advisory warning on neutral-only ANI, NOT on adjacent-dipole nitro.
+        glycine_zwit = make_mol("[NH3+]CC(=O)[O-]", name="gly_zwit")
+        nitromethane = make_mol("C[N+](=O)[O-]", name="nitro")
+        assert is_zwitterion(glycine_zwit) is True
+        assert is_zwitterion(nitromethane) is False
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Auto3D.engines.potentials.policy"):
+            validate_molecules([nitromethane], ANI2X_SPEC)
+        assert caplog.records == []
+
+        with caplog.at_level(logging.WARNING, logger="Auto3D.engines.potentials.policy"):
+            validate_molecules([glycine_zwit], ANI2X_SPEC)
+        assert any("zwitterion" in r.message.lower() for r in caplog.records)
+
+        # aimnet2-rxn: neutral CHNO only.
+        rxn_spec = aimnet2_mod._make_aimnet_spec("aimnet2-rxn", "rxn")
+        validate_molecules([make_mol("CC(=O)N", name="amide")], rxn_spec)
+        with pytest.raises(ConfigurationError, match="formal charge"):
+            validate_molecules([make_mol("[NH4+]", name="cat")], rxn_spec)
+        with pytest.raises(ConfigurationError, match="F"):
+            validate_molecules([make_mol("CF", name="fluoro")], rxn_spec)
+
+        # aimnet2-pd: accepts Pd, rejects As; standard aimnet2 accepts As, rejects Pd.
+        pd_spec = aimnet2_mod._make_aimnet_spec("aimnet2-pd", "pd")
+        std_spec = aimnet2_mod._make_aimnet_spec("aimnet2", "wb97m-d3")
+        nse_spec = aimnet2_mod._make_aimnet_spec("aimnet2-nse", "nse")
+
+        validate_molecules([make_mol("Cl[Pd]Cl", name="pdcl2")], pd_spec)
+        with pytest.raises(ConfigurationError, match="As"):
+            validate_molecules([make_mol("[AsH3]", name="arsine")], pd_spec)
+
+        validate_molecules([make_mol("[AsH3]", name="arsine")], std_spec)
+        with pytest.raises(ConfigurationError, match="Pd"):
+            validate_molecules([make_mol("Cl[Pd]Cl", name="pdcl2")], std_spec)
+
+        # Open-shell advisory fires on single-channel aimnet2, NOT on spin-aware aimnet2-nse.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Auto3D.engines.potentials.policy"):
+            validate_molecules([triplet_o2], std_spec)
+        assert any("aimnet2-nse" in r.message for r in caplog.records)
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Auto3D.engines.potentials.policy"):
+            validate_molecules([triplet_o2], nse_spec)
+        assert caplog.records == []
+
+
+# ===========================================================================
+# 5. CustomModule contract, warnings, cache eviction, padding, and fp64
+# ===========================================================================
+
+
+class TestCustomModule:
+    def test_custom_v4_contract_torchscript_and_eager_warning(self, tmp_path: Path) -> None:
+        # TorchScript archive loads cleanly with zero UserWarning.
+        ts_path = tmp_path / "linear_ts.pt"
+        scripted = torch.jit.script(LinearCustomModule(scale=1.5, charge_weight=0.5))
+        scripted.save(str(ts_path))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pot_ts = create_potential(str(ts_path), device="cpu")
+        assert not [w for w in caught if issubclass(w.category, UserWarning)]
+        assert isinstance(pot_ts, Potential)
+
+        mols = [make_3d_mol("O", name="w"), make_3d_mol("C", name="m")]
+        batch = MolecularBatch.from_mols(mols, pot_ts, torch.device("cpu"))
+        e, f = pot_ts.energy_and_forces(batch)
+        assert e.shape == (2,)
+        assert f.shape == batch.coords.shape
+        # Analytic force F = -2 * scale * r on real atoms, 0 on padded slots.
+        expected_f0 = -3.0 * batch.coords[0, :3]
+        assert torch.allclose(f[0, :3], expected_f0, atol=1e-5)
+        assert torch.equal(f[0, 3:], torch.zeros((2, 3)))
+
+        # Eager nn.Module emits explicit UserWarning about weights_only=False.
+        eager_path = tmp_path / "linear_eager.pt"
+        torch.save(LinearCustomModule(scale=2.0), eager_path)
+        with pytest.warns(UserWarning, match="weights_only=False"):
+            pot_eager = create_potential(str(eager_path), device="cpu")
+        e2, _ = pot_eager.energy_and_forces(batch)
+        assert torch.isfinite(e2).all()
+
+    def test_legacy_3x_signature_and_invalid_modules_rejected(self, tmp_path: Path) -> None:
+        legacy_path = tmp_path / "legacy_3x.pt"
+        torch.save(LegacyTransposedModule(), legacy_path)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(ModelLoadError, match="legacy Auto3D 3.x signature"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(legacy_path), device="cpu")
+
+        # TorchScript archive does not expose Python inspect.signature at load time, but calling
+        # it with (coords, species, charges) fails cleanly due to transposed tensor inputs.
+        legacy_ts = tmp_path / "legacy_3x_ts.pt"
+        torch.jit.script(LegacyTransposedModule()).save(str(legacy_ts))
+        pot_legacy_ts = create_potential(str(legacy_ts), device="cpu")
+        bad_batch = MolecularBatch.from_mols(
+            [make_3d_mol("O", name="w")], pot_legacy_ts, torch.device("cpu")
+        )
+        with pytest.raises(RuntimeError):
+            pot_legacy_ts.energy_and_forces(bad_batch)
+
+        missing_pad = tmp_path / "missing_pad.pt"
+        torch.save(MissingPadAttrsModule(), missing_pad)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(ModelLoadError, match="coord_pad"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(missing_pad), device="cpu")
+
+        wrong_arity = tmp_path / "wrong_arity.pt"
+        torch.save(WrongArityModule(), wrong_arity)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(ModelLoadError, match="three positional arguments"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(wrong_arity), device="cpu")
+
+    def test_custom_cache_stamp_eviction_on_file_replace(self, tmp_path: Path) -> None:
+        model_path = tmp_path / "evolving.pt"
+        torch.jit.script(LinearCustomModule(scale=1.0)).save(str(model_path))
+        pot_v1 = create_potential(str(model_path), device="cpu", use_cache=True)
+        pot_v1_cached = create_potential(str(model_path), device="cpu", use_cache=True)
+        assert pot_v1 is pot_v1_cached
+
+        # Overwrite file with different scale and bump mtime so stamp changes cleanly.
+        torch.jit.script(LinearCustomModule(scale=5.0)).save(str(model_path))
+        st = model_path.stat()
+        os.utime(model_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        pot_v2 = create_potential(str(model_path), device="cpu", use_cache=True)
+        assert pot_v2 is not pot_v1
+
+        mol = make_3d_mol("O", name="w")
+        batch = MolecularBatch.from_mols([mol], pot_v2, torch.device("cpu"))
+        e1 = pot_v1.energy(batch)
+        e2 = pot_v2.energy(batch)
+        assert torch.allclose(e2, 5.0 * e1, rtol=1e-5)
+
+    def test_masked_padded_force_finiteness_and_to_double_autograd_hessian(
+        self, tmp_path: Path
+    ) -> None:
+        # PaddedPoisonCustomModule yields finite energy and NaN gradient on (0,0,0) padded slots;
+        # BaseAutogradPotential masks padded slots to 0.0 BEFORE finiteness validation.
+        poison_path = tmp_path / "poison_pad.pt"
+        torch.jit.script(PaddedPoisonCustomModule()).save(str(poison_path))
+        pot_poison = create_potential(str(poison_path), device="cpu")
+
+        batch = MolecularBatch.from_mols(
+            [make_3d_mol("O", name="w"), make_3d_mol("C", name="m")],
+            pot_poison,
+            torch.device("cpu"),
+        )
+        e, f = pot_poison.energy_and_forces(batch)
+        assert torch.isfinite(e).all()
+        assert torch.isfinite(f).all()
+        assert torch.equal(f[0, 3:], torch.zeros((2, 3)))
+
+        # to_double() promotes forward to float64 and autograd Hessian matches exact 2*scale*I.
+        lin_path = tmp_path / "lin_fp64.pt"
+        scale = 1.75
+        torch.jit.script(LinearCustomModule(scale=scale)).save(str(lin_path))
+        pot_fp64 = create_potential(str(lin_path), device="cpu", double=True)
+        assert pot_fp64.dtype == torch.float64
+
+        coords = np.array(
+            [[0.0, 0.0, 0.1], [0.0, 0.75, -0.45], [0.0, -0.75, -0.45]], dtype=np.float64
+        )
+        batch_64 = MolecularBatch.unpadded(
+            torch.tensor(coords, dtype=torch.float64).unsqueeze(0),
+            torch.tensor([[8, 1, 1]], dtype=torch.long),
+            torch.tensor([0.0], dtype=torch.float64),
+        )
+        e64 = pot_fp64.energy(batch_64)
+        assert e64.dtype == torch.float64
+        hess = compute_hessian(coords, (8, 1, 1), 0, 1, pot_fp64)
+        np.testing.assert_allclose(hess, (2.0 * scale) * np.eye(9), rtol=1e-12, atol=1e-12)
+
+
+# ===========================================================================
+# 6. Custom plugin registration (register_potential & register_family)
+# ===========================================================================
+
+
+class _PluginFamily:
+    prefix: str = "acme"
+
+    def featured_specs(self) -> Sequence[BackendSpec]:
+        return (make_dummy_spec("acme-fast"),)
+
+    def resolve(self, name: str) -> BackendSpec | None:
+        low = name.strip().casefold()
+        if low.startswith("acme-"):
+            return make_dummy_spec(low)
+        return None
+
+
+class TestPluginRegistration:
+    def test_register_potential_and_register_family_end_to_end(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        isolated = PotentialRegistry(load_builtins=True, load_plugins=False)
+        monkeypatch.setattr(pot_registry, "_DEFAULT_REGISTRY", isolated)
+
+        preflight_seen: list[tuple[str, bool]] = []
+        base_spec = make_dummy_spec("my-custom-nnp")
+        plugin_spec = BackendSpec(
+            name=base_spec.name,
+            loader=base_spec.loader,
+            capabilities=base_spec.capabilities,
+            display=base_spec.display,
+            aliases=("mcnnp",),
+            preflight=lambda canonical, offline: preflight_seen.append((canonical, offline)),
+        )
+        register_potential(plugin_spec)
+        register_family(_PluginFamily())
+
+        names = [s.name for s in list_potentials()]
+        assert "my-custom-nnp" in names
+        assert "acme-fast" in names
+
+        # Alias resolution & preflight.
+        res = preflight_potential("MCNNP", offline=True)
+        assert res.canonical == "my-custom-nnp"
+        assert preflight_seen == [("my-custom-nnp", True)]
+
+        pot = create_potential("mcnnp", device="cpu")
+        assert isinstance(pot, DummyPotential)
+
+        # Dynamic family member resolution & creation.
+        fam_res = resolve_potential("ACME-2026")
+        assert fam_res.canonical == "acme-2026"
+        assert fam_res.is_custom_path is False
+        fam_pot = create_potential("acme-2026", device="cpu")
+        assert isinstance(fam_pot, DummyPotential)
+
+        # Duplicate family prefix rejected.
+        with pytest.raises(ConfigurationError):
+            register_family(_PluginFamily())
+
+
+# ===========================================================================
+# 7. Live real-NNP tests (@pytest.mark.slow)
+# ===========================================================================
+
+
+@pytest.mark.slow
+class TestLiveNNPPotentials:
+    def test_aimnet2_padding_invariance_and_differentiable_energy(self) -> None:
+        pot = create_potential("aimnet2", device="cpu")
+        water = make_3d_mol("O", name="w", seed=1)
+        ethanol = make_3d_mol("CCO", name="eth", seed=2)
+
+        b_solo = MolecularBatch.from_mols([water], pot, pot.device)
+        b_pad = MolecularBatch.from_mols([water, ethanol], pot, pot.device)
+
+        e_solo, f_solo = pot.energy_and_forces(b_solo)
+        e_pad, f_pad = pot.energy_and_forces(b_pad)
+        assert abs(float(e_solo[0].item()) - float(e_pad[0].item())) < 1e-5
+        assert float((f_solo[0] - f_pad[0, :3]).abs().max().item()) < 1e-4
+
+        # Differentiable forces=False energy() reproduces -forces via autograd.
+        coords_grad = b_solo.coords.detach().clone().requires_grad_(True)
+        e_diff = pot.energy(b_solo.with_coords(coords_grad))
+        grad = torch.autograd.grad(e_diff.sum(), coords_grad)[0]
+        assert float((-grad - f_solo).abs().max().item()) < 1e-4
+
+    def test_aimnet2_nse_triplet_o2_and_superoxide_radical(self) -> None:
+        pot = create_potential("aimnet2-nse", device="cpu")
+        o2_trip = make_mol_with_coords(
+            "O=O",
+            [[0.0, 0.0, 0.0], [1.21, 0.0, 0.0]],
+            name="o2_3",
+            add_hs=False,
+            props={"multiplicity": "3"},
+        )
+        o2_sing = make_mol_with_coords(
+            "O=O",
+            [[0.0, 0.0, 0.0], [1.21, 0.0, 0.0]],
+            name="o2_1",
+            add_hs=False,
+            props={"multiplicity": "1"},
+        )
+        superoxide = make_mol_with_coords(
+            "[O][O-]",
+            [[0.0, 0.0, 0.0], [1.34, 0.0, 0.0]],
+            name="o2_rad",
+            add_hs=False,
+            props={"multiplicity": "2"},
+        )
+
+        batch = MolecularBatch.from_mols([o2_trip, o2_sing, superoxide], pot, pot.device)
+        assert batch.mults is not None
+        assert batch.mults.tolist() == [3.0, 1.0, 2.0]
+        e, f = pot.energy_and_forces(batch)
+        assert torch.isfinite(e).all() and torch.isfinite(f).all()
+        # Triplet ground state of O2 lies below singlet O2 at 1.21 A.
+        assert float(e[0].item()) < float(e[1].item())
+
+    def test_aimnet2_pd_complex_evaluation(self) -> None:
+        pot = create_potential("aimnet2-pd", device="cpu")
+        pdcl2 = make_mol_with_coords(
+            "Cl[Pd]Cl",
+            [[0.0, 0.0, 0.0], [2.28, 0.0, 0.0], [4.56, 0.0, 0.0]],
+            name="pdcl2",
+            add_hs=False,
+        )
+        batch = MolecularBatch.from_mols([pdcl2], pot, pot.device)
+        e, f = pot.energy_and_forces(batch)
+        assert torch.isfinite(e).all() and torch.isfinite(f).all()
+
+    def test_ani2xt_and_ani2x_to_double_and_fp64_sae(self) -> None:
+        water = make_3d_mol("O", name="w", seed=7)
+        for engine_name in ("ANI2xt", "ANI2x"):
+            pot: Any = create_potential(engine_name, device="cpu", double=True)
+            assert pot.dtype == torch.float64
+            batch = MolecularBatch.from_mols([water], pot, pot.device)
+            batch_64 = MolecularBatch(
+                coords=batch.coords.to(torch.float64),
+                species=batch.species,
+                charges=batch.charges.to(torch.float64),
+                atom_mask=batch.atom_mask,
+                mults=batch.mults,
+            )
+            e, f = pot.energy_and_forces(batch_64)
+            assert e.dtype == torch.float64 and f.dtype == torch.float64
+            assert torch.isfinite(e).all() and torch.isfinite(f).all()
+            if engine_name == "ANI2xt":
+                assert pot._ani_model.energy_shifts.dtype == torch.float64

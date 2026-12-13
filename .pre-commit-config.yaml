@@ -24,19 +24,12 @@ repos:
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
 
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.8.0
+  - repo: local
     hooks:
-      # CI runs mypy with the project's dependencies installed; this hook runs
-      # it in an isolated environment with the few stubs listed below, so the
-      # two can disagree about the same file.
       - id: mypy
-        additional_dependencies:
-          - torch
-          - numpy
-          - pandas-stubs
-          - types-tqdm
-          - types-PyYAML
-          - types-psutil
-        args: [--ignore-missing-imports]
-        exclude: ^(tests/|docs/|example/)
+        name: mypy
+        entry: mypy --no-incremental src/Auto3D/
+        language: system
+        types: [python]
+        files: ^src/Auto3D/
+        pass_filenames: false

@@ -1,81 +1,24 @@
-"""Centralized PyTorch configuration for Auto3D.
-
-This module provides a centralized way to configure PyTorch backend settings
-like TF32 precision and cuDNN benchmark mode. The settings are applied
-globally to the PyTorch backends.
-
-**These settings are process-global state the caller may already own.** Every
-in-process entry point calls configure_torch on the way in, and the spawned
-optimizer worker calls it again for itself: torch.backends state does not
-cross the spawn boundary. Only ``allow_tf32`` is written unconditionally,
-because it is a real Auto3D option with a documented default
-(``Auto3DOptions.allow_tf32``, ``--allow-tf32``) that the user chose by
-choosing Auto3D's default. ``cudnn_benchmark`` and ``deterministic`` have no
-Auto3D-level option, so they default to ``None`` = "leave the process's
-setting exactly as it was". A script that calls
-``torch.use_deterministic_algorithms(True)`` before Auto3D keeps determinism
-afterwards; before this, Auto3D turned it off silently and offered no way to
-ask for it back.
-
-Example:
-    >>> from Auto3D.engines.torch_config import TorchConfig, configure_torch
-    >>> config = TorchConfig(allow_tf32=True)
-    >>> configure_torch(config)
-"""
+"""PyTorch backend configuration and strict hardware device resolution."""
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 
+from Auto3D.foundation.exceptions import ConfigurationError, GPUError
 
-@dataclass
+_CUDA_INDEX_RE = re.compile(r"^cuda:(\d+)$")
+
+
+@dataclass(frozen=True, slots=True)
 class TorchConfig:
-    """Configuration for PyTorch behavior.
+    """Process-global PyTorch precision and reproducibility settings.
 
-    This dataclass controls PyTorch backend settings that affect computation
-    precision, performance, and reproducibility.
-
-    Attributes:
-        allow_tf32: Enable TF32 for faster but less precise matmul on Ampere+ GPUs.
-                   Default False for maximum precision in scientific computing.
-                   TF32 provides ~3x speedup on Ampere GPUs with slightly reduced
-                   precision (10-bit mantissa vs 23-bit for FP32).
-                   **Always applied**, in both directions: it is a documented
-                   Auto3D option and False is the answer Auto3D's default gives.
-        cudnn_benchmark: Enable the cuDNN autotuner. When True, cuDNN benchmarks
-                        multiple convolution algorithms and selects the fastest;
-                        best for fixed-size inputs. ``None`` (the default) leaves
-                        ``torch.backends.cudnn.benchmark`` exactly as the calling
-                        process set it.
-        deterministic: Enable deterministic algorithms. ``True`` requests them,
-                      ``False`` explicitly turns them off (so a run that enabled
-                      them can restore fast mode), and ``None`` -- the default --
-                      leaves both ``torch.use_deterministic_algorithms`` and
-                      ``torch.backends.cudnn.deterministic`` untouched. Auto3D
-                      itself never requests either value, so an entry point that
-                      builds ``TorchConfig(allow_tf32=...)`` cannot disturb a
-                      caller who configured determinism for reproducibility.
-        deterministic_warn_only: The ``warn_only`` flag handed to
-                      ``torch.use_deterministic_algorithms`` when
-                      ``deterministic`` is not None. Defaults to True because
-                      AIMNet2/ANI scatter and masked index-put ops have no
-                      deterministic CUDA kernel and would otherwise raise, which
-                      aborts the very optimization loop determinism is meant to
-                      make reproducible. Pass False to have PyTorch raise on a
-                      nondeterministic op instead -- the request is then honored
-                      rather than downgraded to a warning.
-        random_seed: Random seed for reproducibility. When set, seeds PyTorch,
-                    CUDA, and NumPy RNGs. Default None (no seeding).
-
-    Example:
-        >>> config = TorchConfig(allow_tf32=True, cudnn_benchmark=True)
-        >>> configure_torch(config)
-        >>>
-        >>> # For reproducible runs
-        >>> config = TorchConfig(deterministic=True, random_seed=42)
-        >>> configure_torch(config)
+    ``cudnn_benchmark`` and ``deterministic`` default to ``None``, leaving any
+    caller-configured process state untouched.
     """
 
     allow_tf32: bool = False
@@ -85,75 +28,113 @@ class TorchConfig:
     random_seed: int | None = None
 
 
-def configure_torch(config: TorchConfig | None = None) -> None:
-    """Apply PyTorch configuration settings.
+def configure_torch(config: TorchConfig | None = None, *, allow_tf32: bool = False) -> None:
+    """Apply PyTorch precision and determinism settings globally.
 
-    This function configures global PyTorch backend settings based on the
-    provided configuration. It should be called early in the application
-    lifecycle, before any GPU computations are performed.
-
-    Only what the config actually asks for is written: fields left at ``None``
-    (``cudnn_benchmark``, ``deterministic``) leave the corresponding
-    process-global flag alone. See the module docstring for why.
-
-    Args:
-        config: Configuration object. If None, uses default TorchConfig
-                which disables TF32 for maximum precision and touches
-                nothing else.
-
-    Example:
-        >>> from Auto3D.engines.torch_config import TorchConfig, configure_torch
-        >>>
-        >>> # Enable TF32 for faster computation
-        >>> configure_torch(TorchConfig(allow_tf32=True))
-        >>>
-        >>> # Disable TF32 (default, maximum precision)
-        >>> configure_torch(TorchConfig(allow_tf32=False))
-        >>>
-        >>> # For reproducible runs
-        >>> configure_torch(TorchConfig(deterministic=True, random_seed=42))
-        >>>
-        >>> # Use defaults
-        >>> configure_torch(None)
+    Sets both legacy ``allow_tf32`` flags and PyTorch 2.9+ ``fp32_precision``
+    (``"ieee"`` or ``"tf32"``). Leaves ``cudnn_benchmark`` and ``deterministic``
+    untouched when ``None``.
     """
-    if config is None:
-        config = TorchConfig()
+    cfg = TorchConfig(allow_tf32=allow_tf32) if config is None else config
 
-    # Precision settings. Set both the legacy allow_tf32 booleans (back-compat
-    # for torch < 2.9) and the modern fp32_precision knob (canonical on torch
-    # >= 2.9, where allow_tf32 is deprecated). "ieee" = full FP32, "tf32" = TF32.
-    fp32_mode = "tf32" if config.allow_tf32 else "ieee"
-    torch.backends.cuda.matmul.allow_tf32 = config.allow_tf32
-    torch.backends.cudnn.allow_tf32 = config.allow_tf32
+    fp32_mode = "tf32" if cfg.allow_tf32 else "ieee"
+    torch.backends.cuda.matmul.allow_tf32 = cfg.allow_tf32
+    torch.backends.cudnn.allow_tf32 = cfg.allow_tf32
     if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
         torch.backends.cuda.matmul.fp32_precision = fp32_mode
     if hasattr(torch.backends.cudnn, "fp32_precision"):
         torch.backends.cudnn.fp32_precision = fp32_mode
-    if config.cudnn_benchmark is not None:
-        torch.backends.cudnn.benchmark = config.cudnn_benchmark
 
-    # Reproducibility settings
-    if config.random_seed is not None:
-        torch.manual_seed(config.random_seed)
+    if cfg.cudnn_benchmark is not None:
+        torch.backends.cudnn.benchmark = cfg.cudnn_benchmark
+
+    if cfg.random_seed is not None:
+        torch.manual_seed(cfg.random_seed)
         if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(config.random_seed)
-        # Also seed numpy for RDKit and other operations
+            torch.cuda.manual_seed_all(cfg.random_seed)
         import numpy as np
 
-        np.random.seed(config.random_seed)
+        np.random.seed(cfg.random_seed)
 
-    # Written only when the caller says which way they want it. An explicit
-    # False still turns determinism back off -- these flags are not
-    # write-once-sticky, so a process that enabled a reproducible run can
-    # still restore fast mode -- but the default None does not reach in and
-    # disable determinism the caller set for their own reasons.
-    if config.deterministic is not None:
-        torch.use_deterministic_algorithms(
-            config.deterministic, warn_only=config.deterministic_warn_only
+    if cfg.deterministic is not None:
+        torch.use_deterministic_algorithms(cfg.deterministic, warn_only=cfg.deterministic_warn_only)
+        torch.backends.cudnn.deterministic = cfg.deterministic
+
+
+def _validate_cuda_index(index: int) -> torch.device:
+    if not torch.cuda.is_available():
+        raise GPUError(
+            f"CUDA device 'cuda:{index}' requested, but no CUDA device is available.",
+            reason="gpu_unavailable",
         )
-        torch.backends.cudnn.deterministic = config.deterministic
+    device_count = torch.cuda.device_count()
+    if not 0 <= index < device_count:
+        raise GPUError(
+            f"CUDA device index {index} is out of range: {device_count} CUDA "
+            f"device(s) visible (valid: 0-{device_count - 1}).",
+            reason="gpu_index_out_of_range",
+        )
+    return torch.device(f"cuda:{index}")
 
 
-# Note: We intentionally do NOT apply any default configuration on module import.
-# This allows users to control when and how the configuration is applied,
-# and prevents unexpected side effects from importing the module.
+def resolve_devices(device: str | Sequence[str] = "auto") -> list[torch.device]:
+    """Resolve a device specification to validated concrete :class:`torch.device` instances.
+
+    - ``"auto"`` selects ``cuda:0`` when CUDA is available, else ``cpu``.
+    - ``"cpu"`` selects ``cpu``.
+    - ``"cuda"`` selects ``cuda:0`` if CUDA is available, else raises :class:`GPUError`.
+    - ``"cuda:N"`` or a sequence of ``"cuda:N"`` validates CUDA availability and bounds,
+      raising :class:`GPUError` rather than falling back to CPU.
+    """
+    if isinstance(device, str):
+        spec = device.strip().lower()
+        if spec == "auto":
+            return [torch.device("cuda:0")] if torch.cuda.is_available() else [torch.device("cpu")]
+        if spec == "cpu":
+            return [torch.device("cpu")]
+        if spec == "cuda":
+            if not torch.cuda.is_available():
+                raise GPUError(
+                    "CUDA device 'cuda' requested, but no CUDA device is available.",
+                    reason="gpu_unavailable",
+                )
+            return [torch.device("cuda:0")]
+        match = _CUDA_INDEX_RE.fullmatch(spec)
+        if match is None:
+            raise ConfigurationError(
+                f"Invalid device specification {device!r}; expected 'auto', 'cpu', "
+                "'cuda', or 'cuda:N'."
+            )
+        return [_validate_cuda_index(int(match.group(1)))]
+
+    entries = list(device)
+    if not entries:
+        raise ConfigurationError("Device sequence must not be empty.")
+    resolved: list[torch.device] = []
+    for item in entries:
+        if not isinstance(item, str):
+            raise ConfigurationError(f"Device entries must be 'cuda:N' strings, got {item!r}.")
+        match = _CUDA_INDEX_RE.fullmatch(item.strip().lower())
+        if match is None:
+            raise ConfigurationError(
+                f"Device sequence entries must have form 'cuda:N', got {item!r}."
+            )
+        resolved.append(_validate_cuda_index(int(match.group(1))))
+    return resolved
+
+
+def resolve_single_device(device: str | torch.device = "auto") -> torch.device:
+    """Resolve a single device string or :class:`torch.device` to a normalized concrete device."""
+    if isinstance(device, torch.device):
+        if device.type == "cuda":
+            if not torch.cuda.is_available():
+                raise GPUError(
+                    f"CUDA device {str(device)!r} requested, but no CUDA device is available.",
+                    reason="gpu_unavailable",
+                )
+            index = torch.cuda.current_device() if device.index is None else device.index
+            return _validate_cuda_index(index)
+        return device
+    if isinstance(device, str):
+        return resolve_devices(device)[0]
+    raise ConfigurationError(f"Expected device string or torch.device, got {device!r}.")

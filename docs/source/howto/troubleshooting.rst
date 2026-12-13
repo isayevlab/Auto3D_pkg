@@ -1,7 +1,7 @@
 Troubleshooting Guide
 =====================
 
-This guide covers common issues and their solutions when using Auto3D.
+Common issues and solutions when installing or running Auto3D 4.0.
 
 Installation Issues
 -------------------
@@ -9,603 +9,166 @@ Installation Issues
 "No module named 'Auto3D'"
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Problem**: Python can't find Auto3D after installation.
-
-**Solutions**:
-
-1. Verify installation:
+1. Verify installation in the active Python environment:
 
    .. code:: console
 
       pip show Auto3D
-
-2. Check you're in the correct environment:
-
-   .. code:: console
-
       which python
-      conda info --envs
 
-3. Reinstall:
-
-   .. code:: console
-
-      pip uninstall Auto3D
-      pip install "Auto3D>=3.0"
-
-"No module named 'torch'"
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-**Problem**: PyTorch not installed or incompatible version.
-
-**Solutions**:
-
-1. Install PyTorch:
+2. Reinstall with the 4.0 floor:
 
    .. code:: console
 
-      # CPU only
-      pip install torch
+      pip install --force-reinstall "Auto3D>=4.0"
 
-      # With CUDA (PyTorch >= 2.8)
-      pip install torch --index-url https://download.pytorch.org/whl/cu128
+PyTorch / CUDA Mismatch
+~~~~~~~~~~~~~~~~~~~~~~~
 
-2. Check version compatibility (requires PyTorch >= 2.8):
+Auto3D 4.0 requires **PyTorch >= 2.8**. Install a matching CUDA build from
+PyTorch's wheel index:
 
-   .. code:: python
+.. code:: console
 
-      import torch
-      print(torch.__version__)
+   pip install torch --index-url https://download.pytorch.org/whl/cu128
 
-"No module named 'rdkit'"
-~~~~~~~~~~~~~~~~~~~~~~~~~
+Verify CUDA visibility:
 
-**Problem**: RDKit not installed.
+.. code:: python
 
-**Solutions**:
+   import torch
 
-1. Install via conda (recommended):
+   print("PyTorch:", torch.__version__)
+   print("CUDA available:", torch.cuda.is_available())
+   print("Device count:", torch.cuda.device_count())
 
-   .. code:: console
+Missing Optional Engines (Exit 3)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-      conda install -c conda-forge rdkit
-
-2. Or via pip:
-
-   .. code:: console
-
-      pip install rdkit
+- ``ANI2x`` / ``ANI2xt`` require TorchANI: ``pip install "Auto3D[ani]>=4.0"``
+- ``aimnet2`` inside a conda-forge install requires: ``pip install aimnet``
+- ``Auto3DCalculator`` / ``ASEBFGSRelaxer`` require ASE: ``pip install "Auto3D[ase]>=4.0"``
+  (native ``compute_thermo`` / ``auto3d thermo`` does **not** require ASE)
 
 GPU Issues
 ----------
 
+GPUError (Exit 4)
+~~~~~~~~~~~~~~~~~
+
+``--device auto`` (the default) uses ``cuda:0`` if CUDA is available and falls
+back to ``cpu`` otherwise. Explicitly passing ``--device cuda`` or
+``--device cuda:N`` when no GPU is visible or ``N`` is out of range raises
+``GPUError`` (exit 4) instead of silently falling back:
+
+.. code:: console
+
+   # Run explicitly on CPU
+   auto3d run input.smi --k 1 --device cpu
+
+   # Or let Auto3D pick automatically
+   auto3d run input.smi --k 1 --device auto
+
 CUDA Out of Memory
 ~~~~~~~~~~~~~~~~~~
 
-**Problem**: GPU runs out of memory during optimization.
+1. Set an explicit absolute batch cap below the 16,384-atom ceiling:
 
-**Solutions**:
+   .. code:: console
 
-1. Reduce the scaled batch size. On ``main()`` / ``auto3d run``,
-   ``batchsize_atoms`` is multiplied by available memory (or ``memory``) and
-   clamped at **16,384 atoms** (``_MAX_SCALED_BATCHSIZE_ATOMS``). On a 32–80 GB
-   GPU, halving ``batchsize_atoms`` from ``1024`` to ``512`` still hits the
-   16,384-atom cap, so lower ``batchsize_atoms`` below ``16384 / free_GB`` or
-   also pass a smaller ``memory`` budget (only ``ASE.geometry.opt_geometry``
-   takes ``batchsize_atoms`` as an absolute atom count):
+      auto3d run input.smi --k 1 --batch-atoms 4096
 
    .. code:: python
 
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          memory=8,             # Pin scaling budget (GB)
-          batchsize_atoms=512,  # 8 * 512 = 4,096 atoms (below the 16,384 cap)
+      from Auto3D import Auto3DConfig, OptimizationConfig, SelectionConfig, generate_conformers
+
+      cfg = Auto3DConfig(
+          selection=SelectionConfig(k=1),
+          optimization=OptimizationConfig(batch_atoms=4096),
       )
+      res = generate_conformers("input.smi", config=cfg)
 
-2. Try a lighter model. ``ANI2xt`` is a single small network over 7 elements;
-   per-engine memory is not benchmarked here, so measure if it matters:
-
-   .. code:: console
-
-      auto3d run input.smi --k=1 --gpu --engine=ANI2xt
-
-3. Process smaller chunks:
+2. Clear cached potentials between distinct models in long-lived Python processes:
 
    .. code:: python
 
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          capacity=20,  # Fewer molecules per GB
-      )
+      from Auto3D import clear_model_cache
 
-4. Use CPU mode:
+      clear_model_cache()
 
-   .. code:: console
+3. Switch to CPU with ``--device cpu`` if needed.
 
-      auto3d run input.smi --k=1 --no-gpu
+Input, Output, and Config Issues
+--------------------------------
 
-"CUDA not available"
-~~~~~~~~~~~~~~~~~~~~
+OutputExistsError (Exit 2)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Problem**: PyTorch doesn't detect GPU.
+Auto3D refuses to overwrite an existing output file by default. Pass
+``-f``/``--force`` on the CLI or ``overwrite=True`` in Python, or pick a new
+``-o``/``output`` path. Overwriting the input file itself is always refused.
 
-**Solutions**:
+Invalid SMILES or Missing/Duplicate Molecule IDs (Exit 2)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-1. Check CUDA installation:
+Validate your input file before running:
 
-   .. code:: console
+.. code:: console
 
-      nvidia-smi
-      nvcc --version
+   auto3d validate input.smi
+   auto3d validate input.smi --json
 
-2. Verify PyTorch CUDA support:
+Configuration Validation Errors (Exit 2)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   .. code:: python
+``Auto3DConfig`` uses ``extra="forbid"`` and rejects unknown keys or legacy
+3.x flat keys (such as ``optimizing_engine`` or ``use_gpu``). Generate a fresh
+4.0 YAML file and validate it:
 
-      import torch
-      print(f"CUDA available: {torch.cuda.is_available()}")
-      print(f"CUDA version: {torch.version.cuda}")
+.. code:: console
 
-3. Reinstall PyTorch with CUDA:
+   auto3d config init -p balanced -o auto3d.yaml
+   auto3d config validate auto3d.yaml
 
-   .. code:: console
+Model and Optimization Issues
+-----------------------------
 
-      pip uninstall torch
-      pip install torch --index-url https://download.pytorch.org/whl/cu128
-
-"GPU index N is invalid"
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-**Problem**: The requested ``gpu_idx`` is out of range. Auto3D validates the GPU
-index up front rather than letting CUDA fail later with "invalid device
-ordinal". The wording depends on which entry point you used:
-
-- ``main()`` / ``smiles2mols`` / ``auto3d run``: ``Invalid configuration: GPU
-  index N is invalid. Available GPUs: M``
-- ``calc_spe`` / ``opt_geometry`` / ``calc_thermo`` / ``auto3d models test``:
-  ``GPU index N is invalid: M CUDA device(s) visible, so valid indices are
-  0-M-1``
-
-**Solutions**:
-
-1. List available GPUs:
-
-   .. code:: python
-
-      import torch
-      print(f"GPU count: {torch.cuda.device_count()}")
-      for i in range(torch.cuda.device_count()):
-          print(f"  GPU {i}: {torch.cuda.get_device_name(i)}")
-
-2. Use valid index:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          gpu_idx=0,  # Use first GPU
-      )
-
-Input/Output Issues
--------------------
-
-"Invalid SMILES"
-~~~~~~~~~~~~~~~~
-
-**Problem**: Input file contains unparseable SMILES.
-
-**Solutions**:
-
-1. Validate input first:
-
-   .. code:: console
-
-      auto3d validate input.smi
-
-2. Check SMILES with RDKit:
-
-   .. code:: python
-
-      from rdkit import Chem
-
-      with open("input.smi") as f:
-          for i, line in enumerate(f):
-              smiles = line.strip().split()[0]
-              mol = Chem.MolFromSmiles(smiles)
-              if mol is None:
-                  print(f"Line {i+1}: Invalid SMILES: {smiles}")
-
-3. Remove problematic entries and rerun.
-
-"Empty output file"
-~~~~~~~~~~~~~~~~~~~
-
-**Problem**: Output SDF is empty or missing.
-
-**Solutions**:
-
-1. Check log for errors:
-
-   .. code:: console
-
-      grep -i error <input_stem>_<timestamp>/Auto3D.log
-
-2. Ensure at least one molecule is valid
-3. Check that k or window is set:
-
-   .. code:: python
-
-      # Wrong: neither set
-      config = Auto3DOptions(path="input.smi")
-
-      # Correct: set k or window
-      config = Auto3DOptions(path="input.smi", k=1)
-
-"File not found"
-~~~~~~~~~~~~~~~~
-
-**Problem**: Input file path is incorrect.
-
-**Solutions**:
-
-1. Use absolute path:
-
-   .. code:: python
-
-      import os
-      config = Auto3DOptions(
-          path=os.path.abspath("input.smi"),
-          k=1,
-      )
-
-2. Check file exists:
-
-   .. code:: console
-
-      ls -la input.smi
-
-Optimization Issues
--------------------
-
-Optimization Not Converging
+Offline Cache Miss (Exit 5)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Problem**: Structures don't converge within max steps.
+AIMNet2 weights download to ``~/.cache/aimnet`` (override with
+``AIMNET_CACHE_DIR``). With ``--offline`` or ``AUTO3D_OFFLINE=1``, Auto3D
+refuses network downloads and exits 5 if the requested weights are missing or
+fail SHA-256 verification. Warm the cache on a connected host with
+``auto3d models test aimnet2 --device cpu``.
 
-**Solutions**:
+Custom Model Rejected at Load (``ModelLoadError``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-1. Increase max steps:
+Auto3D 4.0 unified the custom NNP contract to ``forward(self, coords, species,
+charges)`` (**coords first**) and requires instance attributes
+``self.coord_pad`` and ``self.species_pad``. If your model uses the 3.x
+``(species, coords, charges)`` order, swap the first two parameters and re-save
+(see :doc:`custom_nnp`).
 
-   .. code:: python
+Optimization Not Converging or ``OptimizationError`` (Exit 7)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          opt_steps=5000,  # Increase from 2000
-      )
+1. Increase ``--max-steps`` (e.g. ``5000``) or relax ``--force-tol`` (e.g. ``0.02``).
+2. Run with ``-v/--verbose`` to inspect per-chunk logs and full tracebacks.
+3. Verify all elements are supported by your chosen engine (``auto3d models info <engine>``).
 
-2. Relax convergence threshold:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          convergence_threshold=0.02,  # Looser than 0.01
-      )
-
-3. Check for problematic structures (strained rings, unusual bonding)
-
-NaN Energies
-~~~~~~~~~~~~
-
-**Problem**: Optimization produces NaN values.
-
-**Solutions**:
-
-1. This usually indicates problematic geometry. Try:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          max_confs=50,  # More initial conformers
-      )
-
-2. Check for unsupported elements:
-
-   .. code:: python
-
-      from rdkit import Chem
-
-      mol = Chem.MolFromSmiles(smiles)
-      elements = set(atom.GetSymbol() for atom in mol.GetAtoms())
-      print(f"Elements: {elements}")
-
-      # AIMNET supports: H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I
-      # ANI supports: H, C, N, O, F, S, Cl
-
-3. Use a different engine:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          optimizing_engine="ANI2x",  # Try different engine
-      )
-
-Slow Performance
-~~~~~~~~~~~~~~~~
-
-**Problem**: Processing is slower than expected.
-
-**Solutions**:
-
-1. Enable GPU:
-
-   .. code:: python
-
-      config = Auto3DOptions(path="input.smi", k=1, use_gpu=True)
-
-2. Use faster engine:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          optimizing_engine="ANI2xt",  # single small model, 7 elements
-      )
-
-3. Enable TF32 on Ampere GPUs:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          allow_tf32=True,
-      )
-
-4. Reduce conformer generation:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          max_confs=100,  # Limit initial conformers
-          patience=150,   # Drop oscillating faster
-      )
-
-Tautomer Issues
----------------
-
-No Tautomers Generated
-~~~~~~~~~~~~~~~~~~~~~~
-
-**Problem**: Tautomer enumeration produces no results.
-
-**Solutions**:
-
-1. Check molecule has tautomerizable groups (N-H, O-H, C=O, etc.)
-2. Enable tautomer enumeration:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          path="input.smi",
-          k=1,
-          enumerate_tautomer=True,
-          tauto_engine="rdkit",
-      )
-
-3. Use correct function:
-
-   .. code:: python
-
-      from Auto3D.entry.tautomer import get_stable_tautomers
-
-      output = get_stable_tautomers(config, tauto_k=5)
-
-OpenEye License Error
+CLI Command Not Found
 ~~~~~~~~~~~~~~~~~~~~~
 
-**Problem**: OEChem requires a license.
+Run Auto3D as a module if the scripts directory is not on ``PATH``:
 
-**Solutions**:
+.. code:: console
 
-1. Use RDKit instead:
-
-   .. code:: python
-
-      config = Auto3DOptions(
-          tauto_engine="rdkit",  # Free, no license
-          isomer_engine="rdkit",
-      )
-
-2. If you have a license, set environment:
-
-   .. code:: console
-
-      export OE_LICENSE=/path/to/oe_license.txt
-
-CLI Issues
-----------
-
-Command Not Found
-~~~~~~~~~~~~~~~~~
-
-**Problem**: ``auto3d`` command not recognized.
-
-**Solutions**:
-
-1. Check installation:
-
-   .. code:: console
-
-      pip show Auto3D
-
-2. Ensure scripts directory is in PATH:
-
-   .. code:: console
-
-      python -m Auto3D.presentation.auto3Dcli run input.smi --k=1
-
-3. Reinstall:
-
-   .. code:: console
-
-      pip install --force-reinstall "Auto3D>=3.0"
-
-4. Check Python environment:
-
-   .. code:: console
-
-      # Verify you're in the correct environment
-      which python
-      which auto3d
-
-      # If using conda
-      conda activate your_auto3d_env
-      auto3d --version
-
-Invalid Option
-~~~~~~~~~~~~~~
-
-**Problem**: CLI argument not recognized.
-
-**Solutions**:
-
-1. Check available options:
-
-   .. code:: console
-
-      auto3d run --help
-      auto3d config --help
-      auto3d models --help
-
-2. Use correct syntax:
-
-   .. code:: console
-
-      # Correct
-      auto3d run input.smi --k=5
-
-      # Also correct
-      auto3d run input.smi --k 5
-
-      # Wrong (single dash for multi-char options)
-      auto3d run input.smi -k 5
-
-3. Check spelling of options:
-
-   .. code:: console
-
-      # Correct
-      auto3d run input.smi --engine=AIMNET
-
-      # Wrong
-      auto3d run input.smi --optimizing_engine=AIMNET
-
-Configuration Issues
-~~~~~~~~~~~~~~~~~~~~
-
-**Problem**: Configuration file not loading correctly.
-
-**Solutions**:
-
-1. Validate configuration file:
-
-   .. code:: console
-
-      auto3d config validate my_config.yaml
-
-2. Generate a fresh configuration template:
-
-   .. code:: console
-
-      auto3d config init -o new_config.yaml
-
-3. View current configuration:
-
-   .. code:: console
-
-      auto3d config show my_config.yaml
-
-4. Use presets for common scenarios:
-
-   .. code:: console
-
-      auto3d config init -p quick -o quick.yaml
-      auto3d config init -p balanced -o balanced.yaml
-      auto3d config init -p thorough -o thorough.yaml
-
-Input Validation
-~~~~~~~~~~~~~~~~
-
-**Problem**: Input file has issues.
-
-**Solutions**:
-
-1. Validate before running:
-
-   .. code:: console
-
-      auto3d validate input.smi
-
-2. Check for common issues:
-
-   .. code:: console
-
-      # Test with verbose output
-      auto3d run input.smi --k=1 -v
-
-3. Test with a single molecule first:
-
-   .. code:: console
-
-      echo "CCO ethanol" > test.smi
-      auto3d run test.smi --k=1
-
-Shell Completion Not Working
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-**Problem**: Tab completion doesn't work after installation.
-
-**Solutions**:
-
-1. Reinstall completion:
-
-   .. code:: console
-
-      # Takes no shell argument -- it installs for the current shell.
-      auto3d --install-completion
-
-      # Then reload your rc file, e.g.
-      source ~/.bashrc   # bash
-      source ~/.zshrc    # zsh
-
-2. Restart your terminal completely
-
-3. Check shell type:
-
-   .. code:: console
-
-      echo $SHELL
-
-Getting Help
-------------
+   python -m Auto3D.cli.app run input.smi --k 1
 
 Collecting Debug Information
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-When reporting issues, include:
+----------------------------
 
 .. code:: python
 
@@ -613,46 +176,10 @@ When reporting issues, include:
    import torch
    import Auto3D
 
-   print(f"Python: {sys.version}")
-   print(f"Auto3D: {Auto3D.__version__}")
-   print(f"PyTorch: {torch.__version__}")
-   print(f"CUDA available: {torch.cuda.is_available()}")
+   print("Python:", sys.version)
+   print("Auto3D:", Auto3D.__version__)
+   print("PyTorch:", torch.__version__)
+   print("CUDA available:", torch.cuda.is_available())
    if torch.cuda.is_available():
-       print(f"CUDA version: {torch.version.cuda}")
-       print(f"GPU: {torch.cuda.get_device_name(0)}")
-
-Reporting Bugs
-~~~~~~~~~~~~~~
-
-1. Check existing issues: https://github.com/isayevlab/Auto3D_pkg/issues
-2. Include:
-
-   - Auto3D version
-   - Python/PyTorch versions
-   - Operating system
-   - Minimal reproducible example
-   - Full error traceback
-
-3. Open new issue with template
-
-Common Error Messages
----------------------
-
-.. list-table::
-   :widths: 40 60
-   :header-rows: 1
-
-   * - Error
-     - Solution
-   * - ``ConfigurationError: Only one of k or window may be specified``
-     - Use only ``k`` OR ``window``, not both
-   * - ``RuntimeError: CUDA out of memory``
-     - Reduce ``batchsize_atoms`` or use CPU
-   * - ``DependencyError: ANI2x requires TorchANI, which is not installed.``
-     - Install the optional ani extra: ``pip install "Auto3D[ani]"`` (or ``conda install -c conda-forge torchani``)
-   * - ``FileNotFoundError: input.smi``
-     - Check file path exists
-   * - ``KeyError: 'E_tot'``
-     - Output file is corrupted; rerun
-   * - ``torch.cuda.OutOfMemoryError``
-     - Reduce batch size or use fewer GPUs
+       print("CUDA version:", torch.version.cuda)
+       print("GPU 0:", torch.cuda.get_device_name(0))
