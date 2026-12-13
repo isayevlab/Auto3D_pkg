@@ -98,6 +98,10 @@ class BaseModelAdapter(ABC, nn.Module):
     #: class CAN carry its own value, for a backend whose spread has been
     #: measured; setting it on a subclass changes only that adapter's runs.
     duplicate_energy_tol: float = DEFAULT_DUPLICATE_ENERGY_TOL
+    #: Active weight dtype of the wrapped module (promoted to float64 by
+    #: :meth:`to_double`). Defined at class level too so bypassed ``__new__``
+    #: instances in unit tests still read ``torch.float32``.
+    _dtype: torch.dtype = torch.float32
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Refuse a subclass that supplies neither hook, at class-definition time.
@@ -150,6 +154,7 @@ class BaseModelAdapter(ABC, nn.Module):
         self.device = device
         self.coord_pad = coord_pad
         self.species_pad = species_pad
+        self._dtype: torch.dtype = torch.float32
         self._compiled = False
         # How many suppressed frame compilations
         # _warn_if_compile_fell_back_to_eager has already reported for this
@@ -362,6 +367,14 @@ class BaseModelAdapter(ABC, nn.Module):
         # create_graph=False (default): no second-order graph.
         grad = torch.autograd.grad([energy.sum()], [coords_in], create_graph=False)[0]
         forces = -grad
+        if atom_mask is not None:
+            # Zero padded ghost-atom force slots BEFORE finiteness validation:
+            # degenerate coordinates on unused padding slots (e.g. two ghost
+            # atoms at the origin) can yield NaN autograd derivatives even when
+            # the model ignores padded slots in the energy.
+            forces = forces.masked_fill(
+                ~atom_mask.to(device=forces.device, dtype=torch.bool).unsqueeze(-1), 0.0
+            )
         _validate_outputs(energy, forces)
         self._warn_if_compile_fell_back_to_eager()
         return energy, forces.to(input_dtype)
@@ -404,5 +417,9 @@ class BaseModelAdapter(ABC, nn.Module):
         ``Auto3D.entry.ASE.thermo`` performed before the call moved onto the contract,
         and keeping it exact is what makes "no reported frequency moves" a claim
         rather than a hope.
+
+        Also records ``self._dtype = torch.float64`` so ``_model_inputs`` casts
+        inputs to float64 instead of downcasting them back to float32.
         """
         self.model.double()
+        self._dtype = torch.float64

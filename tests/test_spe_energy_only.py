@@ -371,27 +371,80 @@ class TestEveryShippedAdapterEnergyIsBackwardFree:
         )
         assert sum(calls) == 0
 
-    def test_aimnet2_energy_is_deliberately_the_forward_route(self):
-        """AIMNet2Adapter defines no ``energy`` override; its own
-        ``_energy_graph`` (the hooks are one-directional, so the base class's
-        ``_energy_graph`` never falls back to ``forward`` for it) is what
-        routes ``BaseModelAdapter.energy`` -> ``_energy_graph`` ->
-        ``forward(...)[0]``."""
-        import inspect
-
+    def test_aimnet2_energy_uses_forces_false_and_preserves_autograd(self):
+        """NNP-2: ``AIMNet2Adapter._energy_graph`` calls ``_run_calculator(..., forces=False)``
+        directly instead of delegating to ``self.forward(...)[0]`` (which wasted a
+        backward pass in ``calc_spe`` and freed the autograd graph)."""
         from Auto3D.engines.models.adapter import AIMNet2Adapter
 
         assert "forward" in AIMNet2Adapter.__dict__
         assert "_energy_graph" in AIMNet2Adapter.__dict__
         assert "energy" not in AIMNet2Adapter.__dict__
 
-        source = inspect.getsource(AIMNet2Adapter._energy_graph)
-        assert "self.forward(" in source, (
-            "AIMNet2Adapter._energy_graph stopped routing a forward-only "
-            "subclass's energy through forward; that moves AIMNet2's default "
-            "engine energy onto the calculator's forces=False path, which "
-            "needs a real-model equality check to justify"
+        calls: list[dict] = []
+
+        class _DiffCalc:
+            is_nse = False
+
+            def __call__(self, data: dict, **kwargs):
+                calls.append(dict(kwargs))
+                coord = data["coord"]
+                mol_idx = data["mol_idx"]
+                n_mols = int(mol_idx.max().item()) + 1
+                per_atom = coord.pow(2).sum(dim=-1)
+                energy = torch.zeros(n_mols, dtype=coord.dtype).index_add(0, mol_idx, per_atom)
+                return {"energy": energy}
+
+        adapter = AIMNet2Adapter.__new__(AIMNet2Adapter)
+        nn.Module.__init__(adapter)
+        adapter.device = torch.device("cpu")
+        adapter.coord_pad = 0.0
+        adapter.species_pad = 0
+        adapter.model_name = "aimnet2"
+        adapter._compiled = False
+        adapter._warned_open_shell = False
+        adapter.model = nn.Identity()
+        adapter._calc = _DiffCalc()
+
+        coords = torch.randn(2, 3, 3, requires_grad=True)
+        species = torch.tensor([[8, 1, 1], [6, 1, 0]])
+        charges = torch.zeros(2)
+        mask = torch.tensor([[True, True, True], [True, True, False]])
+
+        e = adapter.energy(coords, species, charges, atom_mask=mask)
+        assert calls == [{"forces": False}]
+        assert e.dtype == torch.float64
+        assert e.requires_grad is True
+        (grad,) = torch.autograd.grad(e.sum(), coords)
+        expected_grad = 2.0 * coords.detach() * mask.unsqueeze(-1)
+        torch.testing.assert_close(grad, expected_grad)
+
+    @pytest.mark.slow
+    def test_aimnet2_live_energy_autograd_and_spe_skip_backward(self, aimnet_model, monkeypatch):
+        """NNP-2 live check on cached aimnet2: differentiable energy() matches
+        forward() forces, and energy_batched with requires_grad=False runs 0 backwards."""
+        adapter = aimnet_model
+        coords_base = torch.tensor(
+            [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97], [0.0, 0.92, -0.25]]], dtype=torch.float32
         )
+        species = torch.tensor([[8, 1, 1]], dtype=torch.long)
+        charges = torch.tensor([0.0], dtype=torch.float32)
+
+        e_fwd, f_fwd = adapter.forward(coords_base.clone(), species, charges)
+
+        coords_req = coords_base.clone().requires_grad_(True)
+        e_only = adapter.energy(coords_req, species, charges)
+        assert e_only.dtype == torch.float64
+        assert e_only.requires_grad is True
+        (grad,) = torch.autograd.grad(e_only.sum(), coords_req)
+        torch.testing.assert_close(e_only.detach(), e_fwd.detach(), atol=1e-6, rtol=0.0)
+        torch.testing.assert_close(-grad, f_fwd, atol=1e-4, rtol=1e-4)
+
+        calls = _count_autograd_grad(monkeypatch)
+        net = BatchedEnergyForce(adapter, batchsize_atoms=1024)
+        e_spe = net.energy_batched(coords_base.clone(), species, charges)
+        assert sum(calls) == 0
+        torch.testing.assert_close(e_spe, e_fwd.detach(), atol=1e-6, rtol=0.0)
 
 
 class TestCalcSpeUsesTheEnergyOnlyPath:
@@ -433,6 +486,102 @@ class TestCalcSpeUsesTheEnergyOnlyPath:
         from Auto3D.foundation.constants import EV_TO_HARTREE
 
         assert float(written[0].GetProp("E_hartree")) == pytest.approx(-1.0 * EV_TO_HARTREE)
+
+    def test_calc_spe_warns_on_drawn_closed_shell_o2_and_skips_when_multiplicity_set(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """NNP-5: calc_spe matches batchopt's drawn_closed_shell_but_open_shell warning."""
+        import logging
+
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+
+        import Auto3D.entry._run_setup as run_setup
+        import Auto3D.entry.SPE as spe_mod
+
+        class _EnergyOnly:
+            def __init__(self, adapter, *a, **k):
+                pass
+
+            def energy_batched(self, coords, numbers, charges, atom_mask=None, **kw):
+                return torch.full((coords.shape[0],), -1.0, dtype=torch.double)
+
+        monkeypatch.setattr(run_setup, "get_device", lambda *a, **k: torch.device("cpu"))
+        monkeypatch.setattr(spe_mod, "create_model", lambda *a, **k: FakeAdapter())
+        monkeypatch.setattr(spe_mod, "BatchedEnergyForce", _EnergyOnly)
+
+        mol_default = Chem.AddHs(Chem.MolFromSmiles("O=O"))
+        AllChem.EmbedMolecule(mol_default, randomSeed=42)
+        mol_default.SetProp("_Name", "o2_singlet_drawn")
+        sdf1 = tmp_path / "o2_default.sdf"
+        with Chem.SDWriter(str(sdf1)) as writer:
+            writer.write(mol_default)
+
+        with caplog.at_level(logging.WARNING, logger="Auto3D"):
+            spe_mod.calc_spe(str(sdf1), "AIMNET", use_gpu=False, out_path=str(tmp_path / "o1.sdf"))
+        assert any("drawn closed-shell" in r.getMessage() for r in caplog.records)
+
+        caplog.clear()
+        mol_triplet = Chem.AddHs(Chem.MolFromSmiles("O=O"))
+        AllChem.EmbedMolecule(mol_triplet, randomSeed=42)
+        mol_triplet.SetProp("_Name", "o2_triplet")
+        mol_triplet.SetProp("multiplicity", "3")
+        sdf2 = tmp_path / "o2_triplet.sdf"
+        with Chem.SDWriter(str(sdf2)) as writer:
+            writer.write(mol_triplet)
+
+        with caplog.at_level(logging.WARNING, logger="Auto3D"):
+            spe_mod.calc_spe(str(sdf2), "AIMNET", use_gpu=False, out_path=str(tmp_path / "o2.sdf"))
+        assert not any("drawn closed-shell" in r.getMessage() for r in caplog.records)
+
+    def test_calc_spe_atomic_write_preserves_existing_output_on_write_failure(
+        self, monkeypatch, tmp_path
+    ):
+        """ARCH-3: calc_spe stages SDF output through atomic_write_path."""
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+
+        import Auto3D.entry._run_setup as run_setup
+        import Auto3D.entry.SPE as spe_mod
+
+        mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+        AllChem.EmbedMolecule(mol, randomSeed=42)
+        mol.SetProp("_Name", "ethanol")
+        sdf = tmp_path / "in.sdf"
+        with Chem.SDWriter(str(sdf)) as writer:
+            writer.write(mol)
+
+        out = tmp_path / "out.sdf"
+        out.write_text("SENTINEL_PRIOR_CONTENT\n")
+
+        class _EnergyOnly:
+            def __init__(self, adapter, *a, **k):
+                pass
+
+            def energy_batched(self, coords, numbers, charges, atom_mask=None, **kw):
+                return torch.full((coords.shape[0],), -1.0, dtype=torch.double)
+
+        class _ExplodingWriter:
+            def __init__(self, path):
+                self._path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write(self, mol):
+                raise OSError("disk full mid-write")
+
+        monkeypatch.setattr(run_setup, "get_device", lambda *a, **k: torch.device("cpu"))
+        monkeypatch.setattr(spe_mod, "create_model", lambda *a, **k: FakeAdapter())
+        monkeypatch.setattr(spe_mod, "BatchedEnergyForce", _EnergyOnly)
+        monkeypatch.setattr(spe_mod.Chem, "SDWriter", _ExplodingWriter)
+
+        with pytest.raises(OSError, match="disk full mid-write"):
+            spe_mod.calc_spe(str(sdf), "AIMNET", use_gpu=False, out_path=str(out))
+        assert out.read_text() == "SENTINEL_PRIOR_CONTENT\n"
 
 
 class TestEnergyBatchedDoesNotRetainSubBatchGraphs:

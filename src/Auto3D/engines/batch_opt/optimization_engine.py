@@ -528,13 +528,36 @@ def _recompute_final_energy_and_fmax(state: dict[str, Any]) -> None:
         atom_mask=atom_mask,
         **spin_kwargs(mults_sub),
     )
-    state["energy"].index_copy_(0, finite_idx, e_final.detach().to(state["energy"].dtype))
-    # Zero padded-atom force slots before the reduction, matching the in-loop
-    # convergence check, so reported fmax is independent of how the model treats
-    # ghost atoms. atom_mask is True for real atoms.
-    f_final = f_final.detach().masked_fill(~atom_mask.unsqueeze(-1), 0.0)
-    fmax_final = f_final.norm(dim=-1).max(dim=-1)[0].to(state["fmax"].dtype)
-    state["fmax"].index_copy_(0, finite_idx, fmax_final)
+    e_detached = e_final.detach()
+    # Zero padded-atom force slots before finiteness checking and reduction,
+    # matching `_step_active_subset`, so reported fmax and finiteness are
+    # independent of how the model treats ghost atoms. atom_mask is True for
+    # real atoms.
+    f_detached = f_final.detach().masked_fill(~atom_mask.unsqueeze(-1), 0.0)
+    finite_final = torch.isfinite(e_detached) & torch.isfinite(f_detached).flatten(1).all(dim=1)
+    non_finite_final = ~finite_final
+
+    nan_energy = torch.full_like(e_detached, float("nan"))
+    energy_out = torch.where(finite_final, e_detached, nan_energy)
+    state["energy"].index_copy_(0, finite_idx, energy_out.to(state["energy"].dtype))
+
+    fmax_raw = f_detached.norm(dim=-1).max(dim=-1)[0]
+    nan_fmax = torch.full_like(fmax_raw, float("nan"))
+    fmax_out = torch.where(finite_final, fmax_raw, nan_fmax)
+    state["fmax"].index_copy_(0, finite_idx, fmax_out.to(state["fmax"].dtype))
+
+    state["non_finite"].index_copy_(0, finite_idx, non_finite_final.to(state["non_finite"].dtype))
+    prev_converged = state["converged_mask"].index_select(0, finite_idx)
+    state["converged_mask"].index_copy_(
+        0, finite_idx, (prev_converged & finite_final).to(state["converged_mask"].dtype)
+    )
+    if "converged_step" in state:
+        prev_step = state["converged_step"].index_select(0, finite_idx)
+        state["converged_step"].index_copy_(
+            0,
+            finite_idx,
+            torch.where(finite_final, prev_step, torch.full_like(prev_step, -1)),
+        )
 
 
 def n_steps(

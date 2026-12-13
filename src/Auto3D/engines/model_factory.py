@@ -15,6 +15,11 @@ from Auto3D.engines.models.adapter import (
     ANI2xtAdapter,
     CustomModelAdapter,
 )
+from Auto3D.engines.models.preflight import (
+    _load_registry,
+    _resolve_locally,
+    is_explicit_local_path,
+)
 from Auto3D.foundation.constants import (
     BUILTIN_ANI_MODELS,
     COMPILE_PROBE_TOLERANCE_EV,
@@ -24,8 +29,17 @@ from Auto3D.foundation.constants import (
     MODEL_ANI2X,
     MODEL_ANI2XT,
 )
-from Auto3D.foundation.exceptions import DependencyError, GPUError, NumericalError
+from Auto3D.foundation.exceptions import (
+    ConfigurationError,
+    DependencyError,
+    GPUError,
+    ModelLoadError,
+    NumericalError,
+)
 from Auto3D.foundation.registry import Registry
+from Auto3D.foundation.utils.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     # Annotation-only. Every signature here promises the CONTRACT
@@ -40,6 +54,40 @@ if TYPE_CHECKING:
 
 # Environment variable to enable torch.compile() by default
 _COMPILE_ENV_VAR = "AUTO3D_COMPILE_MODEL"
+
+
+def _normalize_device(device: torch.device) -> torch.device:
+    """Normalize an unindexed ``cuda`` device to its concrete indexed device."""
+    if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+        return torch.device(f"cuda:{torch.cuda.current_device()}")
+    return device
+
+
+def _is_regular_file(path: Path) -> bool:
+    """True if ``path`` is a regular file, resilient to ``Path.stat`` stubs lacking ``st_mode``."""
+    try:
+        return path.is_file()
+    except AttributeError:
+        return os.path.isfile(path)
+
+
+def _is_directory(path: Path) -> bool:
+    """True if ``path`` is a directory, resilient to ``Path.stat`` stubs lacking ``st_mode``."""
+    try:
+        return path.is_dir()
+    except AttributeError:
+        return os.path.isdir(path)
+
+
+def _lookup_aimnet_registry(candidate: str) -> tuple[bool, str | None]:
+    """Return ``(registry_available, resolved_name)`` without importing ``aimnet.calculators``."""
+    try:
+        registry = _load_registry()
+    except (ImportError, OSError):
+        return False, None
+    if registry is None:
+        return False, None
+    return True, _resolve_locally(candidate, registry)
 
 
 def _probe_mols() -> list:
@@ -73,6 +121,10 @@ def _verify_compiled_adapter(
     """
     mols = _probe_mols()
     coord, species, charges, _mults, mask = pad_from_mols(mols, eager, device)
+    probe_dtype = getattr(eager, "_dtype", coord.dtype)
+    if probe_dtype != coord.dtype:
+        coord = coord.to(probe_dtype)
+        charges = charges.to(probe_dtype)
     # .forward(...), not eager(...)/compiled(...): ModelAdapter is a Protocol that
     # declares forward but not __call__ (same reason model_wrapper.py's BatchedEnergyForce
     # calls self.model.forward(...) rather than self.model(...)).
@@ -246,12 +298,85 @@ class ModelFactory:
         """
         if device is None:
             device = torch.device("cpu")
+        device = _normalize_device(device)
+        device_key = str(device)
 
         # Check environment variable if compile_model not explicitly set
         if compile_model is None:
             compile_model = os.environ.get(_COMPILE_ENV_VAR, "").lower() in ("1", "true", "yes")
 
         name_upper = name.upper()
+        name_lower = name.lower()
+
+        def _create_custom_adapter() -> ModelAdapter:
+            path_obj = Path(name)
+            if not _is_regular_file(path_obj):
+                if _is_directory(path_obj):
+                    raise ConfigurationError(
+                        f"Custom optimizing_engine path {name!r} is a directory, not a model file."
+                    )
+                raise ConfigurationError(f"Custom optimizing_engine file {name!r} does not exist.")
+            stat = path_obj.stat()
+            # The file's IDENTITY (path, device, compile, double) sits apart
+            # from its on-disk STAMP in the key, so a rewrite is recognizable
+            # as the same identity with a different stamp -- which is what
+            # lets the eviction below find and drop the stale entry a plain
+            # `cache[key] = adapter` never would. mtime alone can miss a
+            # same-tick rewrite on a coarse-grained filesystem (NFS/CIFS);
+            # size and inode -- `stat()` is already in hand -- catch what
+            # mtime cannot.
+            stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            resolved = str(path_obj.resolve())
+            cache_key = (resolved, stamp, device_key, compile_model, double)
+            if use_cache and cache_key in cls._cache:
+                return cls._cache[cache_key]
+            adapter = CustomModelAdapter(name, device, compile_model=compile_model)
+            if double:
+                adapter.to_double()
+            if compile_model and getattr(adapter, "_compiled", False):
+                eager = CustomModelAdapter(name, device, compile_model=False)
+                if double:
+                    eager.to_double()
+                try:
+                    _verify_compiled_adapter(adapter, eager, device)
+                except (NumericalError, ModelLoadError):
+                    raise
+                except Exception as exc:
+                    # A custom NNP may be restricted to a specialized element
+                    # set (e.g. non-H/C/O) or require specific input shapes; do
+                    # not fail model creation when the generic ("O", "CCO")
+                    # probe itself cannot run on it.
+                    logger.warning(
+                        "Skipping compiled-vs-eager probe for custom NNP %r: "
+                        "probe batch raised %s: %s",
+                        name,
+                        type(exc).__name__,
+                        exc,
+                    )
+                _rebaseline_compile_fallback_counters(adapter)
+                del eager
+            if use_cache:
+                # Drop any entry for this SAME identity but a DIFFERENT
+                # stamp: without this, a rewrite grows the cache rather than
+                # replacing the stale model it holds -- on GPU, a retained
+                # device allocation per rewrite until clear_cache().
+                stale_keys = [
+                    k
+                    for k in cls._cache
+                    if len(k) == len(cache_key)
+                    and k[0] == resolved
+                    and k[2:] == cache_key[2:]
+                    and k[1] != stamp
+                ]
+                for stale_key in stale_keys:
+                    del cls._cache[stale_key]
+                cls._cache[cache_key] = adapter
+            return adapter
+
+        # 0. Explicit filesystem path (contains separator, starts with ./ or ../,
+        #    or is absolute) -> always treated as a custom NNP file.
+        if is_explicit_local_path(name):
+            return _create_custom_adapter()
 
         # 1. Built-in ANI engines, checked by name FIRST. A reserved engine
         #    name (e.g. "ANI2xt") must always resolve to its built-in adapter,
@@ -259,7 +384,7 @@ class ModelFactory:
         #    file: name resolution cannot be hijacked by cwd contents, while a
         #    Path.exists() check can.
         if name_upper in cls._engines and cls._engines.resolve(name_upper) is not None:
-            cache_key = (name_upper, str(device), compile_model, double)
+            cache_key = (name_upper, device_key, compile_model, double)
             if use_cache and cache_key in cls._cache:
                 return cls._cache[cache_key]
             try:
@@ -280,71 +405,50 @@ class ModelFactory:
                     f"{name} requires TorchANI, which is not installed.",
                     dependency_name="torchani",
                 ) from exc
+            if double:
+                adapter.to_double()
             if compile_model and getattr(adapter, "_compiled", False):
                 # Same constructor call as above, but eager -- never cached.
                 eager = adapter_cls(device, compile_model=False)
+                if double:
+                    eager.to_double()
                 _verify_compiled_adapter(adapter, eager, device)
                 _rebaseline_compile_fallback_counters(adapter)
                 del eager
-            if double:
-                adapter.to_double()
             if use_cache:
                 cls._cache[cache_key] = adapter
             return adapter
 
-        # 2. Existing path on disk -> custom NNP (file/custom model
-        #    selection). Keyed on the RESOLVED path (so two spellings of the
-        #    same file, e.g. a relative and an absolute path, share one
-        #    entry) and the file's on-disk stamp (so a rewrite -- the file
-        #    replaced with a new checkpoint under the same name --
-        #    invalidates the entry instead of silently handing back the
-        #    model built from the previous contents, and is evicted below
-        #    rather than merely shadowed).
-        if Path(name).exists():
-            stat = Path(name).stat()
-            # The file's IDENTITY (path, device, compile, double) sits apart
-            # from its on-disk STAMP in the key, so a rewrite is recognizable
-            # as the same identity with a different stamp -- which is what
-            # lets the eviction below find and drop the stale entry a plain
-            # `cache[key] = adapter` never would. mtime alone can miss a
-            # same-tick rewrite on a coarse-grained filesystem (NFS/CIFS);
-            # size and inode -- `stat()` is already in hand -- catch what
-            # mtime cannot.
-            stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-            resolved = str(Path(name).resolve())
-            cache_key = (resolved, stamp, str(device), compile_model, double)
-            if use_cache and cache_key in cls._cache:
-                return cls._cache[cache_key]
-            adapter = CustomModelAdapter(name, device, compile_model=compile_model)
-            if compile_model and getattr(adapter, "_compiled", False):
-                eager = CustomModelAdapter(name, device, compile_model=False)
-                _verify_compiled_adapter(adapter, eager, device)
-                _rebaseline_compile_fallback_counters(adapter)
-                del eager
-            if double:
-                adapter.to_double()
-            if use_cache:
-                # Drop any entry for this SAME identity but a DIFFERENT
-                # stamp: without this, a rewrite grows the cache rather than
-                # replacing the stale model it holds -- on GPU, a retained
-                # device allocation per rewrite until clear_cache().
-                stale_keys = [
-                    k
-                    for k in cls._cache
-                    if len(k) == len(cache_key)
-                    and k[0] == resolved
-                    and k[2:] == cache_key[2:]
-                    and k[1] != stamp
-                ]
-                for stale_key in stale_keys:
-                    del cls._cache[stale_key]
-                cls._cache[cache_key] = adapter
-            return adapter
+        # 2. Reserved AIMNet engines and aimnet registry aliases/keys checked
+        #    BEFORE the local filesystem so a CWD file named e.g. ``AIMNET``,
+        #    ``aimnet2``, ``aimnet2-2025``, ``aimnet2-nse``, ``aimnet2-pd``, or
+        #    ``aimnet2-wb97m-d3_0`` can never hijack into CustomModelAdapter /
+        #    pickle deserialization.
+        is_aimnet_literal = name_upper == MODEL_AIMNET.upper()
+        registry_name = DEFAULT_AIMNET_MODEL if is_aimnet_literal else name_lower
+        registry_available, resolved_registry = _lookup_aimnet_registry(registry_name)
+        is_reserved_aimnet = (
+            is_aimnet_literal
+            or name_upper in cls._engines
+            or resolved_registry is not None
+            or (not registry_available and name_lower.startswith("aimnet"))
+        )
 
-        # 3. Everything else -> aimnet registry name. "AIMNET" is the legacy
-        #    alias for the registry default.
-        registry_name = DEFAULT_AIMNET_MODEL if name_upper == MODEL_AIMNET.upper() else name
-        cache_key = (registry_name, str(device), compile_model, double)
+        # 3. Bare filename in CWD -> custom NNP only when it is a regular file
+        #    (never a directory) and does not collide with a built-in/registry name.
+        if not is_reserved_aimnet and _is_regular_file(Path(name)):
+            return _create_custom_adapter()
+        if not is_reserved_aimnet and name and _is_directory(Path(name)):
+            raise ConfigurationError(
+                f"Custom optimizing_engine path {name!r} is a directory, not a model file."
+            )
+
+        # 4. Everything else -> aimnet registry name (folded to lowercase so
+        #    e.g. "AIMNET2-2025", "AIMNet2-NSE", "AIMNET2-PD" succeed cleanly).
+        #    Cache key uses the canonical registry key when known so aliases
+        #    (e.g. "AIMNET", "aimnet2", "aimnet2-wb97m-d3_0") share GPU weights.
+        canonical_cache_name = resolved_registry or registry_name
+        cache_key = (canonical_cache_name, device_key, compile_model, double)
         if use_cache and cache_key in cls._cache:
             return cls._cache[cache_key]
         adapter = AIMNet2Adapter(registry_name, device, compile_model=compile_model)

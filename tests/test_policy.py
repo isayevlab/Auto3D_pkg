@@ -196,3 +196,93 @@ class TestHasDummyAtoms:
     )
     def test_dummy_atoms_are_detected(self, smi, expected):
         assert has_dummy_atoms(_mol(smi)) is expected
+
+
+class TestExplicitMultiplicityPolicy:
+    """NNP-5: Explicit SDF multiplicity > 1 is open-shell without mutating mol."""
+
+    def test_triplet_o2_with_explicit_multiplicity_requires_aimnet_and_rejected_on_ani(self):
+        mol = _mol("O=O", name="triplet_o2")
+        mol.SetProp("multiplicity", "3")
+
+        assert _requires_aimnet(mol) is True
+        assert mol.GetProp("multiplicity") == "3"  # read-only, not mutated
+
+        for engine in ("ANI2x", "ANI2xt", "ani2x"):
+            with pytest.raises(ConfigurationError) as exc_info:
+                check_engine_supports_molecules(mol, engine)
+            assert "triplet_o2" in str(exc_info.value)
+
+    def test_triplet_o2_with_explicit_multiplicity_warns_on_aimnet(self, caplog):
+        mol = _mol("O=O", name="triplet_o2")
+        mol.SetProp("multiplicity", "3")
+
+        with caplog.at_level(logging.WARNING):
+            check_engine_supports_molecules(mol, "AIMNET")
+        assert "open-shell" in caplog.text.lower()
+
+    def test_invalid_multiplicity_is_ignored_without_mutating_mol(self):
+        for bad in ("not_an_int", "-1", "0", "2", "999"):
+            mol = _mol("O=O", name="o2_bad_mult")
+            mol.SetProp("multiplicity", bad)
+            assert _requires_aimnet(mol) is False
+            assert mol.HasProp("multiplicity")
+            assert mol.GetProp("multiplicity") == bad
+
+    def test_explicit_singlet_multiplicity_on_closed_shell_is_allowed_on_ani(self):
+        mol = _mol("CCO", name="ethanol")
+        mol.SetProp("multiplicity", "1")
+        assert _requires_aimnet(mol) is False
+        check_engine_supports_molecules(mol, "ANI2x")
+
+
+class TestAimnet2FamilyBounds:
+    """NNP-5: Known AIMNet2 family element and charge restrictions."""
+
+    @pytest.mark.parametrize("engine", ["aimnet2-rxn", "aimnet2-rxn_0", "aimnet2_rxn_1"])
+    def test_aimnet2_rxn_accepts_neutral_chno_and_rejects_other_elements_and_ions(self, engine):
+        check_engine_supports_molecules([_mol("CCO", "eth"), _mol("CN", "meam")], engine)
+
+        with pytest.raises(ConfigurationError) as exc_el:
+            check_engine_supports_molecules(_mol("CF", "fluoromethane"), engine)
+        assert "fluoromethane" in str(exc_el.value)
+
+        with pytest.raises(ConfigurationError) as exc_chg:
+            check_engine_supports_molecules(_mol("CC(=O)[O-]", "acetate"), engine)
+        assert "acetate" in str(exc_chg.value)
+        assert "neutral" in str(exc_chg.value).lower()
+
+    @pytest.mark.parametrize("engine", ["aimnet2-pd", "aimnet2-pd_0", "AIMNET2-PD"])
+    def test_aimnet2_pd_accepts_pd_and_rejects_as_and_fe(self, engine):
+        check_engine_supports_molecules([_mol("[Pd]", "pd_atom"), _mol("C[Se]C", "sel")], engine)
+
+        with pytest.raises(ConfigurationError) as exc_as:
+            check_engine_supports_molecules(_mol("[AsH3]", "arsine"), engine)
+        assert "arsine" in str(exc_as.value)
+
+        with pytest.raises(ConfigurationError) as exc_fe:
+            check_engine_supports_molecules(_mol("[Fe]", "iron"), engine)
+        assert "iron" in str(exc_fe.value)
+
+    @pytest.mark.parametrize(
+        "engine",
+        ["AIMNET", "aimnet2", "aimnet2-2025", "aimnet2-nse", "aimnet2-b973c", "aimnet2-wb97m-d3_0"],
+    )
+    def test_standard_aimnet2_accepts_as_and_ions_and_rejects_pd_and_fe(self, engine):
+        check_engine_supports_molecules(
+            [_mol("[AsH3]", "arsine"), _mol("CC(=O)[O-]", "acetate")], engine
+        )
+
+        with pytest.raises(ConfigurationError) as exc_pd:
+            check_engine_supports_molecules(_mol("[Pd]", "pd_atom"), engine)
+        assert "pd_atom" in str(exc_pd.value)
+
+        with pytest.raises(ConfigurationError) as exc_fe:
+            check_engine_supports_molecules(_mol("[Fe]", "iron"), engine)
+        assert "iron" in str(exc_fe.value)
+
+    def test_custom_paths_and_unknown_names_degrade_gracefully(self):
+        fe = _mol("[Fe]", "iron")
+        check_engine_supports_molecules(fe, "/path/to/custom_iron_nnp.pt")
+        check_engine_supports_molecules(fe, "./custom_iron_nnp.pt")
+        check_engine_supports_molecules(fe, "aimnet2-unknown-future")

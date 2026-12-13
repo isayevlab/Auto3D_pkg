@@ -107,3 +107,33 @@ def test_load_custom_nnp_rejects_garbage(tmp_path):
     path.write_text("not a model")
     with pytest.raises(ModelLoadError):
         load_custom_nnp(str(path), torch.device("cpu"))
+
+
+def test_load_custom_nnp_warns_on_eager_pickle_and_rejects_dir_or_missing(tmp_path):
+    """SEC-1: Eager fallback emits a clear UserWarning about weights_only=False;
+    TorchScript does not; directories and missing files raise ModelLoadError."""
+    import warnings
+
+    import pytest
+
+    from Auto3D.engines.models.loading import load_custom_nnp
+    from Auto3D.foundation.exceptions import ModelLoadError
+    from tests.helpers_custom_nnp import ScriptableNNP
+
+    eager_path = tmp_path / "eager.pt"
+    torch.save(_TinyNNP(), eager_path)
+    with pytest.warns(UserWarning, match="weights_only=False"):
+        load_custom_nnp(str(eager_path), torch.device("cpu"))
+
+    ts_path = tmp_path / "scripted.pt"
+    torch.jit.script(ScriptableNNP()).save(str(ts_path))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        load_custom_nnp(str(ts_path), torch.device("cpu"))
+    assert not [w for w in caught if "weights_only=False" in str(w.message)]
+
+    with pytest.raises(ModelLoadError, match="directory"):
+        load_custom_nnp(str(tmp_path), torch.device("cpu"))
+
+    with pytest.raises(ModelLoadError, match="does not exist"):
+        load_custom_nnp(str(tmp_path / "missing_model.pt"), torch.device("cpu"))

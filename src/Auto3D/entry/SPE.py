@@ -8,11 +8,16 @@ from pathlib import Path
 from rdkit import Chem
 
 from Auto3D.domain.energy import set_e_hartree_from_ev
+from Auto3D.domain.multiplicity import drawn_closed_shell_but_open_shell
 from Auto3D.engines.batch_opt.model_wrapper import BatchedEnergyForce
 from Auto3D.engines.batch_opt.padding import pad_from_mols
 from Auto3D.engines.model_factory import create_model
 from Auto3D.engines.models.contract import as_mults, spin_kwargs
 from Auto3D.entry._run_setup import prepare_single_file_run
+from Auto3D.foundation.utils.atomic_io import atomic_write_path
+from Auto3D.foundation.utils.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 __all__ = ["calc_spe"]
 
@@ -92,6 +97,17 @@ def calc_spe(
         mols, model_adapter, device
     )
 
+    if any(
+        mult == 1.0 and drawn_closed_shell_but_open_shell(m)
+        for m, mult in zip(mols, mults.tolist(), strict=True)
+    ):
+        logger.warning(
+            "This run contains a species drawn closed-shell whose ground state is "
+            "open-shell (for example O=O); multiplicity 1 is used unless the record's "
+            "'multiplicity' property says otherwise. Set the property to use the "
+            "ground-state multiplicity."
+        )
+
     # Energies only. Calling `forward_batched` and discarding the forces it
     # returns would run a full backward pass for every single-point energy,
     # for a tensor nobody reads. `energy_batched` splits into exactly the
@@ -122,7 +138,7 @@ def calc_spe(
     )
     es = es.to("cpu").detach().numpy()
 
-    with Chem.SDWriter(str(outpath)) as f:
+    with atomic_write_path(outpath, suffix=".sdf") as tmp_path, Chem.SDWriter(tmp_path) as f:
         for i, mol in enumerate(mols):
             set_e_hartree_from_ev(mol, float(es[i]))
             f.write(mol)

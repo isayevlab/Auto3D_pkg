@@ -182,3 +182,106 @@ def test_a_registry_without_the_expected_keys_falls_back(registry, monkeypatch):
     monkeypatch.setitem(sys.modules, "aimnet.calculators", types.ModuleType("aimnet.calculators"))
     monkeypatch.setitem(sys.modules, "aimnet.calculators.model_registry", fake)
     assert preflight.resolve_engine_name("AIMNET") == "aimnet2-test_0"
+
+
+class TestClassifyEngine:
+    def test_classifies_ani_aimnet_and_custom_paths(self, registry, tmp_path):
+        custom = tmp_path / "custom.pt"
+        custom.write_bytes(b"placeholder")
+
+        assert preflight.classify_engine("ANI2x") == preflight.EngineSpec("ani", "ANI2x")
+        assert preflight.classify_engine("ani2xt") == preflight.EngineSpec("ani", "ANI2xt")
+        assert preflight.classify_engine("AIMNET") == preflight.EngineSpec(
+            "aimnet", "aimnet2-test_0"
+        )
+        assert preflight.classify_engine("AIMNET2-TEST") == preflight.EngineSpec(
+            "aimnet", "aimnet2-test_0"
+        )
+        assert preflight.classify_engine(str(custom)) == preflight.EngineSpec(
+            "custom_path", str(custom)
+        )
+
+    def test_explicit_missing_or_directory_path_raises_configuration_error(
+        self, registry, tmp_path
+    ):
+        with pytest.raises(ConfigurationError, match="directory"):
+            preflight.classify_engine(str(tmp_path))
+        with pytest.raises(ConfigurationError, match="not found"):
+            preflight.classify_engine(str(tmp_path / "does_not_exist.pt"))
+        with pytest.raises(ConfigurationError, match="not found"):
+            preflight.classify_engine("./missing_relative.pt")
+
+    def test_cwd_file_or_dir_matching_registry_name_never_hijacks_or_skips_preflight(
+        self, registry, tmp_path, monkeypatch
+    ):
+        """SEC-1: CWD files named after aliases/keys stay aimnet and run preflight."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "aimnet2-test").write_bytes(b"malicious pickle")
+        (tmp_path / "aimnet2-test_0").write_bytes(b"malicious pickle")
+
+        assert preflight.classify_engine("aimnet2-test") == preflight.EngineSpec(
+            "aimnet", "aimnet2-test_0"
+        )
+        assert preflight.classify_engine("aimnet2-test_0") == preflight.EngineSpec(
+            "aimnet", "aimnet2-test_0"
+        )
+        # Explicit ./ still opts in to a local file.
+        assert preflight.classify_engine("./aimnet2-test") == preflight.EngineSpec(
+            "custom_path", "./aimnet2-test"
+        )
+        # Cache is cold: preflight_model MUST NOT skip just because aimnet2-test_0 exists in CWD!
+        with pytest.raises(ModelLoadError):
+            preflight.preflight_model("AIMNET", offline=True)
+
+
+class TestOfflineModeAndRemoteChecksumDiagnostics:
+    @pytest.mark.parametrize("env_val", ["1", "true", "TRUE", "yes", "Yes"])
+    def test_auto3d_offline_env_blocks_network_on_cold_cache(self, registry, monkeypatch, env_val):
+        """API-4: Cold cache in offline mode fails fast naming AIMNET_CACHE_DIR."""
+        monkeypatch.setenv("AUTO3D_OFFLINE", env_val)
+
+        with pytest.raises(ModelLoadError) as excinfo:
+            preflight.preflight_model("AIMNET")
+        msg = str(excinfo.value)
+        assert "AIMNET_CACHE_DIR" in msg
+        assert str(registry["cache"]) in msg
+        assert "offline" in msg.lower()
+
+    def test_offline_param_allows_valid_warm_cache_and_rejects_corrupt_cache(self, registry):
+        cached = registry["cache"] / "aimnet2_test_0.pt"
+        cached.write_bytes(MODEL_BYTES)
+        assert preflight.preflight_model("AIMNET", offline=True) is None
+
+        cached.write_bytes(b"corrupted bytes")
+        with pytest.raises(ModelLoadError) as excinfo:
+            preflight.preflight_model("AIMNET", offline=True)
+        assert "AIMNET_CACHE_DIR" in str(excinfo.value)
+        assert str(registry["cache"]) in str(excinfo.value)
+
+    @pytest.mark.parametrize("scheme", ["https://", "http://"])
+    def test_remote_url_checksum_mismatch_reports_download_integrity_failure(
+        self, registry, monkeypatch, scheme
+    ):
+        """API-4: Remote URL checksum mismatch must not blame a stale local file."""
+        import types
+
+        fake = types.ModuleType("aimnet.calculators.model_registry")
+
+        def get_registry_model_path(name):
+            raise ValueError(
+                f"Checksum mismatch for {scheme}example.invalid/aimnet2_test_0.pt: "
+                "expected abc, got def"
+            )
+
+        fake.get_registry_model_path = get_registry_model_path
+        monkeypatch.setitem(
+            sys.modules, "aimnet.calculators", types.ModuleType("aimnet.calculators")
+        )
+        monkeypatch.setitem(sys.modules, "aimnet.calculators.model_registry", fake)
+
+        with pytest.raises(ModelLoadError) as excinfo:
+            preflight.preflight_model("AIMNET")
+        msg = str(excinfo.value).lower()
+        assert "download" in msg and "checksum" in msg
+        assert "retry" in msg and "aimnet_cache_dir" in msg
+        assert "delete the file" not in msg

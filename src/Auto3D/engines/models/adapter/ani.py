@@ -241,6 +241,11 @@ class ANI2xtAdapter(BaseModelAdapter):
         """
         return to_ani2xt_species(atomic_numbers)
 
+    def _model_inputs(self, coords, charges):
+        if self._dtype == torch.float64:
+            return coords.to(self._dtype), charges.to(self._dtype)
+        return coords, charges
+
     def _energy_graph(self, coords, species, charges, atom_mask=None, mults=None):
         """ANI2xt's float64 totals; ``charges``, ``atom_mask`` and ``mults`` are unused
         (its padding index is -1, and it has no spin input)."""
@@ -335,9 +340,10 @@ class ANI2xAdapter(BaseModelAdapter):
         return model
 
     def _model_inputs(self, coords, charges):
-        # torchani's weights are float32; the cast is in forward's hook only, so
-        # energy() still answers a float64 request in float64 (issue #5).
-        return coords.float(), charges.float()
+        # Match the wrapped module's active weight dtype (float32 by default,
+        # float64 after to_double()); energy() bypasses this hook so an fp64
+        # caller never gets silently downcast (issue #5).
+        return coords.to(self._dtype), charges.to(self._dtype)
 
     def _energy_graph(self, coords, species, charges, atom_mask=None, mults=None):
         """torchani's energies in eV at the dtype it produces: its float32 self-energy

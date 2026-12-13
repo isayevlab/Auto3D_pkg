@@ -126,3 +126,84 @@ class TestLoadHessianModelUpcastsThroughTheContract:
         thermo_mod._load_hessian_model("AIMNET", torch.device("cpu"))
 
         assert calls == []
+
+
+class _LinearFp64CustomNNP(nn.Module):
+    """Picklable custom NNP with real Linear weights that reject fp32/fp64 mismatch."""
+
+    def __init__(self):
+        super().__init__()
+        self.coord_pad = 0.0
+        self.species_pad = -1
+        self.lin = nn.Linear(3, 1)
+
+    def forward(self, species, coords, charges):
+        return self.lin(coords).squeeze(-1).sum(dim=1) + charges * 0.0
+
+
+class TestToDoublePropagatesDtypeToModelInputs:
+    """NNP-7: to_double() updates _dtype so forward() feeds float64 inputs to float64 weights."""
+
+    def test_custom_adapter_double_forward_runs_in_fp64(self, tmp_path):
+        from Auto3D.engines.model_factory import ModelFactory, create_model
+
+        path = tmp_path / "lin_fp64.pt"
+        torch.save(_LinearFp64CustomNNP(), str(path))
+        ModelFactory.clear_cache()
+
+        adapter = create_model(str(path), torch.device("cpu"), double=True, use_cache=False)
+        assert adapter._dtype == torch.float64
+
+        # Both fp64 and fp32 inputs must succeed without matmul dtype mismatch.
+        coords64 = torch.randn(2, 3, 3, dtype=torch.float64)
+        species = torch.tensor([[1, 6, 8], [1, 6, -1]])
+        charges64 = torch.zeros(2, dtype=torch.float64)
+        e64, f64 = adapter.forward(coords64, species, charges64)
+        assert e64.dtype == torch.float64
+        assert f64.dtype == torch.float64
+        torch.testing.assert_close(
+            e64.detach(), adapter.energy(coords64, species, charges64).detach()
+        )
+
+        coords32 = coords64.float()
+        e32, f32 = adapter.forward(coords32, species, torch.zeros(2))
+        assert e32.dtype == torch.float64
+        assert f32.dtype == torch.float32
+
+    def test_ani2x_adapter_to_double_passes_fp64_inputs_to_model(self):
+        from collections import namedtuple
+
+        from Auto3D.engines.models.adapter import ANI2xAdapter
+        from Auto3D.foundation.constants import HARTREE_TO_EV
+
+        _SpeciesEnergies = namedtuple("SpeciesEnergies", ["species", "energies"])
+        seen: list[torch.dtype] = []
+
+        class _LinearANI2x(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = nn.Linear(3, 1)
+
+            def forward(self, species_coords):
+                species, coords = species_coords
+                seen.append(coords.dtype)
+                energies = self.lin(coords).squeeze(-1).sum(dim=1) / HARTREE_TO_EV
+                return _SpeciesEnergies(species, energies)
+
+        adapter = ANI2xAdapter.__new__(ANI2xAdapter)
+        BaseModelAdapter.__init__(
+            adapter, _LinearANI2x(), torch.device("cpu"), coord_pad=0.0, species_pad=-1
+        )
+        assert adapter._dtype == torch.float32
+
+        adapter.to_double()
+        assert adapter._dtype == torch.float64
+
+        coords64 = torch.randn(2, 4, 3, dtype=torch.float64)
+        species = torch.tensor([[1, 6, 7, 8], [1, 6, 7, -1]])
+        charges64 = torch.zeros(2, dtype=torch.float64)
+
+        e, f = adapter.forward(coords64, species, charges64)
+        assert seen == [torch.float64]
+        assert e.dtype == torch.float64
+        assert f.dtype == torch.float64
