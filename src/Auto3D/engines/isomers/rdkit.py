@@ -1,0 +1,184 @@
+"""Unified RDKit stereoisomer and ETKDGv3 conformer backend for SMILES, SDF, and in-memory mols."""
+
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import sys
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+from rdkit import Chem
+
+from Auto3D.domain.embedding import embed_molecules, resolve_embedding_workers
+from Auto3D.domain.stereo import (
+    assign_pnictogen_tags,
+    count_unspecified_stereo,
+    enumerate_stereoisomers,
+)
+from Auto3D.foundation.config import IsomerConfig
+from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
+from Auto3D.foundation.logging import get_logger
+from Auto3D.io.records import MolRecord, detect_input_format, has_dummy_atoms, record_name
+from Auto3D.io.sdf import classify_sdf, write_sdf_atomic
+from Auto3D.io.smi import iter_smi_records
+
+logger = get_logger(__name__)
+
+
+def _main_is_spawn_safe() -> bool:
+    """Return True when ``__main__`` is backed by a real script file safe for ``spawn``."""
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    return isinstance(main_file, str) and os.path.isfile(main_file)
+
+
+def _resolve_parallel(config: IsomerConfig, n_species: int) -> bool:
+    """Resolve ``config.parallel`` (``True``/``False``/``'auto'``) to a concrete boolean."""
+    if config.parallel is False:
+        return False
+    if config.parallel is True:
+        return True
+    if mp.current_process().daemon or not _main_is_spawn_safe():
+        return False
+    return (
+        resolve_embedding_workers(
+            config.parallel_workers,
+            n_species,
+            threads_per_worker=config.threads,
+        )
+        > 1
+    )
+
+
+def _extract_conformer(mol: Chem.Mol, conf_id: int, conf_name: str) -> Chem.Mol:
+    """Return a standalone single-conformer copy of ``mol`` with normalized conformer ID 0."""
+    single = Chem.Mol(mol, False, conf_id)
+    single.GetConformer().SetId(0)
+    single.SetProp("_Name", conf_name)
+    single.SetProp("ID", conf_name)
+    return single
+
+
+def _read_input_records(path: Path) -> list[MolRecord]:
+    """Read a ``.smi`` or ``.sdf`` input file into :class:`MolRecord` entries."""
+    fmt = detect_input_format(path)
+    if fmt == "smi":
+        records: list[MolRecord] = []
+        for idx, rec in enumerate(iter_smi_records(path, on_malformed="skip")):
+            mol = Chem.MolFromSmiles(rec.smiles)
+            if mol is None:
+                logger.warning(
+                    "Skipping molecule %r (line %d): failed to parse %r.",
+                    rec.name,
+                    rec.line_no,
+                    rec.smiles,
+                )
+                continue
+            mol.SetProp("_Name", rec.name)
+            records.append(MolRecord(mol=mol, name=rec.name, index=idx))
+        return records
+
+    classified = classify_sdf(path, keep=("implicit_hydrogens", "no_conformer"))
+    for skipped in classified.skipped:
+        logger.warning(
+            "Skipping SDF record %d (%r): %s.",
+            skipped.index,
+            skipped.name,
+            skipped.reason,
+        )
+    return classified.kept
+
+
+class RDKitIsomerBackend:
+    """In-memory-first RDKit stereoisomer enumeration and ETKDGv3 conformer backend."""
+
+    name: str = "rdkit"
+
+    def preflight(self, config: IsomerConfig) -> None:
+        """Validate RDKit backend prerequisites (core dependency; always available)."""
+
+    def _expand_species(
+        self,
+        records: Sequence[MolRecord],
+        config: IsomerConfig,
+    ) -> list[tuple[Chem.Mol, str]]:
+        """Prepare ``(mol, '<species>_<isomer>')`` pairs for embedding."""
+        species: list[tuple[Chem.Mol, str]] = []
+        for rec in records:
+            base_name = rec.name.strip() or record_name(rec.mol, fallback=f"mol_{rec.index}")
+            if has_dummy_atoms(rec.mol):
+                logger.warning(
+                    "Skipping molecule %r: contains a dummy atom (atomic number 0).",
+                    base_name,
+                )
+                continue
+
+            mol = Chem.Mol(rec.mol)
+            if mol.GetNumConformers() > 0 and mol.GetConformer().Is3D():
+                assign_pnictogen_tags(mol)
+
+            if config.enumerate:
+                isomers = enumerate_stereoisomers(mol, name=base_name, remove_enantiomers=True)
+                for iso_idx, isomer in enumerate(isomers):
+                    species.append((isomer, f"{base_name}_{iso_idx}"))
+            else:
+                unspecified = count_unspecified_stereo(mol)
+                if unspecified:
+                    logger.warning(
+                        "%r has %d unspecified stereo element(s) with stereoisomer enumeration "
+                        "disabled; conformers may mix configurations.",
+                        base_name,
+                        unspecified,
+                    )
+                species.append((mol, f"{base_name}_0"))
+        return species
+
+    def generate(
+        self,
+        records: Sequence[MolRecord],
+        config: IsomerConfig,
+        *,
+        rmsd_tol: float = DEFAULT_RMSD_TOL,
+    ) -> Iterator[MolRecord]:
+        """Enumerate stereoisomers and embed/clash-relieve 3D conformers in memory."""
+        if not records:
+            return
+
+        if config.enumerate:
+            logger.info("Enumerating stereoisomers and deduplicating enantiomers...")
+        species = self._expand_species(records, config)
+        if not species:
+            return
+
+        logger.info("Embedding 3D conformers for %d species...", len(species))
+        use_parallel = _resolve_parallel(config, len(species))
+        embedded = embed_molecules(
+            species,
+            max_confs=config.max_confs,
+            rmsd_tol=rmsd_tol,
+            n_threads=config.threads,
+            parallel=use_parallel,
+            parallel_threshold=config.parallel_threshold,
+            parallel_workers=config.parallel_workers,
+        )
+        for out_idx, (mol_h, conf_id, conf_name) in enumerate(embedded):
+            single = _extract_conformer(mol_h, conf_id, conf_name)
+            yield MolRecord(mol=single, name=conf_name, index=out_idx)
+
+    def run_file(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        config: IsomerConfig,
+        *,
+        rmsd_tol: float = DEFAULT_RMSD_TOL,
+    ) -> Path:
+        """Read ``.smi`` or ``.sdf`` input, generate 3D conformers, and write SDF atomically."""
+        src = Path(input_path)
+        dst = Path(output_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        records = _read_input_records(src)
+        return write_sdf_atomic(
+            dst,
+            (rec.mol for rec in self.generate(records, config, rmsd_tol=rmsd_tol)),
+        )
