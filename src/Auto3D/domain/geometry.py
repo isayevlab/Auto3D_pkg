@@ -1,137 +1,209 @@
-#!/usr/bin/env python
-"""Geometric measurements on a conformer's coordinates.
-
-Distances only (RMSD lives in ``Auto3D.domain.filtering``, the only production
-caller). Nothing here reads or writes a molecular property, consults a force
-field, or decides whether a structure is acceptable -- those belong to
-``utils/connectivity.py``, ``Auto3D.domain.clash_relief`` and
-``Auto3D.domain.filtering`` respectively.
-"""
+"""3D geometric distance checks, UFF connectivity validation, and force-field clash relief."""
 
 from __future__ import annotations
 
-import logging
+from typing import Final
 
 import numpy as np
+from numpy.typing import NDArray
+from rdkit import Chem
+from rdkit.Chem import rdForceFieldHelpers
 
-logger = logging.getLogger("auto3d")
+from Auto3D.domain.stereo import stereo_descriptors_from_3d
+from Auto3D.foundation.logging import get_logger
 
-__all__ = ["min_distance_among", "min_pairwise_distance"]
+logger = get_logger(__name__)
+
+MIN_ATOM_DISTANCE: Final[float] = 0.9
+MIN_BONDED_FRACTION: Final[float] = 0.6
+MAX_BONDED_FRACTION: Final[float] = 1.25
+MIN_NONBONDED_FRACTION: Final[float] = 1.1
+
+#: UFF bond radii (Rappe et al., JACS 1992, Table 1) in Angstroms.
+#: Largest ordinary-organic type per element (H_ rather than bridging H_b).
+UFF_BOND_RADII: Final[dict[int, float]] = {
+    1: 0.354,
+    5: 0.838,
+    6: 0.757,
+    7: 0.700,
+    8: 0.680,
+    9: 0.668,
+    14: 1.117,
+    15: 1.101,
+    16: 1.077,
+    17: 1.044,
+    32: 1.197,
+    33: 1.211,
+    34: 1.190,
+    35: 1.192,
+    51: 1.407,
+    52: 1.386,
+    53: 1.382,
+}
+
+_REPORTED_UNTABULATED_ELEMENTS: set[int] = set()
 
 
-def min_pairwise_distance(points: np.ndarray, exclude: set[frozenset[int]] | None = None) -> float:
-    """Find the minimum pairwise distance among n points in 3D space.
+def reset_connectivity_warnings() -> None:
+    """Clear per-process untabulated-element warning state (intended for tests)."""
+    _REPORTED_UNTABULATED_ELEMENTS.clear()
 
-    This function computes all pairwise distances between the provided points
-    and returns the minimum distance. It uses vectorized NumPy operations.
 
-    Args:
-        points: A (n, 3) array representing the coordinates of n points
-            in 3D space.
-        exclude: Index pairs to leave out of the minimum, each written as a
-            two-element ``frozenset`` of the two points' positions in
-            ``points``. A bonded pair is not a clash candidate: a
-            diatomic whose only pair is excluded has no pair left to compare,
-            and returns ``inf``, the same as the single-atom guard below.
-            This module stays RDKit-free, so the caller (``clash_relief``)
-            is the one that knows which index pairs are bonds.
+def min_pairwise_distance(
+    points: NDArray[np.float64],
+    exclude: set[frozenset[int]] | None = None,
+) -> float:
+    """Return the minimum Euclidean distance (float64) among pairs in ``points`` not in ``exclude``.
 
-    Returns:
-        The minimum pairwise distance among the n points, over every pair not
-        named in ``exclude``.
-
-    Example:
-        >>> import numpy as np
-        >>> points = np.array([[0, 0, 0], [1, 0, 0], [0, 2, 0]])
-        >>> min_pairwise_distance(points)
-        1.0
+    Returns ``inf`` when fewer than two points remain or every pair is excluded.
     """
-    # Ensure input is a NumPy array with float32 type
-    points = points.astype(np.float32)
-    n = points.shape[0]
-
-    # Guard for single atom or empty input
+    pts = np.asarray(points, dtype=np.float64)
+    n = int(pts.shape[0])
     if n < 2:
-        # Single atom: no pairwise distance exists
         return float("inf")
 
-    # Expand dimensions of points to enable broadcasting
-    points_expanded = np.expand_dims(points, axis=1).repeat(n, axis=1)
-
-    # Compute pairwise squared differences
-    diff_squared = (points_expanded - points_expanded.transpose(1, 0, 2)) ** 2
-
-    # Sum along the last dimension to get pairwise squared distances
-    pairwise_squared_distances = np.sum(diff_squared, axis=-1)
-
-    # Find the minimum squared distance from upper triangle
-    upp_indices = np.triu_indices(n, 1)
-    upp_values = pairwise_squared_distances[upp_indices]
+    diff = pts[:, np.newaxis, :] - pts[np.newaxis, :, :]
+    sq_dists = np.sum(diff * diff, axis=-1)
+    upp_i, upp_j = np.triu_indices(n, k=1)
+    upp_vals = sq_dists[upp_i, upp_j]
 
     if exclude:
-        # A boolean mask over the same upper-triangle pairs, built once from
-        # `exclude` rather than testing membership per pair: `exclude` is
-        # small (one entry per bond) and the upper triangle is O(n^2), so a
-        # vectorized mask avoids a Python-level `frozenset in exclude` test
-        # inside the loop that produced `upp_indices`.
-        #
-        # No bounds guard: an index beyond `n` is a caller error -- a
-        # pair from a different molecule, or a conformer with a different
-        # atom count -- and silently dropping it out of the mask would
-        # *weaken* the clash test rather than report the mistake, which is
-        # the unsafe direction for a safety check. Let numpy's own
-        # IndexError surface instead.
         mask = np.zeros((n, n), dtype=bool)
         for pair in exclude:
             i, j = pair
             mask[i, j] = True
             mask[j, i] = True
-        keep = ~mask[upp_indices]
-        upp_values = upp_values[keep]
-        if upp_values.size == 0:
-            # Every pair was excluded (e.g. a diatomic whose one pair is its
-            # own bond): there is nothing left to call a clash, so this reads
-            # the same as the n < 2 guard above.
+        upp_vals = upp_vals[~mask[upp_i, upp_j]]
+        if upp_vals.size == 0:
             return float("inf")
 
-    min_squared_distance = np.min(upp_values)
-
-    # Return the square root of the minimum squared distance
-    return float(np.sqrt(min_squared_distance))
+    return float(np.sqrt(np.min(upp_vals)))
 
 
-def min_distance_among(points: np.ndarray, pairs: set[frozenset[int]]) -> float:
-    """Find the minimum distance among exactly the given index pairs.
+def check_connectivity(mol: Chem.Mol, conf_id: int = -1) -> bool:
+    """Validate 3D interatomic distances against UFF covalent-radius bounds.
 
-    The complement of :func:`min_pairwise_distance`'s ``exclude``: where that
-    function finds the minimum over every pair NOT named, this finds it only
-    over the pairs that ARE named. ``clash_relief`` uses it to ask about
-    bonded pairs specifically -- the ones ``min_pairwise_distance`` excludes
-    from its own, non-bonded test: excluding a bonded pair from the
-    clash test is right, but a bonded pair still needs its OWN floor, or a
-    physically impossible bond length (a crushed embedding) passes through
-    with no check at all.
-
-    Args:
-        points: A (n, 3) array representing the coordinates of n points
-            in 3D space.
-        pairs: Index pairs to measure, each a two-element ``frozenset`` of
-            the two points' positions in ``points``.
-
-    Returns:
-        The minimum distance among the given pairs, or ``inf`` if ``pairs``
-        is empty (e.g. a lone atom with no bonds at all).
-
-    Example:
-        >>> import numpy as np
-        >>> points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
-        >>> min_distance_among(points, {frozenset((0, 1))})
-        1.0
+    Flags non-finite coordinates, broken bonds (``> 1.25x`` reference length),
+    collapsed bonds (``< 0.6x`` reference length), and newly formed non-bonded
+    contacts (``< 1.1x`` reference length). Pairs involving elements outside
+    :data:`UFF_BOND_RADII` are skipped with a once-per-element warning.
     """
-    if not pairs:
-        return float("inf")
-    points = points.astype(np.float32)
-    distances = [
-        float(np.linalg.norm(points[i] - points[j])) for i, j in (tuple(pair) for pair in pairs)
-    ]
-    return min(distances)
+    n = mol.GetNumAtoms()
+    if n < 2:
+        return True
+
+    atomic_nums = [atom.GetAtomicNum() for atom in mol.GetAtoms()]
+    tabulated_indices: list[int] = []
+    for idx, z in enumerate(atomic_nums):
+        if z in UFF_BOND_RADII:
+            tabulated_indices.append(idx)
+        elif z not in _REPORTED_UNTABULATED_ELEMENTS:
+            _REPORTED_UNTABULATED_ELEMENTS.add(z)
+            logger.warning(
+                "Element %s has no reference radius; connectivity checks skip pairs involving it.",
+                Chem.GetPeriodicTable().GetElementSymbol(z),
+            )
+
+    m = len(tabulated_indices)
+    if m < 2:
+        return True
+
+    positions = np.asarray(mol.GetConformer(conf_id).GetPositions(), dtype=np.float64)
+    tab_pos = positions[tabulated_indices]
+    if not np.all(np.isfinite(tab_pos)):
+        return False
+
+    diff = tab_pos[:, np.newaxis, :] - tab_pos[np.newaxis, :, :]
+    dist_matrix = np.sqrt(np.sum(diff * diff, axis=-1))
+
+    tab_radii = np.fromiter(
+        (UFF_BOND_RADII[atomic_nums[i]] for i in tabulated_indices),
+        dtype=np.float64,
+        count=m,
+    )
+    ref_matrix = tab_radii[:, np.newaxis] + tab_radii[np.newaxis, :]
+
+    orig_to_tab = {orig_idx: tab_idx for tab_idx, orig_idx in enumerate(tabulated_indices)}
+    bonded = np.zeros((m, m), dtype=bool)
+    for bond in mol.GetBonds():
+        u = orig_to_tab.get(bond.GetBeginAtomIdx())
+        v = orig_to_tab.get(bond.GetEndAtomIdx())
+        if u is not None and v is not None:
+            bonded[u, v] = True
+            bonded[v, u] = True
+
+    triu = np.triu(np.ones((m, m), dtype=bool), k=1)
+    bonded_pairs = bonded & triu
+    if np.any(bonded_pairs):
+        bond_dists = dist_matrix[bonded_pairs]
+        bond_refs = ref_matrix[bonded_pairs]
+        if np.any(bond_dists > bond_refs * MAX_BONDED_FRACTION) or np.any(
+            bond_dists < bond_refs * MIN_BONDED_FRACTION
+        ):
+            return False
+
+    nonbonded_pairs = (~bonded) & triu
+    if np.any(nonbonded_pairs):
+        if np.any(
+            dist_matrix[nonbonded_pairs] < ref_matrix[nonbonded_pairs] * MIN_NONBONDED_FRACTION
+        ):
+            return False
+
+    return True
+
+
+def _shortest_bonded_ratio(
+    mol: Chem.Mol,
+    positions: NDArray[np.float64],
+    bonded_pairs: set[frozenset[int]],
+) -> float:
+    """Return minimum ``distance / (r_i + r_j)`` over tabulated bonded pairs, or ``inf``."""
+    ratios: list[float] = []
+    for pair in bonded_pairs:
+        i, j = tuple(pair)
+        r_i = UFF_BOND_RADII.get(mol.GetAtomWithIdx(i).GetAtomicNum())
+        r_j = UFF_BOND_RADII.get(mol.GetAtomWithIdx(j).GetAtomicNum())
+        if r_i is None or r_j is None:
+            continue
+        distance = float(np.linalg.norm(positions[i] - positions[j]))
+        ratios.append(distance / (r_i + r_j))
+    return min(ratios) if ratios else float("inf")
+
+
+def relieve_clash(
+    mol: Chem.Mol,
+    conf_id: int,
+    *,
+    min_distance: float = MIN_ATOM_DISTANCE,
+) -> bool:
+    """Relax a clashing conformer in place (MMFF, UFF fallback) and verify geometry + stereo.
+
+    A conformer passes when all non-bonded pairs are at least ``min_distance`` A apart
+    AND every tabulated bonded pair is at least ``MIN_BONDED_FRACTION`` of its UFF
+    reference length. If relaxation alters 3D stereochemistry, returns False.
+    """
+    bonded_pairs = {frozenset((b.GetBeginAtomIdx(), b.GetEndAtomIdx())) for b in mol.GetBonds()}
+
+    def _survives(positions: NDArray[np.float64]) -> bool:
+        return (
+            bool(np.all(np.isfinite(positions)))
+            and min_pairwise_distance(positions, exclude=bonded_pairs) >= min_distance
+            and _shortest_bonded_ratio(mol, positions, bonded_pairs) >= MIN_BONDED_FRACTION
+        )
+
+    positions = np.asarray(mol.GetConformer(conf_id).GetPositions(), dtype=np.float64)
+    if _survives(positions):
+        return True
+
+    before = stereo_descriptors_from_3d(mol, conf_id=conf_id)
+    if rdForceFieldHelpers.MMFFHasAllMoleculeParams(mol):
+        rdForceFieldHelpers.MMFFOptimizeMolecule(mol, confId=conf_id)
+    else:
+        rdForceFieldHelpers.UFFOptimizeMolecule(mol, confId=conf_id)
+
+    if stereo_descriptors_from_3d(mol, conf_id=conf_id) != before:
+        logger.warning("Discarding a conformer whose stereochemistry changed during clash relief.")
+        return False
+
+    positions = np.asarray(mol.GetConformer(conf_id).GetPositions(), dtype=np.float64)
+    return _survives(positions)
