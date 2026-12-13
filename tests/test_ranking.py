@@ -534,21 +534,18 @@ def test_a_garbled_or_non_finite_electronic_energy_is_refused_at_read_time(
         ranker.run()
 
 
-def test_k_and_window_default_to_none_and_false_still_means_unset(tmp_path, three_conformers_sdf):
-    """``k``/``window`` default to ``None``; ``False`` is still accepted.
+def test_k_and_window_default_to_none_and_reject_bool_sentinels(tmp_path, three_conformers_sdf):
+    """``k``/``window`` default to ``None``; ``bool`` values are rejected.
 
-    ``False`` is a valid ``int``, so typing the parameters as ``int | bool``
-    advertised a type the constructor never actually wants there -- a caller
-    who passed ``k=False`` meaning "not specified" got exactly that
-    behavior, but nothing said a bare ``int`` default of ``False`` was ever
-    a defensible *default*. ``None`` is the correct sentinel; ``False``
-    keeps working because every consumer (``run``'s dispatch,
-    ``check_selectors_mutually_exclusive``) already tests truthiness, not
-    identity.
+    ``bool`` is a subclass of ``int``, so truthiness-based checks previously
+    allowed ``k=False`` as "unset" and silently accepted ``k=True`` as ``k=1``.
+    ``ConformerRanker`` now matches ``Auto3DOptions``: ``None`` is the sole
+    unset sentinel and booleans raise ``ConfigurationError``.
     """
     import inspect
 
     from Auto3D.domain.ranking import ConformerRanker
+    from Auto3D.foundation.exceptions import ConfigurationError
 
     sig = inspect.signature(ConformerRanker.__init__)
     assert sig.parameters["k"].default is None
@@ -556,7 +553,8 @@ def test_k_and_window_default_to_none_and_false_still_means_unset(tmp_path, thre
     ranker = ConformerRanker(
         str(three_conformers_sdf), str(tmp_path / "out.sdf"), 0.3, k=False, window=2.0
     )
-    assert ranker.run()  # False is still "not specified"; window selects
+    with pytest.raises(ConfigurationError, match="k must be"):
+        ranker.run()
 
 
 class TestConformerRankerSelectorExclusivity:

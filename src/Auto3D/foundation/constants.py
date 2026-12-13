@@ -325,37 +325,26 @@ LINEARITY_MAX_PERP_ANGSTROM = 0.25  # Å, max allowed atom distance from the pri
 IMAGINARY_MODE_CUTOFF_CM = 50.0
 
 # cm^-1. Quasi-harmonic floor: every real vibrational mode below this
-# wavenumber is evaluated AT this wavenumber instead (Truhlar's "raising"
-# prescription; Ribeiro, Marenich, Cramer, Truhlar, J. Phys. Chem. B 2011,
-# 115, 14556). The rigid-rotor/harmonic entropy of a mode diverges as
-# -R*ln(h*nu/kT) as nu -> 0, so G is most sensitive to exactly the modes an
-# NNP Hessian knows least well: at 298 K, dG/dnu is +0.059 kcal/mol per cm^-1
-# at 10 cm^-1 but only +0.006 at 100 cm^-1, so an fp32 Hessian that places a
-# torsion at 30 +/- 5 cm^-1 carries +/-0.10 kcal/mol of pure noise in G. The
-# floor makes that derivative exactly zero below the cutoff. 100 cm^-1 is the
-# value used by both Truhlar's quasi-harmonic approximation and Grimme's
-# quasi-RRHO (Chem. Eur. J. 2012, 18, 9955); at 298 K, kT = 207 cm^-1, so
-# every mode below the floor is deep in the classical limit.
+# wavenumber is evaluated AT this wavenumber when computing vibrational
+# entropy (Truhlar's "raising" prescription; Ribeiro, Marenich, Cramer,
+# Truhlar, J. Phys. Chem. B 2011, 115, 14556; GoodVibes `-qs truhlar`).
+# The rigid-rotor/harmonic entropy of a mode diverges as -R*ln(h*nu/kT) as
+# nu -> 0, so G is most sensitive to exactly the modes an NNP Hessian knows
+# least well: at 298 K, dG/dnu is +0.059 kcal/mol per cm^-1 at 10 cm^-1 but
+# only +0.006 at 100 cm^-1, so an fp32 Hessian that places a torsion at
+# 30 +/- 5 cm^-1 carries +/-0.10 kcal/mol of pure noise in G. The floor makes
+# that derivative exactly zero below the cutoff. 100 cm^-1 is the value used
+# by both Truhlar's quasi-harmonic approximation and Grimme's quasi-RRHO
+# (Chem. Eur. J. 2012, 18, 9955); at 298 K, kT = 207 cm^-1, so every mode
+# below the floor is deep in the classical limit.
 #
-# They share that number, not a mechanism. Raising a sub-cutoff mode's
-# frequency to evaluate the vibrational ENTROPY is Ribeiro, Marenich, Cramer
-# and Truhlar's quasi-harmonic treatment (the common implementation,
-# GoodVibes' `-qs truhlar`, substitutes the raised frequency into S_vib alone,
-# leaving ZPE and the vibrational enthalpy on the real frequency). Applying
-# that same raised value to ZPE and the vibrational enthalpy as well is
-# Auto3D's own convention, not Truhlar's: this implementation raises the
-# frequency in the one list handed to the partition function, so ZPE, the
-# vibrational enthalpy and the vibrational entropy all move together. The two
-# choices differ by at most 0.011 kcal/mol per raised mode in H_hartree and
-# G_hartree at 298 K -- a mode far below kT has a vibrational enthalpy of
-# ~RT regardless of its exact frequency, so raising ZPE and H_vib together
-# very nearly cancel, leaving S_vib to carry essentially all of the
-# difference (including the +1.6 kcal/mol n-decane shift recorded below).
-# Grimme's quasi-RRHO instead keeps the real frequency for ZPE and enthalpy
-# unchanged and uses this same 100 cm^-1 only as the midpoint of a damping
-# function that interpolates the ENTROPY term alone between the harmonic and
-# free-rotor limits -- a different, entropy-only mechanism that happens to be
-# centered on the same number.
+# ZPE_hartree and H_hartree are computed from the unfloored real vibrational
+# spectrum (which has no nu -> 0 divergence), while S_hartree_per_K is
+# evaluated with sub-cutoff real modes raised to LOW_FREQUENCY_CUTOFF_CM and
+# G_hartree is assembled directly from H - T*S so the thermodynamic identity
+# holds to machine precision at every temperature. Keeping ZPE and H on the
+# unfloored spectrum avoids inflating standalone ZPE_hartree by +0.11 to +0.14
+# kcal/mol per soft torsion and preserves low-temperature enthalpy accuracy.
 #
 # Set to 0.0 to disable and recover plain RRHO (calc_thermo's and
 # do_mol_thermo's low_freq_cutoff_cm argument). Turning the floor ON is a

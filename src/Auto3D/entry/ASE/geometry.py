@@ -5,8 +5,11 @@ Geometry optimization with ANI2xt, AIMNET, userNNP or ANI2x
 
 from __future__ import annotations
 
+import math
+
 from rdkit import Chem
 
+from Auto3D.domain.convergence import OPTIMIZATION_FAILED_PROP
 from Auto3D.domain.energy import E_TOT_HARTREE_PROP, E_TOT_PROP
 from Auto3D.engines.batch_opt.batchopt import Optimizer
 from Auto3D.engines.model_factory import create_model
@@ -17,7 +20,7 @@ from Auto3D.foundation.constants import (
     DEFAULT_CONVERGENCE_THRESHOLD,
     DEFAULT_OPT_STEPS,
 )
-from Auto3D.foundation.exceptions import OptimizationError
+from Auto3D.foundation.exceptions import ConfigurationError, OptimizationError
 from Auto3D.foundation.utils.atomic_io import atomic_write_path
 from Auto3D.foundation.utils.logging_config import get_logger
 
@@ -70,17 +73,37 @@ def _annotate_and_rewrite(outpath: str) -> None:
     # refcounting, and it leaves the requirement invisible to the next person
     # who refactors this into a named variable.
     del supp
+    n_dropped = 0
     with atomic_write_path(outpath, suffix=".sdf") as tmp_path, Chem.SDWriter(tmp_path) as f:
         for mol in mols:
-            # Skip records that failed to re-parse or lack E_tot rather
-            # than crashing, which would discard the entire (already
-            # completed) optimization run on a single bad record.
-            if mol is None or not mol.HasProp(E_TOT_PROP):
+            if mol is None:
+                n_dropped += 1
                 continue
-            # Same number, stated in a name that carries its unit. No
-            # arithmetic: E_tot is already Hartree when it gets here.
-            mol.SetProp(E_TOT_HARTREE_PROP, mol.GetProp(E_TOT_PROP))
-            f.write(mol)
+            if mol.HasProp(E_TOT_PROP):
+                # Same number, stated in a name that carries its unit. No
+                # arithmetic: E_tot is already Hartree when it gets here.
+                mol.SetProp(E_TOT_HARTREE_PROP, mol.GetProp(E_TOT_PROP))
+                f.write(mol)
+            elif (
+                mol.HasProp(OPTIMIZATION_FAILED_PROP)
+                and mol.GetProp(OPTIMIZATION_FAILED_PROP).strip()
+            ):
+                # Preserve records explicitly tagged Optimization_failed by
+                # Optimizer.run() (e.g. non_finite_energy, which deliberately
+                # omit E_tot and set Converged=False) rather than silently
+                # dropping them during the unit-label rewrite.
+                f.write(mol)
+            else:
+                # Skip unexplained records lacking E_tot rather than crashing,
+                # which would discard the already-completed optimization run.
+                n_dropped += 1
+    if n_dropped:
+        logger.warning(
+            "Dropped %d record(s) from %s during annotation (unparseable or missing %r).",
+            n_dropped,
+            outpath,
+            E_TOT_PROP,
+        )
 
 
 def opt_geometry(
@@ -165,6 +188,31 @@ def opt_geometry(
         ...     batchsize_atoms=2048,
         ... )
     """
+    # Validate numeric optimization bounds up front (before touching the input
+    # file, GPU, or model, and before folding `patience=None -> opt_steps`) so
+    # e.g. `opt_steps=0, patience=None` blames `opt_steps` directly rather than
+    # `patience` and invalid types never reach `patience >= opt_steps`.
+    if isinstance(opt_steps, bool) or not isinstance(opt_steps, int) or opt_steps < 1:
+        raise ConfigurationError(f"opt_steps must be an integer >= 1, got {opt_steps!r}")
+    if (
+        isinstance(opt_tol, bool)
+        or not isinstance(opt_tol, (int, float))
+        or not math.isfinite(opt_tol)
+        or opt_tol <= 0
+    ):
+        raise ConfigurationError(f"opt_tol must be a finite number > 0, got {opt_tol!r}")
+    if (
+        isinstance(batchsize_atoms, bool)
+        or not isinstance(batchsize_atoms, int)
+        or batchsize_atoms < 1
+    ):
+        raise ConfigurationError(
+            f"batchsize_atoms must be an integer >= 1, got {batchsize_atoms!r}"
+        )
+    if patience is not None:
+        if isinstance(patience, bool) or not isinstance(patience, int) or patience < 1:
+            raise ConfigurationError(f"patience must be an integer >= 1, got {patience!r}")
+
     # Every guard, the output name and the record read, in one call shared with
     # calc_spe and calc_thermo -- see Auto3D.entry._run_setup for the step list,
     # the order, and why each step sits where it does. All of it happens before

@@ -19,6 +19,7 @@ The filter reports **why** it dropped things, not just what survived
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from rdkit import Chem
@@ -29,12 +30,13 @@ from Auto3D.domain.convergence import (
     converged_or_unfiltered,
     thermo_succeeded_or_unfiltered,
 )
-from Auto3D.domain.energy import try_e_tot_ev
+from Auto3D.domain.energy import E_TOT_PROP, G_HARTREE_PROP, try_e_tot_ev, try_gibbs_ev
 from Auto3D.domain.stereo_check import species_key, stereo_preserved
 from Auto3D.foundation.constants import (
     DEFAULT_DUPLICATE_ENERGY_TOL,
     DEFAULT_ENERGY_CLUSTER_WINDOW,
     DEFAULT_RMSD_THRESHOLD,
+    HARTREE_TO_EV,
 )
 
 __all__ = [
@@ -121,22 +123,23 @@ class FilterResult:
         )
 
 
-def _energy_sort_key(mol: Chem.Mol) -> tuple[bool, float]:
-    """Sort key that tolerates a record with no usable ``E_tot``.
+def _energy_sort_key(mol: Chem.Mol, energy_prop: str = E_TOT_PROP) -> tuple[bool, float]:
+    """Sort key that tolerates a record with no usable energy property.
 
-    Returns ``(False, energy_ev)`` for a record that has one and
-    ``(True, 0.0)`` for a record that does not, so the energy-less records land
-    **after** every record that has an energy, whatever their values.
+    Returns ``(False, energy_ev)`` for a record that has a finite energy under
+    ``energy_prop`` and ``(True, 0.0)`` for a record that does not (missing,
+    garbled, ``NaN``, or ``±inf``), so energy-less records land **after** every
+    record that has a usable energy, whatever their values.
 
     The 0.0 is a tie-break placeholder, never an energy: reading a missing
-    ``E_tot`` as 0.0 on its own would sort a garbage record ahead of every
-    genuine structure (real ``E_tot`` values are large and negative), making it
+    energy as 0.0 on its own would sort a garbage record ahead of every
+    genuine structure (real energies are large and negative), making it
     the reference conformer ``E_rel`` is measured from and the single structure
     a ``k=1`` request returns. Among themselves, energy-less records keep their
     input order (``list.sort`` is stable), which is the only ordering there is
     any evidence for.
     """
-    energy = try_e_tot_ev(mol)
+    energy = _mol_energy(mol, energy_prop)
     if energy is None:
         return (True, 0.0)
     return (False, energy)
@@ -183,6 +186,7 @@ def filter_conformers(
     rmsd_threshold: float = DEFAULT_RMSD_THRESHOLD,
     energy_cluster_window: float = DEFAULT_ENERGY_CLUSTER_WINDOW,
     energy_tol: float = DEFAULT_DUPLICATE_ENERGY_TOL,
+    energy_prop: str = E_TOT_PROP,
 ) -> FilterResult:
     """Remove duplicate conformers, skipping RMSD comparisons that cannot match.
 
@@ -256,11 +260,11 @@ def filter_conformers(
     if not valid_mols:
         return FilterResult(kept=[], dropped=dropped)
 
-    # Sort by energy. E_tot is stored in Hartree; energy_cluster_window and
+    # Sort by energy. Energies are stored in Hartree; energy_cluster_window and
     # the duplicate tolerance below are both in eV, so convert on read.
-    # Records with no usable energy sort last -- see _energy_sort_key.
-    valid_mols.sort(key=_energy_sort_key)
-    energies = [try_e_tot_ev(mol) for mol in valid_mols]
+    # Records with no usable (or non-finite) energy sort last -- see _energy_sort_key.
+    valid_mols.sort(key=lambda mol: _energy_sort_key(mol, energy_prop))
+    energies = [_mol_energy(mol, energy_prop) for mol in valid_mols]
 
     # Partition the energy-sorted list into runs, and only RMSD-compare within a
     # run. Where a run may end is a correctness question, not a tuning one.
@@ -317,7 +321,9 @@ def filter_conformers(
     # Filter unique within each cluster
     unique_mols: list[Chem.Mol] = []
     for cluster in clusters:
-        unique_in_cluster = _filter_within_cluster(cluster, rmsd_threshold, energy_tol)
+        unique_in_cluster = _filter_within_cluster(
+            cluster, rmsd_threshold, energy_tol, energy_prop=energy_prop
+        )
         unique_mols.extend(unique_in_cluster)
 
     n_duplicates = len(valid_mols) - len(unique_mols)
@@ -331,6 +337,8 @@ def filter_unique_optimized(
     rmsd_threshold: float = DEFAULT_RMSD_THRESHOLD,
     energy_cluster_window: float = DEFAULT_ENERGY_CLUSTER_WINDOW,
     energy_tol: float = DEFAULT_DUPLICATE_ENERGY_TOL,
+    *,
+    energy_prop: str = E_TOT_PROP,
 ) -> list[Chem.Mol]:
     """The surviving molecules from :func:`filter_conformers`, nothing else.
 
@@ -348,6 +356,7 @@ def filter_unique_optimized(
         rmsd_threshold=rmsd_threshold,
         energy_cluster_window=energy_cluster_window,
         energy_tol=energy_tol,
+        energy_prop=energy_prop,
     ).kept
 
 
@@ -355,6 +364,8 @@ def _filter_within_cluster(
     mols: list[Chem.Mol],
     rmsd_threshold: float,
     energy_tol: float = DEFAULT_DUPLICATE_ENERGY_TOL,
+    *,
+    energy_prop: str = E_TOT_PROP,
 ) -> list[Chem.Mol]:
     """Filter unique molecules within an energy cluster.
 
@@ -372,6 +383,8 @@ def _filter_within_cluster(
             stereoisomers, which arrive here in one group and whose heavy-atom
             RMSD can fall below the default threshold
             (:func:`Auto3D.domain.stereo_check.species_key`).
+        energy_prop: Hartree SDF property to read energies from. Defaults to
+            :data:`Auto3D.domain.energy.E_TOT_PROP`.
 
     Returns:
         List of unique molecules within the cluster.
@@ -379,41 +392,79 @@ def _filter_within_cluster(
     if len(mols) <= 1:
         return list(mols)
 
+    mols_energies = [_mol_energy(mol, energy_prop) for mol in mols]
+    # When every energy in the cluster is finite and sorted ascending (the
+    # invariant `filter_conformers` guarantees for finite clusters), scanning
+    # `unique` in reverse lets us `break` as soon as `e_i - e_j >= energy_tol`:
+    # every earlier survivor has an even larger energy gap and cannot match.
+    energies_sorted = all(e is not None for e in mols_energies) and all(
+        mols_energies[k] <= mols_energies[k + 1]  # type: ignore[operator]
+        for k in range(len(mols_energies) - 1)
+    )
+
     # Strip Hs once per molecule (O(n)), not once per comparison (O(n^2)).
     # GetBestRMS on the no-H forms is symmetric, so results are unchanged. The
     # ORIGINAL (H-explicit) mols are returned; no-H forms are comparison-only.
     unique: list[Chem.Mol] = []
     unique_noH: list[Chem.Mol] = []
-    unique_energies: list[float] = []
+    unique_energies: list[float | None] = []
     unique_species: list[str] = []
-    for mol_i in mols:
+    for mol_i, e_i in zip(mols, mols_energies, strict=True):
         mol_i_noH = Chem.RemoveHs(mol_i)
-        e_i = _mol_energy(mol_i)
         species_i = species_key(mol_i)
         is_unique = True
 
-        for mol_j_noH, e_j, species_j in zip(
-            unique_noH, unique_energies, unique_species, strict=True
-        ):
-            # Two different compounds are never duplicates of each other, however
-            # close their geometries. Checked first, and before the RMSD call it
-            # makes unnecessary.
-            if species_i != species_j:
-                continue
-            try:
-                # Temporary bug fix for https://github.com/rdkit/rdkit/issues/6826
-                # Removing Hs speeds up the calculation
-                rmsd = rdMolAlign.GetBestRMS(mol_i_noH, mol_j_noH)
-            except RuntimeError:
-                rmsd = float("inf")  # incomparable pair -> treat as distinct
+        if energies_sorted:
+            # Finite, ascending: reverse scan breaks on the first pair outside
+            # `energy_tol` without calling expensive GetBestRMS on the rest.
+            for mol_j_noH, e_j, species_j in zip(
+                reversed(unique_noH),
+                reversed(unique_energies),
+                reversed(unique_species),
+                strict=True,
+            ):
+                if e_i - e_j >= energy_tol:  # type: ignore[operator]
+                    break
+                # Two different compounds are never duplicates of each other,
+                # however close their geometries. Checked before GetBestRMS.
+                if species_i != species_j:
+                    continue
+                try:
+                    # Temporary bug fix for https://github.com/rdkit/rdkit/issues/6826
+                    # Removing Hs speeds up the calculation
+                    rmsd = rdMolAlign.GetBestRMS(mol_i_noH, mol_j_noH)
+                except RuntimeError:
+                    rmsd = float("inf")  # incomparable pair -> treat as distinct
 
-            # Heavy-atom RMSD alone collapses distinct H-rotamers; require the
-            # energies to also agree before declaring a duplicate. Missing/NaN
-            # energy => fall back to RMSD-only (energy guard cannot apply).
-            energy_close = e_i is None or e_j is None or abs(e_i - e_j) < energy_tol
-            if rmsd < rmsd_threshold and energy_close:
-                is_unique = False
-                break
+                if rmsd < rmsd_threshold:
+                    is_unique = False
+                    break
+        else:
+            for mol_j_noH, e_j, species_j in zip(
+                unique_noH, unique_energies, unique_species, strict=True
+            ):
+                # Two different compounds are never duplicates of each other,
+                # however close their geometries. Checked first, before any
+                # energy or RMSD check.
+                if species_i != species_j:
+                    continue
+                # Evaluate the O(1) energy guard BEFORE expensive GetBestRMS:
+                # distinct H-rotamers or widely separated conformers cannot be
+                # duplicates regardless of heavy-atom RMSD. Missing/non-finite
+                # energy => fall back to RMSD-only (energy guard cannot apply).
+                energy_close = e_i is None or e_j is None or abs(e_i - e_j) < energy_tol
+                if not energy_close:
+                    continue
+                try:
+                    # Temporary bug fix for https://github.com/rdkit/rdkit/issues/6826
+                    # Removing Hs speeds up the calculation
+                    rmsd = rdMolAlign.GetBestRMS(mol_i_noH, mol_j_noH)
+                except RuntimeError:
+                    rmsd = float("inf")  # incomparable pair -> treat as distinct
+
+                if rmsd < rmsd_threshold:
+                    is_unique = False
+                    break
 
         if is_unique:
             unique.append(mol_i)
@@ -424,12 +475,21 @@ def _filter_within_cluster(
     return unique
 
 
-def _mol_energy(mol: Chem.Mol) -> float | None:
-    """Return a mol's optimized energy in eV, or None.
+def _mol_energy(mol: Chem.Mol, energy_prop: str = E_TOT_PROP) -> float | None:
+    """Return a mol's energy under ``energy_prop`` in eV, or None.
 
-    ``E_tot`` is stored in Hartree; the conversion lives in
+    Auto3D energy properties are stored in Hartree; the conversion lives in
     ``Auto3D.domain.energy`` so this module and ``ranking`` cannot drift apart on
-    it. ``None`` signals "no usable energy" so callers fall back to RMSD-only
-    comparison.
+    it. ``None`` signals "no usable (finite) energy" so callers fall back to
+    RMSD-only comparison.
     """
-    return try_e_tot_ev(mol)
+    if energy_prop == E_TOT_PROP:
+        return try_e_tot_ev(mol)
+    if energy_prop == G_HARTREE_PROP:
+        return try_gibbs_ev(mol)
+    try:
+        value = float(mol.GetProp(energy_prop))
+    except (KeyError, ValueError):
+        return None
+    ev = value * HARTREE_TO_EV
+    return ev if math.isfinite(ev) else None

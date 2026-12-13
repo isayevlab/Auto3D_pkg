@@ -7,6 +7,7 @@ per-record sequence it drives.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,7 +21,8 @@ from rdkit import Chem
 from rdkit.Chem import rdmolops
 from tqdm import tqdm
 
-from Auto3D.domain.convergence import THERMO_FAILED_PROP
+from Auto3D.domain.connectivity import check_connectivity
+from Auto3D.domain.convergence import THERMO_FAILED_PROP, set_converged
 from Auto3D.domain.energy import (
     E_REL_KCAL_PROP,
     G_HARTREE_PROP,
@@ -32,9 +34,10 @@ from Auto3D.domain.energy import (
     set_relative_gibbs_energies,
 )
 from Auto3D.domain.multiplicity import resolve_multiplicity
-from Auto3D.domain.stereo_check import set_conformer_positions
+from Auto3D.domain.stereo_check import STEREO_CHANGED_PROP, apply_optimized_coords
 from Auto3D.engines.model_factory import create_model
-from Auto3D.engines.models.contract import ModelAdapter
+from Auto3D.engines.models.contract import ModelAdapter, missing_adapter_members
+from Auto3D.engines.models.preflight import classify_engine
 from Auto3D.entry._run_setup import prepare_single_file_run
 from Auto3D.entry.ASE.thermo import properties as _properties
 
@@ -44,6 +47,7 @@ from Auto3D.entry.ASE.thermo import properties as _properties
 # be its one in-module caller and now goes through the ASE calculator instead,
 # which carries the record's charge and multiplicity.
 from Auto3D.entry.ASE.thermo.calculator import (
+    Calculator,
     model_name2model_calculator,
     mol2aimnet_input,  # noqa: F401
     mol2atoms,
@@ -70,8 +74,10 @@ from Auto3D.foundation.constants import (
     STANDARD_TEMPERATURE_K,
 )
 from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.utils.atomic_io import atomic_write_path
 from Auto3D.foundation.utils.logging_config import get_logger, should_disable_progress_bars
 from Auto3D.foundation.utils.molprops import record_name
+from Auto3D.foundation.utils.sdf_io import record_skip_reason
 
 logger = get_logger(__name__)
 
@@ -192,12 +198,48 @@ def _stamp_vibration_props(mol: Chem.Mol, analysis, symmetry, atoms: ase.Atoms) 
     )
 
 
+def _is_valid_temperature(T) -> bool:
+    """True when ``T`` is a finite positive real number (rejecting ``bool``)."""
+    return not isinstance(T, bool) and isinstance(T, (int, float)) and math.isfinite(T) and T > 0
+
+
+def _validate_relaxed_geometry(mol: Chem.Mol, coord) -> str | None:
+    """Validate that ``coord`` preserves ``mol``'s stereochemistry and connectivity.
+
+    Runs on a copy of ``mol`` so a failure leaves the caller's input conformer
+    untouched (preserving ``TestFailedRecordKeepsInputGeometry``). Returns
+    ``None`` when valid, or the ``Thermo_failed`` tag (``"stereo_changed"`` or
+    ``"connectivity"``) when the post-relaxation geometry is chemically invalid.
+    """
+    probe = Chem.Mol(mol)
+    if not apply_optimized_coords(probe, coord):
+        mol.SetProp(STEREO_CHANGED_PROP, "True")
+        return "stereo_changed"
+    if not check_connectivity(probe):
+        return "connectivity"
+    return None
+
+
 def _gibbs_terms(
     atoms, analysis, e, *, geometry, symmetry, spin, n_expected, name, T
 ) -> _GibbsTerms:
-    """Build ``IdealGasThermo`` from the corrected spectrum; return a ``_GibbsTerms``
+    """Build ``IdealGasThermo`` from the analyzed spectrum; return a ``_GibbsTerms``
     of ``H``, ``S``, ``G`` (hartree, ``S`` in hartree/K), the zero-point energy
-    (hartree) and the number of vibrational modes ``IdealGasThermo`` actually used."""
+    (hartree) and the number of vibrational modes ``IdealGasThermo`` actually used.
+
+    When ``analysis.n_raised == 0`` (no modes below ``low_freq_cutoff_cm``, or
+    ``low_freq_cutoff_cm == 0.0``), ``unfloored_energies`` and
+    ``corrected_energies`` are identical, so one ``IdealGasThermo`` is
+    constructed.
+
+    When ``analysis.n_raised > 0`` (Truhlar's entropy-only quasi-harmonic
+    treatment), ``ZPE_hartree`` and ``H_hartree`` are computed from
+    ``analysis.unfloored_energies`` (so soft modes do not inflate ZPE or
+    distort low-T enthalpy), ``S_hartree_per_K`` is computed from
+    ``analysis.corrected_energies`` (raising real modes below
+    ``low_freq_cutoff_cm`` to the floor), and ``G = H - T * S`` is formed
+    directly so the fundamental identity holds to machine precision.
+    """
     # The list handed to ASE is final: 3N-6 (or 3N-5) modes for a minimum,
     # 3N-7 for a confirmed saddle point whose reaction coordinate Auto3D
     # removed itself. _verbatim_mode_kwargs stops ASE re-selecting on top of
@@ -205,50 +247,86 @@ def _gibbs_terms(
     # ignore_imag_modes stays on as a backstop only: after inversion, removal
     # and the quasi-harmonic floor there is nothing left for it to drop, and
     # the check below says so if that ever stops being true.
-    vib_e = analysis.corrected_energies
-    thermo = IdealGasThermo(
-        vib_energies=vib_e,
+    vib_s = analysis.corrected_energies
+    if analysis.n_raised == 0:
+        thermo = IdealGasThermo(
+            vib_energies=vib_s,
+            potentialenergy=e,
+            atoms=atoms,
+            geometry=geometry,
+            symmetrynumber=symmetry,
+            spin=spin,
+            ignore_imag_modes=True,
+            **_verbatim_mode_kwargs(len(vib_s), n_expected),
+        )
+        n_used = len(thermo.vib_energies)
+        if n_used != len(vib_s):
+            logger.warning(
+                "%s: ASE kept %d of the %d vibrational modes it was given. Auto3D "
+                "builds that list to be consumed verbatim, so G is missing %d "
+                "mode(s) it was meant to include.",
+                name,
+                n_used,
+                len(vib_s),
+                len(vib_s) - n_used,
+            )
+        H = thermo.get_enthalpy(temperature=T, verbose=False) * EV_TO_HARTREE
+        # ASE's get_entropy returns entropy in eV/K, so this value is Hartree/K, not
+        # Hartree. Standard state is 1 atm (STANDARD_PRESSURE = 101325 Pa).
+        S = (
+            thermo.get_entropy(temperature=T, pressure=STANDARD_PRESSURE, verbose=False)
+            * EV_TO_HARTREE
+        )
+        G = (
+            thermo.get_gibbs_energy(temperature=T, pressure=STANDARD_PRESSURE, verbose=False)
+            * EV_TO_HARTREE
+        )
+        return _GibbsTerms(H, S, G, thermo.get_ZPE_correction() * EV_TO_HARTREE, n_used)
+
+    vib_h = analysis.unfloored_energies
+    thermo_h = IdealGasThermo(
+        vib_energies=vib_h,
         potentialenergy=e,
         atoms=atoms,
         geometry=geometry,
         symmetrynumber=symmetry,
         spin=spin,
         ignore_imag_modes=True,
-        **_verbatim_mode_kwargs(len(vib_e), n_expected),
+        **_verbatim_mode_kwargs(len(vib_h), n_expected),
     )
-    n_used = len(thermo.vib_energies)
-    if n_used != len(vib_e):
+    thermo_s = IdealGasThermo(
+        vib_energies=vib_s,
+        potentialenergy=e,
+        atoms=atoms,
+        geometry=geometry,
+        symmetrynumber=symmetry,
+        spin=spin,
+        ignore_imag_modes=True,
+        **_verbatim_mode_kwargs(len(vib_s), n_expected),
+    )
+    n_used_h = len(thermo_h.vib_energies)
+    n_used_s = len(thermo_s.vib_energies)
+    if n_used_s != len(vib_s) or n_used_h != len(vib_h):
         logger.warning(
-            "%s: ASE kept %d of the %d vibrational modes it was given. Auto3D "
-            "builds that list to be consumed verbatim, so G is missing %d "
-            "mode(s) it was meant to include.",
+            "%s: ASE kept %d/%d (enthalpy) and %d/%d (entropy) of the vibrational "
+            "modes it was given. Auto3D builds those lists to be consumed verbatim.",
             name,
-            n_used,
-            len(vib_e),
-            len(vib_e) - n_used,
+            n_used_h,
+            len(vib_h),
+            n_used_s,
+            len(vib_s),
         )
-    H = thermo.get_enthalpy(temperature=T, verbose=False) * EV_TO_HARTREE
-    # ASE's get_entropy returns entropy in eV/K, so this value is Hartree/K, not
-    # Hartree. Name the property accordingly so a downstream G = H - T*S
-    # reconstruction is not off by a factor of T.
-    # Standard state is 1 atm (STANDARD_PRESSURE = 101325 Pa). Read from the
-    # constant rather than repeating the literal: it had no reader anywhere in
-    # src/ or tests/ while these two calls each hardcoded 101325, so editing the
-    # constant would silently have changed nothing.
-    # ASE's internal reference is 1 bar
-    # (1e5 Pa), so this applies the -kB*T*ln(P/P_ref) correction to report G at
-    # 1 atm -- matching ORCA/Gaussian. Both signs, since "the correction" alone
-    # does not say which way the reported numbers move: ASE subtracts
-    # kB*ln(P/P_ref) from S, so against 1 bar the entropy is LOWER by
-    # R*ln(1.01325) = 0.026 cal/mol/K and G is HIGHER by R*T*ln(1.01325) =
-    # +0.0078 kcal/mol at 298.15 K. get_enthalpy takes no pressure argument at
-    # all: H is pressure independent and identical either way.
-    S = thermo.get_entropy(temperature=T, pressure=STANDARD_PRESSURE, verbose=False) * EV_TO_HARTREE
-    G = (
-        thermo.get_gibbs_energy(temperature=T, pressure=STANDARD_PRESSURE, verbose=False)
-        * EV_TO_HARTREE
+    zpe_ev = thermo_h.get_ZPE_correction()
+    H_ev = thermo_h.get_enthalpy(temperature=T, verbose=False)
+    S_ev_per_K = thermo_s.get_entropy(temperature=T, pressure=STANDARD_PRESSURE, verbose=False)
+    G_ev = H_ev - T * S_ev_per_K
+    return _GibbsTerms(
+        H_ev * EV_TO_HARTREE,
+        S_ev_per_K * EV_TO_HARTREE,
+        G_ev * EV_TO_HARTREE,
+        zpe_ev * EV_TO_HARTREE,
+        n_used_s,
     )
-    return _GibbsTerms(H, S, G, thermo.get_ZPE_correction() * EV_TO_HARTREE, n_used)
 
 
 def do_mol_thermo(
@@ -299,9 +377,9 @@ def do_mol_thermo(
     Raises:
         ConfigurationError: if ``T`` is not positive.
     """
-    if not T > 0:
+    if not _is_valid_temperature(T):
         raise ConfigurationError(
-            f"temperature must be positive, got T={T!r} K for record "
+            f"temperature must be finite and positive, got T={T!r} K for record "
             f"{mol.GetProp('_Name') if mol.HasProp('_Name') else '?'}"
         )
     # atoms already holds the relaxed (post-BFGS) geometry; everything below --
@@ -310,39 +388,60 @@ def do_mol_thermo(
     # them via the explicit `positions=` argument, not from mol's conformer),
     # so nothing here depends on mol's conformer being in sync yet.
     coord = atoms.get_positions()
+    name = record_name(mol)
+    # Validate stereochemistry and connectivity of the relaxed geometry BEFORE
+    # paying for the Hessian or publishing G_hartree. Checked on a copy so a
+    # rejected geometry leaves `mol`'s input conformer untouched.
+    geom_failure = _validate_relaxed_geometry(mol, coord)
+    if geom_failure is not None:
+        logger.warning(
+            "%s: post-relaxation geometry failed %s validation; no thermochemistry computed.",
+            name,
+            geom_failure,
+        )
+        mol.SetProp(THERMO_FAILED_PROP, geom_failure)
+        if mol.HasProp(G_HARTREE_PROP):
+            mol.ClearProp(G_HARTREE_PROP)
+        if mol.HasProp(E_REL_KCAL_PROP):
+            mol.ClearProp(E_REL_KCAL_PROP)
+        return mol
+
     # Resolved BEFORE the Hessian: a spin-aware model needs the multiplicity to
     # build it, so the frequencies and the electronic-entropy term below are
     # the same spin state rather than two.
     if multiplicity is None:
         multiplicity = resolve_multiplicity(mol)
     # The energy below comes from the attached calculator and the Hessian from
-    # `adapter`, so the calculator is told the multiplicity here: otherwise a
-    # caller-built calculator could hold a different one and this record's
-    # frequencies and its energy would belong to two different spin states.
+    # `adapter`, so the calculator is told the formal charge and multiplicity
+    # here: otherwise a caller-built calculator could hold stale state and this
+    # record's frequencies and energy would belong to two different states.
     # `hasattr` because `atoms.calc` is the caller's -- `calc_thermo` passes
     # Auto3D's own Calculator, but a caller may attach any ASE calculator.
+    if hasattr(atoms.calc, "set_charge"):
+        atoms.calc.set_charge(int(Chem.GetFormalCharge(mol)))
     if hasattr(atoms.calc, "set_mult"):
         atoms.calc.set_mult(multiplicity)
-    # atoms.get_calculator() is deprecated since ase 3.22.1; use `.calc`
-    # (Minor 6, same rationale as the set_calculator() call above).
-    vib = vib_hessian(mol, atoms.calc, adapter, device, positions=coord, multiplicity=multiplicity)
-    e = atoms.get_potential_energy()
+
     geometry = _detect_geometry(atoms)
+    e = atoms.get_potential_energy()
     symmetry = _symmetry_number(mol)
 
     spin = (multiplicity - 1) / 2.0
 
-    name = record_name(mol)
     # Project translation and rotation out of the Hessian instead of taking
     # VibrationsData.get_energies()'s raw 3N spectrum and letting
-    # IdealGasThermo guess which entries are vibrations. `atoms` supplies the
-    # masses and positions here and the moments of inertia below, so the
-    # vibrational and rotational partition functions cannot disagree about the
-    # molecule; `vib` supplies only the Hessian matrix, which vib_hessian built
-    # from these same coordinates.
-    projection = project_vibrations(
-        atoms, vib.get_hessian_2d(), geometry, name=name, temperature_k=T
-    )
+    # IdealGasThermo guess which entries are vibrations. Monatomic species have
+    # zero vibrational degrees of freedom (3N - 3 = 0), so skip vib_hessian
+    # entirely rather than requesting a 3x3 Hessian from the adapter.
+    if geometry == "monatomic":
+        projection = project_vibrations(atoms, None, geometry, name=name, temperature_k=T)
+    else:
+        vib = vib_hessian(
+            mol, atoms.calc, adapter, device, positions=coord, multiplicity=multiplicity
+        )
+        projection = project_vibrations(
+            atoms, vib.get_hessian_2d(), geometry, name=name, temperature_k=T
+        )
     # The projection may overrule the geometry (a bent stationary point inside
     # the linearity window), and it reports the answer as TWO geometries
     # because they can differ. `mode_geometry` is what the mode count is
@@ -410,15 +509,11 @@ def do_mol_thermo(
         mol.ClearProp(E_REL_KCAL_PROP)
 
     # Only now, with every thermo property computed and set, overwrite mol's
-    # conformer with the relaxed geometry. Deliberately deferred from the top
-    # of this function: `_thermo_one_record` holds the try block this call
-    # sits inside and returns `mol` itself (not a copy) on every path, and
-    # `calc_thermo`'s loop appends whatever it is handed to out_mols or
-    # mols_failed -- so syncing early would leave a failed record's conformer
-    # holding a partially- or never-converged relaxed geometry with none of
-    # the properties that would justify it, instead of the pristine input
-    # geometry it came in with.
-    set_conformer_positions(mol, coord)
+    # conformer with the relaxed geometry and stamp Stereo_changed=False.
+    # Deliberately deferred from the top of this function so an exception
+    # inside vib_hessian or IdealGasThermo leaves a failed record with its
+    # pristine input geometry.
+    apply_optimized_coords(mol, coord)
 
     return mol
 
@@ -450,29 +545,21 @@ def _load_hessian_model(model_name: str, device) -> ModelAdapter:
     rather than rebuilt (and reloaded from disk) on every call, the way the
     pre-``double`` workaround's ``use_cache=False`` required.
     """
-    # Case-folded, because every other engine-name gate in Auto3D folds case --
-    # ModelFactory.create (name.upper()), resolve_engine_name and
-    # check_engine_supports_molecules all do. Without the fold,
-    # `calc_thermo(path, "ani2x")` and `auto3d thermo -e ani2x` would pass
-    # every one of those gates and then fall through to the branch below,
-    # which returns `.calculator` -- an attribute an ANI2xAdapter does not
-    # have -- so the run would die in the generic "Unexpected Error" panel
-    # at exit 1, after paying for model construction. `auto3d run -e ani2x`
-    # is unaffected: `build_cli_config`/`Auto3DOptions` normalizes the name
-    # before it reaches here. A path is left unfolded: filesystem paths are
-    # case-sensitive on most platforms.
-    if model_name.upper() in ("ANI2XT", "ANI2X") or Path(model_name).exists():
+    # Classify through `preflight.classify_engine` (single source of truth for
+    # engine-name resolution) rather than raw `Path(model_name).exists()`, so a
+    # same-named file in the current working directory (e.g. a file named
+    # `AIMNET`) can never misclassify AIMNet2 as a custom path and pass
+    # `double=True` to it.
+    spec = classify_engine(model_name)
+    if spec.kind != "aimnet":
         # compile_model=False: torch.compile guards on dtype, and nothing in
         # this autograd-Hessian path benefits from it anyway. double=True asks
         # the factory for the fp64 form through the contract rather than
-        # reaching past it to `adapter.model.double()` against a module only
-        # BaseModelAdapter happens to store. The cache key itself carries the
-        # dtype, so the fp32 optimization adapter the SAME calc_thermo call
-        # holds is a different cache entry and is never the one upcast.
+        # reaching past it to `adapter.model.double()`.
         return create_model(model_name, device, compile_model=False, double=True)
     # AIMNET or any aimnet registry alias: ModelFactory resolves the "AIMNET"
-    # legacy alias to the registry default internally (see
-    # ModelFactory.create step 3), so model_name is passed through unchanged.
+    # legacy alias to the registry default internally, so model_name is passed
+    # through unchanged.
     return create_model(model_name, device, compile_model=False)
 
 
@@ -494,7 +581,7 @@ def relax_to_stationary_point(atoms, *, fmax: float, steps: int, name: str) -> b
     Returns:
         True if the optimizer converged within ``steps``.
     """
-    optimizer = BFGS(atoms)
+    optimizer = BFGS(atoms, logfile=None)
     converged = bool(optimizer.run(fmax=fmax, steps=steps))
     if not converged:
         logger.warning(
@@ -512,37 +599,31 @@ def _write_thermo_output(
     outpath: str | Path,
     out_mols: list[Chem.Mol],
     mols_failed: list[Chem.Mol],
+    *,
+    ordered_mols: list[Chem.Mol] | None = None,
 ) -> None:
-    """Write successes and failures to one SDF, both carrying `Thermo_failed`.
+    """Write successes and failures to one SDF atomically, both carrying ``Thermo_failed``.
 
-    This is the filtering contract CHANGELOG.md and the migration guide
-    document: ``if mol.GetProp("Thermo_failed") == "":`` selects a success.
-    An ``out_mols`` record that does not already carry the marker is given the
-    empty-string positive one here (mirroring the negative one already set on
-    every ``mols_failed`` record by its failure path in
-    ``_thermo_one_record``), so a consumer can filter on this single property
-    either way without needing to know which failure modes exist.
+    Staged through :func:`Auto3D.foundation.utils.atomic_io.atomic_write_path`
+    so a failure mid-write cannot leave a truncated or partially written SDF on
+    disk. When ``ordered_mols`` is supplied (as ``calc_thermo`` does), records
+    are written in their original input order rather than grouping failures at
+    the end; direct callers passing only ``out_mols`` and ``mols_failed`` keep
+    the historical concatenation order.
 
-    A marker already present is never overwritten. ``do_mol_thermo`` sets the
-    verdict itself -- ``""`` for a minimum, ``"transition_state"`` for a
-    confirmed first-order saddle point, whose Gibbs energy is not the same
-    quantity as a minimum's -- and blindly stamping ``""`` over every
-    ``out_mols`` record would erase exactly that verdict if a record were ever
-    routed to the wrong list. The guarantee "a transition state cannot read as
-    a success" then holds regardless of routing.
-
-    Every record reaching ``mols_failed`` already has ``Thermo_failed`` set by
-    the failure path that put it there (the stationary-point gate sets
-    ``"not_converged"``; both exception handlers set the exception type
-    name) -- there is no path that appends to ``mols_failed`` without setting
-    it first, so this does not need, and does not apply, a fallback value.
+    A marker already present is never overwritten: ``do_mol_thermo`` sets
+    ``""`` for a minimum and ``"transition_state"`` for a saddle point, while
+    failure paths set ``"not_converged"``, ``"stereo_changed"``,
+    ``"connectivity"``, or an exception class name.
     """
-    with Chem.SDWriter(str(outpath)) as w:
-        for mol in out_mols:
+    records = ordered_mols if ordered_mols is not None else [*out_mols, *mols_failed]
+    with (
+        atomic_write_path(outpath, suffix=".sdf") as tmp_path,
+        Chem.SDWriter(tmp_path) as w,
+    ):
+        for mol in records:
             if not mol.HasProp(THERMO_FAILED_PROP):
                 mol.SetProp(THERMO_FAILED_PROP, "")
-            w.write(mol)
-        for mol in mols_failed:
             w.write(mol)
 
 
@@ -560,59 +641,57 @@ def _thermo_one_record(
     """Relax, Hessian and thermo one record; return the same, mutated ``mol``.
 
     Every return path sets ``THERMO_FAILED_PROP`` first (the stationary-point
-    gate, the T guard and both exception handlers set it; ``do_mol_thermo``
-    sets it to ``""`` for a minimum or ``"transition_state"`` for a confirmed
-    saddle point), so ``calc_thermo``'s loop routes the returned ``mol`` to
-    ``out_mols`` or ``mols_failed`` by reading that single property, exactly
-    as the loop body did before this was pulled out.
+    gate, the T guard, post-relaxation stereo/connectivity validation, and both
+    exception handlers set it; ``do_mol_thermo`` sets it to ``""`` for a
+    minimum or ``"transition_state"`` for a confirmed saddle point), so
+    ``calc_thermo``'s loop routes the returned ``mol`` to ``out_mols`` or
+    ``mols_failed`` by reading that single property.
     """
-    # Routed through mol2atoms (rather than a bare Atoms(species, coord))
-    # so isotope masses are applied consistently with vib_hessian's Atoms
-    # object -- otherwise the optimization and the Hessian/thermo stages
-    # would silently disagree on atomic mass for isotopically labeled input.
-    charge = rdmolops.GetFormalCharge(mol)
-    # Resolved once here and threaded into do_mol_thermo, so a record whose
-    # 'multiplicity' property is defective is reported once rather than twice.
-    multiplicity = resolve_multiplicity(mol)
-    atoms = mol2atoms(mol)
-
-    calculator.set_charge(charge)
-    calculator.set_mult(multiplicity)
-    # atoms.set_calculator() is deprecated since ase 3.22.1; use `.calc`
-    # (Minor 6, same rationale as vib_hessian's call above).
-    atoms.calc = calculator
-
-    if mol_info_func is None:
-        idx = mol.GetProp("_Name").strip()
-        T = STANDARD_TEMPERATURE_K
-    else:
-        idx, T = mol_info_func(mol)
-
-    if not T > 0:
-        # Checked here, before the forward pass and the (up to opt_steps)
-        # relaxation below are spent on a record that do_mol_thermo would
-        # refuse anyway: mol_info_func is caller-supplied, so a
-        # non-positive T is the caller's bug, not something this run
-        # should pay a full relaxation to discover.
-        logger.warning(
-            "%s: mol_info_func returned a non-positive temperature T=%r K; "
-            "no thermochemistry computed (a bad mol_info_func is the "
-            "caller's bug).",
-            idx,
-            T,
-        )
-        mol.SetProp(THERMO_FAILED_PROP, "ConfigurationError")
-        return mol
-
+    idx = record_name(mol)
     try:
+        # Routed through mol2atoms (rather than a bare Atoms(species, coord))
+        # so isotope masses are applied consistently with vib_hessian's Atoms
+        # object -- otherwise the optimization and the Hessian/thermo stages
+        # would silently disagree on atomic mass for isotopically labeled input.
+        charge = rdmolops.GetFormalCharge(mol)
+        # Resolved once here and threaded into do_mol_thermo, so a record whose
+        # 'multiplicity' property is defective is reported once rather than twice.
+        multiplicity = resolve_multiplicity(mol)
+        atoms = mol2atoms(mol)
+
+        calculator.set_charge(charge)
+        calculator.set_mult(multiplicity)
+        # atoms.set_calculator() is deprecated since ase 3.22.1; use `.calc`.
+        atoms.calc = calculator
+
+        if mol_info_func is None:
+            idx = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else idx
+            T = STANDARD_TEMPERATURE_K
+        else:
+            idx, T = mol_info_func(mol)
+
+        if not _is_valid_temperature(T):
+            # Checked here, before the forward pass and the (up to opt_steps)
+            # relaxation below are spent on a record that do_mol_thermo would
+            # refuse anyway: mol_info_func is caller-supplied, so an invalid
+            # T is the caller's bug, not something this run should pay a full
+            # relaxation to discover.
+            logger.warning(
+                "%s: mol_info_func returned an invalid temperature T=%r K; "
+                "no thermochemistry computed (a bad mol_info_func is the "
+                "caller's bug).",
+                idx,
+                T,
+            )
+            mol.SetProp(THERMO_FAILED_PROP, "ConfigurationError")
+            return mol
+
         # The pre-check goes through the ATTACHED CALCULATOR rather than the
         # bare adapter: the calculator carries this record's charge and spin
         # multiplicity (both set above), so the gate is evaluated at the same
-        # spin state as the relaxation and the Hessian -- the bare adapter
-        # would score an open-shell record as a closed shell and could then
-        # skip or demand a relaxation the real forces do not call for. ASE
-        # caches energy and forces together, so BFGS below starts from exactly
-        # these forces instead of recomputing them.
+        # spin state as the relaxation and the Hessian. ASE caches energy and
+        # forces together, so BFGS below starts from exactly these forces
+        # instead of recomputing them.
         fmax = float(np.linalg.norm(atoms.get_forces(), axis=1).max())
 
         # Gate on the documented threshold, not a hardcoded 0.01.
@@ -632,11 +711,13 @@ def _thermo_one_record(
             )
 
         if not converged:
-            # The harmonic approximation needs a stationary point.
-            # Emitting G here would look exactly like a real result.
+            # Synchronize Converged alongside Thermo_failed so downstream
+            # readers never see Converged=True paired with not_converged.
+            set_converged(mol, False)
             mol.SetProp(THERMO_FAILED_PROP, "not_converged")
             return mol
 
+        set_converged(mol, True)
         mol = do_mol_thermo(
             mol,
             atoms,
@@ -646,12 +727,6 @@ def _thermo_one_record(
             low_freq_cutoff_cm=low_freq_cutoff_cm,
             multiplicity=multiplicity,
         )
-        # do_mol_thermo writes the verdict: "" for a minimum, or
-        # "transition_state" for a confirmed saddle point, whose
-        # rigid-rotor/harmonic thermochemistry is not a minimum's and must
-        # not pass the documented success filter. calc_thermo routes on that
-        # single property, the same way the not-converged gate inside
-        # _thermo_one_record (above) does.
         return mol
     except (
         RuntimeError,
@@ -795,15 +870,14 @@ def calc_thermo(
         reports its masses as what they are (standard weights from RDKit's or
         ASE's table, or caller-supplied).
 
-        ``RRHO+quasiharmonic(100cm-1)`` is Truhlar's raising (Ribeiro,
-        Marenich, Cramer and Truhlar, *J. Phys. Chem. B* 2011, 115, 14556):
-        every real mode below the floor is evaluated at the floor in the
-        frequency list handed to the partition function, so the zero-point
-        energy, the vibrational enthalpy and the vibrational entropy all move.
-        It is NOT Grimme's interpolating quasi-RRHO, which ORCA applies by
-        default with the same 100 cm-1 reference frequency, and not an
-        entropy-only cutoff. ``RRHO`` is unscaled harmonic frequencies with no
-        floor.
+        ``RRHO+quasiharmonic(100cm-1)`` is Truhlar's entropy-only raising
+        (Ribeiro, Marenich, Cramer and Truhlar, *J. Phys. Chem. B* 2011, 115,
+        14556): every real mode below the floor is raised to the floor for the
+        vibrational entropy ``S_vib``, while ``ZPE_hartree`` and ``H_hartree``
+        keep the unfloored frequencies (and ``G = H - T*S`` holds to machine
+        precision). It is NOT Grimme's interpolating quasi-RRHO, which ORCA
+        applies by default with the same 100 cm-1 reference frequency. ``RRHO``
+        is unscaled harmonic frequencies with no floor.
 
         sigma=1 biases G low by RT ln sigma (0.41 kcal/mol for water, 1.47 for
         benzene at 298 K). The bias cancels between conformers that share a
@@ -863,11 +937,13 @@ def calc_thermo(
     # iterates; the defective records skip it and go straight to the output,
     # each marked with the reason the prologue classified it under.
     survivors = setup.records
-    out_mols = []
-    mols_failed = []
+    out_mols: list[Chem.Mol] = []
+    mols_failed: list[Chem.Mol] = []
+    skipped_mols: list[Chem.Mol] = []
     for mol, reason in setup.skipped:
         mol.SetProp(THERMO_FAILED_PROP, reason)
         mols_failed.append(mol)
+        skipped_mols.append(mol)
 
     # Surface the symmetry-number caveat once per run (not per molecule) so it is
     # visible without spamming the log.
@@ -889,37 +965,62 @@ def calc_thermo(
     # and the only symptom is a missing warning on the second call.
     _properties._symmetry_default_warned = False
 
-    # Two adapters, deliberately: `hessian_adapter`'s module is fp64 for the
-    # autograd Hessian (see _load_hessian_model), while the fp32 one the
-    # relaxation uses reaches each record wrapped in `calculator` -- which is
-    # also what the fmax pre-check now calls, so the bare adapter
-    # `model_name2model_calculator` returns alongside it has no reader here.
-    hessian_adapter = _load_hessian_model(model_name, device)
-    _opt_adapter, calculator = model_name2model_calculator(model_name, device)
-
-    for mol in tqdm(survivors, disable=should_disable_progress_bars()):
-        mol = _thermo_one_record(
-            mol,
-            hessian_adapter=hessian_adapter,
-            calculator=calculator,
-            device=device,
-            mol_info_func=mol_info_func,
-            opt_tol=opt_tol,
-            opt_steps=opt_steps,
-            low_freq_cutoff_cm=low_freq_cutoff_cm,
-        )
-        # do_mol_thermo writes the verdict: "" for a minimum, or
-        # "transition_state" for a confirmed saddle point, whose
-        # rigid-rotor/harmonic thermochemistry is not a minimum's and must
-        # not pass the documented success filter. Route on that single
-        # property, the same way the stationary-point gate inside
-        # _thermo_one_record does.
-        if mol.GetProp(THERMO_FAILED_PROP):
-            mols_failed.append(mol)
+    ordered_survivors: list[Chem.Mol] = []
+    if survivors:
+        # For ANI2x/ANI2xt/custom models, reuse the already-loaded fp64
+        # `hessian_adapter` for ASE `Calculator` as well: one consistent fp64
+        # PES across relaxation, energy, and autograd Hessian, eliminating
+        # ANI2x fp32 quantization noise and halving model memory footprint.
+        # For AIMNet2 (or a non-adapter test stub), build the calculator via
+        # `model_name2model_calculator`.
+        hessian_adapter = _load_hessian_model(model_name, device)
+        if classify_engine(model_name).kind != "aimnet" and not missing_adapter_members(
+            hessian_adapter
+        ):
+            calculator = Calculator(hessian_adapter, device=device)
         else:
-            out_mols.append(mol)
+            _opt_adapter, calculator = model_name2model_calculator(model_name, device)
+
+        for mol in tqdm(survivors, disable=should_disable_progress_bars()):
+            mol = _thermo_one_record(
+                mol,
+                hessian_adapter=hessian_adapter,
+                calculator=calculator,
+                device=device,
+                mol_info_func=mol_info_func,
+                opt_tol=opt_tol,
+                opt_steps=opt_steps,
+                low_freq_cutoff_cm=low_freq_cutoff_cm,
+            )
+            ordered_survivors.append(mol)
+            if mol.GetProp(THERMO_FAILED_PROP):
+                mols_failed.append(mol)
+            else:
+                out_mols.append(mol)
+
+    if skipped_mols and ordered_survivors:
+        # Interleave processed records and input-skipped records in their
+        # original input file order rather than dumping all failures at the end.
+        surv_iter = iter(ordered_survivors)
+        skip_iter = iter(skipped_mols)
+        ordered_mols: list[Chem.Mol] = []
+        with Chem.SDMolSupplier(path, removeHs=False) as supp:
+            for raw_mol in supp:
+                skip_reason = record_skip_reason(raw_mol)
+                if skip_reason == "unparseable":
+                    continue
+                if skip_reason is None:
+                    ordered_mols.append(next(surv_iter))
+                else:
+                    ordered_mols.append(next(skip_iter))
+        ordered_mols.extend(surv_iter)
+        ordered_mols.extend(skip_iter)
+    elif ordered_survivors:
+        ordered_mols = ordered_survivors
+    else:
+        ordered_mols = skipped_mols
 
     _finalize_thermo_records(out_mols, mols_failed, relative_gibbs)
 
-    _write_thermo_output(outpath, out_mols, mols_failed)
+    _write_thermo_output(outpath, out_mols, mols_failed, ordered_mols=ordered_mols)
     return str(outpath)

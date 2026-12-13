@@ -311,7 +311,7 @@ class Calculator(ase.calculators.calculator.Calculator):
             coordinates, species, self.charge, **spin_kwargs(mults)
         )
         self.results["energy"] = energy.item()
-        self.results["forces"] = forces.squeeze(0).to("cpu").numpy()
+        self.results["forces"] = forces.squeeze(0).detach().cpu().numpy()
 
 
 def mol2aimnet_input(mol: Chem.Mol, device=torch.device("cpu"), *, adapter: ModelAdapter) -> dict:
