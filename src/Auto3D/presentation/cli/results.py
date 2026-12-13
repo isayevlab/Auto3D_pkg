@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -75,7 +76,7 @@ def print_results_summary(results: RunSummary) -> None:
     if results.failed_count > 0:
         stats.add_row("", f"[red]{results.failed_count}[/red] failed")
     stats.add_row("Conformers:", f"{results.total_conformers} generated")
-    stats.add_row("Output:", f"[cyan]{results.output_path}[/cyan]")
+    stats.add_row("Output:", f"[cyan]{escape_markup(results.output_path)}[/cyan]")
     stats.add_row("Time:", format_duration(results.elapsed_seconds))
 
     border_style = "green" if results.failed_count == 0 else "yellow"
@@ -104,7 +105,7 @@ def print_failures(failures: list[FailedMolecule], verbose: bool = False) -> Non
         table.add_column("Error")
 
         for f in failures[:20]:
-            table.add_row(f.name, f"[dim]{f.error}[/dim]")
+            table.add_row(escape_markup(f.name), f"[dim]{escape_markup(f.error)}[/dim]")
 
         if len(failures) > 20:
             table.add_row("...", f"[dim]+{len(failures) - 20} more[/dim]")

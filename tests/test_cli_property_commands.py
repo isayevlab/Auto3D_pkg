@@ -409,12 +409,14 @@ def test_models_test_success(monkeypatch):
     # AdapterModuleMixin supplies the ModelAdapter members this stub does not
     # care about; `models test` asks the adapter for the species convention now
     # instead of resolving it from the engine name separately (audit C4).
+    import Auto3D.presentation.cli.commands.models as models_cmd
     from tests.helpers_adapter import AdapterModuleMixin
 
     class _StubAdapter(AdapterModuleMixin):
         def forward(self, coords, species, charges):
             return torch.zeros(1), torch.zeros(1, 5, 3)
 
+    monkeypatch.setattr(models_cmd, "preflight_model", lambda *a, **k: None)
     monkeypatch.setattr(
         Auto3D.engines.model_factory, "get_device", lambda *a, **k: torch.device("cpu")
     )
@@ -451,12 +453,14 @@ def test_models_test_non_finite_exit_code(monkeypatch):
     # AdapterModuleMixin supplies the ModelAdapter members this stub does not
     # care about; `models test` asks the adapter for the species convention now
     # instead of resolving it from the engine name separately (audit C4).
+    import Auto3D.presentation.cli.commands.models as models_cmd
     from tests.helpers_adapter import AdapterModuleMixin
 
     class _NanAdapter(AdapterModuleMixin):
         def forward(self, coords, species, charges):
             return torch.tensor([float("nan")]), torch.zeros(1, 5, 3)
 
+    monkeypatch.setattr(models_cmd, "preflight_model", lambda *a, **k: None)
     monkeypatch.setattr(
         Auto3D.engines.model_factory, "get_device", lambda *a, **k: torch.device("cpu")
     )
@@ -490,12 +494,14 @@ def test_models_test_no_gpu_still_works_without_cuda(monkeypatch):
     # AdapterModuleMixin supplies the ModelAdapter members this stub does not
     # care about; `models test` asks the adapter for the species convention now
     # instead of resolving it from the engine name separately (audit C4).
+    import Auto3D.presentation.cli.commands.models as models_cmd
     from tests.helpers_adapter import AdapterModuleMixin
 
     class _StubAdapter(AdapterModuleMixin):
         def forward(self, coords, species, charges):
             return torch.zeros(1), torch.zeros(1, 5, 3)
 
+    monkeypatch.setattr(models_cmd, "preflight_model", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(
         Auto3D.engines.model_factory, "get_device", lambda *a, **k: torch.device("cpu")
@@ -514,12 +520,14 @@ def test_models_test_gpu_works_when_cuda_present(monkeypatch):
     # AdapterModuleMixin supplies the ModelAdapter members this stub does not
     # care about; `models test` asks the adapter for the species convention now
     # instead of resolving it from the engine name separately (audit C4).
+    import Auto3D.presentation.cli.commands.models as models_cmd
     from tests.helpers_adapter import AdapterModuleMixin
 
     class _StubAdapter(AdapterModuleMixin):
         def forward(self, coords, species, charges):
             return torch.zeros(1), torch.zeros(1, 5, 3)
 
+    monkeypatch.setattr(models_cmd, "preflight_model", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         Auto3D.engines.model_factory, "get_device", lambda *a, **k: torch.device("cpu")
@@ -531,9 +539,10 @@ def test_models_test_gpu_works_when_cuda_present(monkeypatch):
     assert res.exit_code == 0, res.output
 
 
-def test_run_interactive_forwards_progress_callback(smi):
-    """Interactive `auto3d run` supplies a live-progress callback to main()."""
+def test_run_interactive_forwards_progress_callback(smi, monkeypatch):
+    """Interactive TTY `auto3d run` supplies a live-progress callback to main()."""
     from Auto3D.foundation.results import WorkflowResult
+    from Auto3D.presentation.cli.console import error_console
 
     captured = {}
 
@@ -545,10 +554,29 @@ def test_run_interactive_forwards_progress_callback(smi):
             )
         return WorkflowResult("nonexistent_out.sdf")
 
+    monkeypatch.setattr(error_console, "_force_terminal", True)
     with patch.object(Auto3D.entry.auto3D, "main", side_effect=fake_main):
         res = runner.invoke(app, ["run", str(smi), "--k", "1", "--no-gpu"])
     assert res.exit_code == 0, res.output
     assert callable(captured["cb"])
+
+
+def test_run_non_tty_passes_no_progress_callback(smi, monkeypatch):
+    """Non-TTY `auto3d run` (e.g. HPC batch jobs) omits Live and progress_callback."""
+    from Auto3D.foundation.results import WorkflowResult
+    from Auto3D.presentation.cli.console import error_console
+
+    captured = {}
+
+    def fake_main(options, progress_callback=None):
+        captured["cb"] = progress_callback
+        return WorkflowResult("nonexistent_out.sdf")
+
+    monkeypatch.setattr(error_console, "_force_terminal", False)
+    with patch.object(Auto3D.entry.auto3D, "main", side_effect=fake_main):
+        res = runner.invoke(app, ["run", str(smi), "--k", "1", "--no-gpu"])
+    assert res.exit_code == 0, res.output
+    assert captured["cb"] is None
 
 
 def test_run_quiet_passes_no_progress_callback(smi):

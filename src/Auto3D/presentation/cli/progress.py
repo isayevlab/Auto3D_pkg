@@ -60,11 +60,17 @@ class OptimizationDisplay:
         """
         if not jobs:
             return
-        self.total = sum(j.get("total", 0) for j in jobs.values())
-        self.converged = sum(j.get("converged", 0) for j in jobs.values())
-        self.dropped = sum(j.get("dropped", 0) for j in jobs.values())
-        self.active = sum(j.get("active", 0) for j in jobs.values())
-        self.step = max((j.get("step", 0) for j in jobs.values()), default=0)
+        # When any chunk still has active structures, aggregate only the
+        # in-flight chunks so an already-finished chunk's high step count
+        # cannot pin `step` for subsequent chunks. When every reported chunk
+        # has finished (active == 0), display those final counts as-is.
+        active_jobs = [j for j in jobs.values() if j.get("active", 0) > 0]
+        in_flight = active_jobs if active_jobs else list(jobs.values())
+        self.total = sum(j.get("total", 0) for j in in_flight)
+        self.converged = sum(j.get("converged", 0) for j in in_flight)
+        self.dropped = sum(j.get("dropped", 0) for j in in_flight)
+        self.active = sum(j.get("active", 0) for j in in_flight)
+        self.step = max((j.get("step", 0) for j in in_flight), default=0)
 
     def as_batch_counts(self) -> dict[str, int]:
         """Return the current counts as a plain dict (for the interrupt report)."""

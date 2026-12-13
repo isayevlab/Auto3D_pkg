@@ -130,7 +130,7 @@ By default, Auto3D enumerates stereoisomers for unspecified stereocenters:
    auto3d run molecules.smi --k=1 --gpu
 
    # Disable stereoisomer enumeration (keep input stereochemistry)
-   auto3d run molecules.smi --k=1 --no-enumerate-isomer --gpu
+   auto3d run molecules.smi --k=1 --no-enumerate-isomers --gpu
 
    # Enable tautomer enumeration
    auto3d run molecules.smi --k=1 --enumerate-tautomer --gpu
@@ -144,7 +144,7 @@ With ``enumerate_isomers`` on (the default), this enumeration covers unspecified
 of stereo element, so ``CC=CC`` (e.g. ``/`` or ``\`` left out of the SMILES)
 produces and labels both the *E* and *Z* conformer groups, not one.
 
-The unenumerated behavior applies only with ``--no-enumerate-isomer``, or when
+The unenumerated behavior applies only with ``--no-enumerate-isomers``, or when
 a double bond reaches the embedder still unspecified despite enumeration being
 on (e.g. a tautomer-enumeration product whose double bond was never
 re-checked): the conformer generator then samples a geometry for it, and which
@@ -292,7 +292,7 @@ CLI Quick Reference
    auto3d run input.smi --k=1 --engine=ANI2xt    # Ultra-fast
 
    # Isomer/tautomer control
-   auto3d run input.smi --k=1 --no-enumerate-isomer
+   auto3d run input.smi --k=1 --no-enumerate-isomers
    auto3d run input.smi --k=1 --enumerate-tautomer
 
    # Configuration files
@@ -666,8 +666,10 @@ A ``calc_thermo`` output carries more, and two of them are relative:
   half the sum of *hcν* over the modes ``Thermo_vib_modes`` counts, in
   Hartree. It is already inside *H* and *G*; do not add it again.
   ``E_tot(Hartree)`` plus ``ZPE_hartree`` is the sum of electronic and
-  zero-point energies other programs report. It comes from the corrected
-  frequency list, so the quasi-harmonic floor raises it by design.
+  zero-point energies other programs report. Both ``ZPE_hartree`` and the
+  vibrational enthalpy ``H_vib`` are evaluated from the **unfloored** real
+  vibrational frequencies (the quasi-harmonic cutoff applies to vibrational
+  entropy only).
 - **E_tot** / **E_tot(Hartree)** and **E_rel(kcal/mol)**: recomputed for the
   relaxed geometry, since ``calc_thermo`` relaxes to a tighter threshold than
   conformer generation uses
@@ -682,13 +684,13 @@ A ``calc_thermo`` output carries more, and two of them are relative:
 - **Thermo_convention**: the prescription that produced *G*, as one string --
   the vibrational treatment, the standard state, and the mass convention, e.g.
   ``"RRHO+quasiharmonic(100cm-1); 1 atm; most-abundant-isotope masses"``.
-  ``RRHO+quasiharmonic(100cm-1)`` is Truhlar's raising (Ribeiro, Marenich,
-  Cramer and Truhlar, *J. Phys. Chem. B* **2011**, *115*, 14556): every real
-  mode below 100 cm-1 is evaluated at 100 cm-1 in the frequency list handed to
-  the partition function, so the zero-point energy, the vibrational enthalpy and
-  the vibrational entropy all move, not the entropy alone.
-  It is *not* Grimme's interpolating quasi-RRHO, which ORCA applies by default
-  with the same 100 cm-1 reference frequency, and not an entropy-only cutoff.
+  ``RRHO+quasiharmonic(100cm-1)`` is Truhlar's entropy-only raising (Ribeiro,
+  Marenich, Cramer and Truhlar, *J. Phys. Chem. B* **2011**, *115*, 14556):
+  every real mode below 100 cm-1 is evaluated at 100 cm-1 when computing the
+  vibrational entropy, while ``ZPE_hartree`` and the vibrational enthalpy
+  ``H_vib`` use the **unfloored** real modes (leaving *H* unchanged by the
+  cutoff). It is *not* Grimme's interpolating quasi-RRHO, which ORCA applies by
+  default with the same 100 cm-1 reference frequency.
   ``RRHO`` (with ``low_freq_cutoff_cm=0.0``) is unscaled harmonic frequencies
   and no floor. ``most-abundant-isotope masses`` is Gaussian's default; ORCA's
   default is standard atomic weights unless ``!Mass2016`` is set. A record whose
@@ -723,15 +725,21 @@ A ``calc_thermo`` output carries more, and two of them are relative:
   below ``h^2 / (8 pi^3 k T)``, 0.026 amu A^2 at 298 K), so the phantom mode is
   dropped but the linear rotor is kept. A warning names the molecule in both
   cases.
-- **multiplicity**: 2S+1, the spin multiplicity used for the electronic
-  entropy ``R ln(2S+1)``. The per-mol ``multiplicity`` property is used when
-  the input carries a valid one (>= 1, at most ``n_electrons + 1``, and of
-  the parity the electron count requires); otherwise it is derived as
-  unpaired electrons + 1 from the record's radical-electron count. Either
-  way the value is used for the thermochemistry only and is not written back
-  onto the record: it affects *S* and *G* through ``R ln(2S+1)``, never *H*
-  and never the NNP energy, and the derived form is recomputable from the
-  record's own atom block (the molfile radical flags).
+- **multiplicity**: 2S+1, the spin multiplicity resolved per record. The per-mol
+  ``multiplicity`` SD property is used when the input carries a valid one
+  (>= 1, at most ``n_electrons + 1``, and of the parity the electron count
+  requires); otherwise it is derived as unpaired electrons + 1 from the
+  record's radical-electron count. For **closed-shell** models (``AIMNET`` /
+  ``aimnet2``, ``aimnet2-2025``, ``aimnet2-pd``, ``ANI2x``, ``ANI2xt``), the
+  NNP potential is spin-agnostic and multiplicity enters only the electronic
+  entropy term ``R ln(2S+1)`` in thermochemistry (affecting *S* and *G*, never
+  *H* or the NNP energy). For the **open-shell** model ``aimnet2-nse``, Auto3D
+  forwards each record's resolved spin multiplicity to the NNP across
+  optimization, single-point energy (``calc_spe``), and thermochemistry
+  (``calc_thermo``), so multiplicity directly enters the NNP energy, forces,
+  Hessian, *H*, *S*, and *G*. The property is not written back onto the output
+  record; the derived value is recomputable from the record's atom block
+  (molfile radical flags).
 
 ``Thermo_convention``, ``Thermo_standard_state``, ``Symmetry_number`` and
 ``Thermo_linearity`` are written by the thermochemistry step itself, so a

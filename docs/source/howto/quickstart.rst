@@ -75,7 +75,7 @@ View in Python:
 
    from rdkit import Chem
 
-   mols = list(Chem.SDMolSupplier("molecules_out.sdf"))
+   mols = list(Chem.SDMolSupplier("molecules_out.sdf", removeHs=False))
    for mol in mols:
        name = mol.GetProp("_Name")
        energy = float(mol.GetProp("E_tot"))
@@ -236,8 +236,8 @@ Reduce batch size or use CPU:
    # Use CPU
    auto3d run molecules.smi --k=1 --no-gpu
 
-   # Or reduce batch size in Python
-   config = Auto3DOptions(path="molecules.smi", k=1, batchsize_atoms=512)
+   # Or reduce batch size in Python (per GB, clamped at 16,384; pair with memory on large GPUs)
+   config = Auto3DOptions(path="molecules.smi", k=1, memory=8, batchsize_atoms=512)
 
 Slow processing
 ~~~~~~~~~~~~~~~

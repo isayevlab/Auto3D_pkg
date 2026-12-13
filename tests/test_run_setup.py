@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import pytest
 
+from Auto3D.engines.models.preflight import EngineSpec
 from Auto3D.foundation.utils.sdf_io import classify_records
 from tests.helpers_records import write_mixed_sdf
 
 #: The documented order. `prepare_single_file_run` runs exactly these, exactly
 #: once each, in exactly this sequence.
-NINE = [
-    "resolve_engine_name",
+TEN = [
+    "classify_engine",
     "check_gpu_requested",
     "check_output_not_input",
     "configure_torch",
@@ -33,13 +34,18 @@ NINE = [
     "check_output_overwrite",
     "classify_records",
     "check_engine_supports_molecules",
+    "preflight_model",
     "get_device",
 ]
 
-#: What the recorders below return for the three steps whose return value the
+#: What the recorders below return for the steps whose return value the
 #: prologue actually consumes. Sentinels rather than plausible values, so a
 #: result the prologue derived some other way cannot pass for this one.
-_RETURNS = {"default_output_path": "derived.sdf", "get_device": "cpu-sentinel"}
+_RETURNS = {
+    "classify_engine": EngineSpec("aimnet", "aimnet2_wb97m_d3_ens"),
+    "default_output_path": "derived.sdf",
+    "get_device": "cpu-sentinel",
+}
 
 
 def _classified(tmp_path):
@@ -61,7 +67,7 @@ def _record_calls(monkeypatch, module, calls, *, records):
     replaced -- it is a value, and constructing the real one is part of what
     ``configure_torch`` is handed.
     """
-    for name in NINE:
+    for name in TEN:
 
         def fake(*args, _name=name, **kwargs):
             calls.append(_name)
@@ -70,7 +76,7 @@ def _record_calls(monkeypatch, module, calls, *, records):
         monkeypatch.setattr(module, name, fake)
 
 
-def test_the_nine_steps_run_in_the_documented_order(monkeypatch, tmp_path):
+def test_the_ten_steps_run_in_the_documented_order(monkeypatch, tmp_path):
     import Auto3D.entry._run_setup as rs
 
     calls: list[str] = []
@@ -88,7 +94,7 @@ def test_the_nine_steps_run_in_the_documented_order(monkeypatch, tmp_path):
         tag="E",
     )
 
-    assert calls == NINE
+    assert calls == TEN
     assert setup.out_path == "derived.sdf"
     assert setup.device == "cpu-sentinel"
     # The partition is forwarded, not re-derived: identity on the record lists
@@ -121,7 +127,7 @@ def test_an_explicit_out_path_skips_the_derived_name(monkeypatch, tmp_path):
         tag="E",
     )
 
-    assert calls == [name for name in NINE if name != "default_output_path"]
+    assert calls == [name for name in TEN if name != "default_output_path"]
     assert setup.out_path == "x.sdf"
 
 

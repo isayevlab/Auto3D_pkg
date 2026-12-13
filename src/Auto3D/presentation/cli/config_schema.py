@@ -176,6 +176,12 @@ def load_yaml_config(yaml_path: Path, *, resolve_engine: bool = True) -> Auto3DO
             f"{yaml_path} must contain a YAML mapping of option names to "
             f"values, but its top level is a {type(data).__name__}."
         )
+    if not all(isinstance(k, str) for k in data):
+        non_str_keys = [repr(k) for k in data if not isinstance(k, str)]
+        raise ConfigurationError(
+            f"{yaml_path} contains non-string config key(s): {', '.join(non_str_keys)}. "
+            "All option names must be strings."
+        )
 
     # Convert 'None' strings to actual None
     for key, val in list(data.items()):

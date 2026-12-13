@@ -21,8 +21,8 @@ CLI Usage
    # Use specific GPUs on shared systems
    auto3d run large_dataset.smi --k=1 --gpu --gpu-idx="2,3"
 
-   # Use CUDA_VISIBLE_DEVICES environment variable
-   CUDA_VISIBLE_DEVICES=0,1,2,3 auto3d run large_dataset.smi --k=1 --gpu
+   # Use CUDA_VISIBLE_DEVICES to restrict visible devices, plus --gpu-idx to use all of them
+   CUDA_VISIBLE_DEVICES=0,1,2,3 auto3d run large_dataset.smi --k=1 --gpu --gpu-idx="0,1,2,3"
 
 Python API
 ~~~~~~~~~~
@@ -48,7 +48,7 @@ Quick Settings Reference
 
 .. code:: console
 
-   # Fast screening (fastest, good enough for ranking)
+   # Single-model ANI over 7 elements (neutral organics)
    auto3d run input.smi --k=1 --engine=ANI2xt --gpu
 
    # Balanced (default)
@@ -75,7 +75,7 @@ Auto3D provides presets for common use cases:
 TF32 Acceleration
 ~~~~~~~~~~~~~~~~~
 
-Enable TensorFloat-32 for ~1.5x faster computation on Ampere+ GPUs (RTX 30xx, A100, H100):
+Enable TensorFloat-32 (TF32) matrix multiplication on Ampere+ GPUs (RTX 30xx, A100, H100):
 
 .. code:: console
 
@@ -95,13 +95,13 @@ Python API:
        path="input.smi",
        k=1,
        use_gpu=True,
-       allow_tf32=True,  # ~1.5x faster matrix operations
+       allow_tf32=True,  # Enable TF32 matmul on Ampere+ GPUs
    )
 
 .. note::
-   TF32 reduces precision slightly (19 mantissa bits vs 23 for FP32).
-   This is acceptable for conformer generation but may affect very tight
-   energy comparisons.
+   TF32 reduces precision slightly (10 mantissa bits (19 total bits) vs 23
+   mantissa bits for FP32). This is acceptable for conformer generation but
+   may affect very tight energy comparisons.
 
 torch.compile() Optimization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -207,40 +207,52 @@ applies unchanged, and the flag stays off by default.
 Batch Size Tuning
 ~~~~~~~~~~~~~~~~~
 
-Adjust batch size based on GPU memory:
+In ``main()`` and ``auto3d run``, ``batchsize_atoms`` is a **per-GB multiplier**:
+Auto3D multiplies it by ``memory`` (or auto-detected free GPU VRAM / available
+RAM) and clamps the scaled product at **16,384 atoms**
+(``_MAX_SCALED_BATCHSIZE_ATOMS``). With the default ``batchsize_atoms=1024``,
+any GPU with 16 GB or more of free memory already hits the 16,384-atom cap.
+Raise ``batchsize_atoms`` only on cards with less than 16 GB free memory if you
+have headroom, or lower it (and/or lower ``memory``) to reduce peak VRAM on
+smaller GPUs or very large molecules. (Note: ``opt_geometry`` takes
+``batchsize_atoms`` as an absolute atom count without memory scaling.)
 
 .. code:: console
 
-   # Create config with tuned batch size
+   # Create config with reduced batch size for memory-constrained GPUs
    cat > gpu_tuning.yaml << EOF
-   batchsize_atoms: 2048   # For 24GB+ GPUs
-   # batchsize_atoms: 512  # For 8GB GPUs
+   batchsize_atoms: 512    # 512 atoms/GB (clamped at 16,384 total atoms)
    use_gpu: true
    EOF
 
    auto3d run input.smi --k=1 -c gpu_tuning.yaml
 
-**Recommended batch sizes:**
+**Batch size scaling (with the 16,384-atom cap):**
 
 .. list-table::
-   :widths: 40 30 30
+   :widths: 35 20 20 25
    :header-rows: 1
 
    * - GPU
-     - Memory
-     - batchsize_atoms
+     - Free VRAM
+     - ``batchsize_atoms``
+     - Effective batch (atoms)
    * - RTX 3070, RTX 4070
      - 8 GB
-     - 512
+     - 512–1024
+     - 4,096–8,192
    * - RTX 3080, V100
      - 16 GB
      - 1024 (default)
+     - 16,384 (cap)
    * - RTX 3090, A5000, RTX 4090
      - 24 GB
-     - 1536
+     - 1024 (default)
+     - 16,384 (cap)
    * - A100, H100
-     - 40-80 GB
-     - 2048
+     - 40–80 GB
+     - 1024 (default)
+     - 16,384 (cap)
 
 Python API:
 
@@ -249,7 +261,7 @@ Python API:
    config = Auto3DOptions(
        path="input.smi",
        k=1,
-       batchsize_atoms=2048,  # Adjust for your GPU
+       batchsize_atoms=512,  # Lower per-GB budget if hitting OOM (cap: 16,384)
    )
 
 Large Dataset Memory Management
@@ -687,7 +699,7 @@ If optimization is slower than expected:
 
 .. code:: console
 
-   # 1. Use fastest model
+   # 1. Try a single-model engine (AIMNET or ANI2xt for neutral organics)
    auto3d run input.smi --k=1 --engine=ANI2xt --gpu
 
    # 2. Use quick preset

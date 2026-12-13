@@ -97,6 +97,7 @@ def _run_legacy_yaml(yaml_path: str) -> None:
     job_hint: str | None = None
     try:
         from Auto3D.entry.auto3D import main
+        from Auto3D.foundation.config import require_selector
         from Auto3D.foundation.exceptions import InputValidationError
         from Auto3D.foundation.utils.logging_config import configure_logging
         from Auto3D.presentation.cli.commands.run import _exit_if_incomplete
@@ -132,6 +133,11 @@ def _run_legacy_yaml(yaml_path: str) -> None:
         # ConfigurationError naming the missing key, and announcing a run that
         # cannot start would be worse than not announcing it.
         options = require_input_path(config)
+
+        # Also before the banner: require a conformer selector (k or window)
+        # up front so a config missing both raises ConfigurationError instead
+        # of printing `Output: window=None` first.
+        require_selector(config.k, config.window)
 
         # Same three expressions `cli/commands/run.py` uses, on the same
         # validated object. The old `output_info` had a third branch --

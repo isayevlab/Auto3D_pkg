@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
+from rich.markup import escape as escape_markup
 from typer.core import TyperCommand
 
 import Auto3D
@@ -233,7 +234,7 @@ RunParallelEmbeddingFlag = Annotated[
 def version_callback(value: bool) -> None:
     """Print version and exit."""
     if value:
-        console.print(f"Auto3D version {Auto3D.__version__}")
+        console.print(f"Auto3D version {escape_markup(str(Auto3D.__version__))}")
         raise typer.Exit()
 
 
@@ -432,12 +433,23 @@ def config_validate(
             help="Config file to validate.",
         ),
     ],
+    partial: Annotated[
+        bool,
+        typer.Option(
+            "--partial",
+            "--template",
+            help=(
+                "Validate a partial/template YAML (settings-only; allows omitting "
+                "k/window and skips resolving an unspecified default engine)."
+            ),
+        ),
+    ] = False,
     verbose: VerboseOption = 0,
 ) -> None:
     """Validate a configuration file without running."""
     from Auto3D.presentation.cli.commands.config import execute_config_validate
 
-    execute_config_validate(config_file=config_file, verbose=verbose)
+    execute_config_validate(config_file=config_file, partial=partial, verbose=verbose)
 
 
 @models_app.command("list")
@@ -564,17 +576,17 @@ def optimize(
     gpu_idx: GpuIdxOption = 0,
     output: OutputOption = None,
     opt_tol: Annotated[
-        float, typer.Option("--opt-tol", help="Max-force convergence (eV/A).")
+        float, typer.Option("--opt-tol", help="Max-force convergence in eV/A (must be > 0).")
     ] = DEFAULT_CONVERGENCE_THRESHOLD,
     opt_steps: Annotated[
-        int, typer.Option("--opt-steps", help="Max optimization steps.")
+        int, typer.Option("--opt-steps", help="Max optimization steps (must be >= 1).")
     ] = DEFAULT_OPT_STEPS,
     patience: Annotated[
         int | None,
         typer.Option("--patience", help="Drop a conformer after this many non-improving steps."),
     ] = None,
     batchsize_atoms: Annotated[
-        int, typer.Option("--batchsize-atoms", help="Atoms per optimization batch.")
+        int, typer.Option("--batchsize-atoms", help="Atoms per optimization batch (must be >= 1).")
     ] = DEFAULT_BATCHSIZE_ATOMS,
     tf32: Tf32Flag = False,
     json_output: JsonFlag = False,
@@ -609,13 +621,14 @@ def thermo(
     gpu_idx: GpuIdxOption = 0,
     output: OutputOption = None,
     temperature: Annotated[
-        float, typer.Option("--temperature", "-T", help="Temperature in Kelvin.")
+        float, typer.Option("--temperature", "-T", help="Temperature in Kelvin (must be > 0).")
     ] = STANDARD_TEMPERATURE_K,
     opt_tol: Annotated[
-        float, typer.Option("--opt-tol", help="Pre-optimization max-force convergence (eV/A).")
+        float,
+        typer.Option("--opt-tol", help="Pre-optimization max-force convergence in eV/A (> 0)."),
     ] = DEFAULT_THERMO_CONVERGENCE_THRESHOLD,
     opt_steps: Annotated[
-        int, typer.Option("--opt-steps", help="Max pre-optimization steps.")
+        int, typer.Option("--opt-steps", help="Max pre-optimization steps (>= 1).")
     ] = DEFAULT_OPT_STEPS,
     low_freq_cutoff: Annotated[
         float,
@@ -623,10 +636,10 @@ def thermo(
             "--low-freq-cutoff",
             min=0.0,
             help=(
-                "Quasi-harmonic floor (cm^-1): every real vibrational mode below "
-                "this is evaluated at the cutoff instead, in the zero-point and "
-                "enthalpy sums as well as the entropy (Truhlar raising, not "
-                "Grimme's quasi-RRHO); pass 0 for plain RRHO."
+                "Quasi-harmonic entropy floor (cm^-1): every real vibrational mode below "
+                "this is evaluated at the cutoff for vibrational entropy (Truhlar raising), "
+                "while ZPE_hartree and vibrational enthalpy use the unfloored modes; "
+                "pass 0 for plain RRHO."
             ),
         ),
     ] = LOW_FREQUENCY_CUTOFF_CM,

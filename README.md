@@ -162,7 +162,7 @@ Time your own workload before choosing.
 | `use_gpu` | `True` | GPU acceleration; missing CUDA device is fatal, not a fallback |
 | `gpu_idx` | `0` | CUDA index, or a list for multi-GPU |
 | `enumerate_tautomer` | `False` | Enumerate tautomers |
-| `enumerate_isomer` | `True` | Enumerate stereoisomers |
+| `enumerate_isomers` | `True` | Enumerate stereoisomers |
 | `threshold` | `0.3` | RMSD threshold for duplicate removal, Å |
 | `opt_steps` | `2000` | Maximum optimization steps |
 | `convergence_threshold` | `0.01` | Force convergence threshold, eV/Å |

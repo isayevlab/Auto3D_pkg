@@ -581,8 +581,9 @@ number. A nonlinear molecule has exactly ``3N-6`` vibrational degrees of
 freedom; deleting an artifact gives a species that has one a ``3N-7``-mode
 partition function and a species that has none a ``3N-6``-mode one, and those
 two free energies are not the same thermodynamic quantity. 3.0 substitutes
-``|nu|`` for every sub-cutoff imaginary mode -- the Gaussian/ORCA convention
--- and keeps it. A mode at or above the cutoff is a reaction coordinate;
+``|nu|`` for every sub-cutoff imaginary mode -- following GoodVibes
+``--invert`` and xtb (Gaussian and ORCA instead exclude imaginary modes) --
+and keeps it. A mode at or above the cutoff is a reaction coordinate;
 Auto3D removes it itself and passes ``3N-7`` deliberately, rather than leaving
 the count to ``ignore_imag_modes``.
 

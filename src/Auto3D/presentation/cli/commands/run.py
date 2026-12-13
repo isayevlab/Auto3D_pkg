@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 import warnings
 from pathlib import Path
@@ -279,9 +280,19 @@ def execute_run(
 
             from Auto3D.entry.auto3D import main
 
-            if not quiet and not json_output:
-                # Interactive: render a live optimization panel (converged/active/
-                # dropped/step) fed by per-step events from the optimizer workers.
+            show_live = (
+                not quiet
+                and not json_output
+                and error_console.is_terminal
+                and os.environ.get("AUTO3D_PROGRESS", "").strip().lower() != "off"
+            )
+            if show_live:
+                # Interactive TTY: render a live optimization panel (converged/
+                # active/dropped/step) fed by per-step events from the optimizer
+                # workers. Gated on `error_console.is_terminal` (and
+                # `AUTO3D_PROGRESS != "off"`) so non-TTY HPC batch jobs and
+                # redirected stderr logs avoid spawning a progress manager or
+                # spamming panel redraws.
                 from rich.live import Live
 
                 from Auto3D.presentation.cli.progress import OptimizationDisplay
@@ -304,13 +315,23 @@ def execute_run(
                 ) as live:
 
                     def progress_cb(event: ProgressEvent) -> None:
-                        jobs[event.get("job", 0)] = event
+                        job_id = event.get("job", 0)
+                        # Evict previously finished chunks once another chunk
+                        # reports so `jobs` tracks only in-flight work and
+                        # finished chunks never pin `step`.
+                        for finished_id in [
+                            jid
+                            for jid, ev in jobs.items()
+                            if ev.get("active", 0) == 0 and jid != job_id
+                        ]:
+                            del jobs[finished_id]
+                        jobs[job_id] = event
                         display.update_from_jobs(jobs)
                         live.update(display.make_panel())
 
                     output_path = main(auto3d_options, progress_callback=progress_cb)
             else:
-                # Quiet / JSON: no live display, keep stdout clean for piping.
+                # Quiet / JSON / non-TTY: no live display, keep streams clean.
                 output_path = main(auto3d_options)
 
             elapsed = time.time() - start_time
@@ -388,6 +409,7 @@ def execute_run(
                 job_hint=job_hint,
                 batch=display.as_batch_counts() if display is not None else None,
                 elapsed_seconds=time.time() - start_time,
+                json_output=json_output,
             )
         except Exception as e:
             # A single clause, not one for Auto3DError and an identical one
