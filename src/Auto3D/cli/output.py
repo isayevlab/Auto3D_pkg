@@ -1,22 +1,20 @@
-"""Stream containment, stdout reservation, JSON emission, and Rich display helpers."""
+"""Stream containment, stdout reservation, strict JSON emission, and dynamic Rich consoles."""
 
 from __future__ import annotations
 
 import contextlib
 import io
 import json
+import os
 import sys
 from collections.abc import Iterator
-from typing import IO, TYPE_CHECKING, Any, TextIO
+from typing import IO, Any, Final, TextIO
 
-from rich.console import Console
+from rich.console import Console, ConsoleDimensions
 from rich.markup import escape as escape_markup
-from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
 
-if TYPE_CHECKING:
-    from Auto3D.io.results import ConformerResult
+DEFAULT_NON_TTY_WIDTH: Final[int] = 200
 
 _real_stdout: IO[str] | None = None
 
@@ -45,22 +43,49 @@ def reserve_stdout() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def suppress_foreign_stdout(enabled: bool = True) -> Iterator[None]:
-    """Capture third-party stdout writes under ``--quiet`` and flush them to stderr on failure."""
-    if not enabled:
+def restore_stdout() -> Iterator[None]:
+    """Temporarily restore real ``sys.stdout`` (used when launching an interactive TUI)."""
+    if _real_stdout is None:
         yield
         return
+    with contextlib.redirect_stdout(_real_stdout):
+        yield
 
-    captured = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(captured):
+
+@contextlib.contextmanager
+def suppress_foreign_stdout(
+    enabled: bool | None = None,
+    *,
+    quiet: bool = False,
+    json_output: bool = False,
+) -> Iterator[None]:
+    """Contain third-party ``sys.stdout`` writes cleanly across quiet and JSON runs.
+
+    - Under ``quiet`` (or legacy ``enabled=True``): buffer foreign stdout and flush to
+      stderr only if an exception escapes.
+    - Under ``json_output`` without ``quiet``: ensure ``reserve_stdout()`` is active so
+      foreign prints go to stderr rather than corrupting stdout JSON.
+    """
+    should_suppress = enabled if enabled is not None else quiet
+    if should_suppress:
+        captured = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(captured):
+                yield
+        except BaseException:
+            held = captured.getvalue()
+            if held:
+                sys.stderr.write(held)
+                sys.stderr.flush()
+            raise
+        return
+
+    if json_output:
+        with reserve_stdout():
             yield
-    except BaseException:
-        held = captured.getvalue()
-        if held:
-            sys.stderr.write(held)
-            sys.stderr.flush()
-        raise
+        return
+
+    yield
 
 
 class _DocumentStream(io.TextIOBase, TextIO):
@@ -86,33 +111,81 @@ class _DocumentStream(io.TextIOBase, TextIO):
         """No-op: this wrapper does not own the underlying stdout stream."""
 
 
+class DynamicConsole(Console):
+    """Rich Console that resolves terminal mode, NO_COLOR/FORCE_COLOR, and non-TTY width live."""
+
+    def __init__(
+        self,
+        *,
+        stderr: bool = False,
+        non_tty_width: int = DEFAULT_NON_TTY_WIDTH,
+        width: int | None = None,
+    ) -> None:
+        self._non_tty_width = non_tty_width
+        super().__init__(
+            file=None if stderr else _DocumentStream(),
+            stderr=stderr,
+            force_terminal=None,
+            width=width,
+            highlight=True,
+            emoji=False,
+        )
+
+    def _sync_color_env(self) -> None:
+        no_color = self._environ.get("NO_COLOR", "") != ""
+        self.no_color = no_color
+        self._color_system = None if no_color else self._detect_color_system()
+
+    @property
+    def size(self) -> ConsoleDimensions:
+        if self._width is None and not self.is_terminal:
+            columns = self._environ.get("COLUMNS")
+            if columns is None or not columns.isdigit():
+                lines = self._environ.get("LINES")
+                height = int(lines) if (lines is not None and lines.isdigit()) else 25
+                return ConsoleDimensions(self._non_tty_width, height)
+        return super().size
+
+    @size.setter
+    def size(self, new_size: tuple[int, int]) -> None:
+        self._width, self._height = new_size
+
+    def print(self, *objects: Any, **kwargs: Any) -> None:
+        self._sync_color_env()
+        super().print(*objects, **kwargs)
+
+
+def create_console(*, width: int | None = None) -> Console:
+    """Build a dynamic stdout Rich console bound to :class:`_DocumentStream`."""
+    return DynamicConsole(stderr=False, width=width)
+
+
+def create_error_console(*, width: int | None = None) -> Console:
+    """Build a dynamic stderr Rich console."""
+    return DynamicConsole(stderr=True, width=width)
+
+
+console: Console = create_console()
+error_console: Console = create_error_console()
+
+
 def emit_json(payload: Any) -> None:
-    """Write ``payload`` as plain, uncolored JSON to :func:`document_stream`."""
+    """Write ``payload`` as strict RFC-8259 uncolored JSON to :func:`document_stream`."""
+    rendered = json.dumps(payload, indent=2, allow_nan=False)
     stream = document_stream()
-    stream.write(json.dumps(payload, indent=2))
+    stream.write(rendered)
     stream.write("\n")
     stream.flush()
 
 
-def create_console() -> Console:
-    """Build the primary stdout Rich console bound to :class:`_DocumentStream`."""
-    stream = _DocumentStream()
-    force_terminal = False if not stream.isatty() else None
-    return Console(
-        file=stream,
-        force_terminal=force_terminal,
-        highlight=True,
-        emoji=False,
-    )
-
-
-console = create_console()
-error_console = Console(stderr=True, highlight=True, emoji=False)
-
-
 def format_duration(seconds: float) -> str:
-    """Format elapsed seconds into a compact human-readable string."""
-    total = max(0, int(seconds))
+    """Format elapsed seconds into a compact human-readable duration."""
+    clamped = max(0.0, float(seconds))
+    if clamped < 10.0:
+        return f"{clamped:.2f}s"
+    if clamped < 60.0:
+        return f"{clamped:.1f}s"
+    total = int(clamped)
     hours, remainder = divmod(total, 3600)
     minutes, secs = divmod(remainder, 60)
     parts: list[str] = []
@@ -125,73 +198,60 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
-def print_banner(input_path: str, engine: str, device_info: str, selection_info: str) -> None:
-    """Print the run startup configuration panel with all dynamic fields Rich-escaped."""
-    import Auto3D
-
-    grid = Table.grid(padding=(0, 2))
-    grid.add_column(style="bold")
-    grid.add_column()
-    grid.add_row("Input:", f"[cyan]{escape_markup(input_path)}[/cyan]")
-    grid.add_row("Engine:", escape_markup(engine))
-    grid.add_row("Device:", escape_markup(device_info))
-    grid.add_row("Selection:", escape_markup(selection_info))
-
-    console.print(
-        Panel(
-            grid,
-            title=f"[bold]Auto3D v{escape_markup(str(Auto3D.__version__))}[/bold]",
-            border_style="blue",
-        )
-    )
+def is_color_disabled() -> bool:
+    """Return True when ``NO_COLOR`` is set in the process environment."""
+    return os.environ.get("NO_COLOR", "") != ""
 
 
 def print_success(message: str | Text) -> None:
-    """Print a success line to stdout with dynamic strings Rich-escaped."""
+    """Print a success line to stdout (document stream) with dynamic text escaped."""
     if isinstance(message, Text):
         console.print(Text.assemble(("✓ ", "green"), message))
     else:
         console.print(f"[green]✓[/green] {escape_markup(message)}")
 
 
-def print_warning(message: str) -> None:
-    """Print a warning line to stderr with Rich markup escaped."""
-    error_console.print(f"[yellow]⚠[/yellow] {escape_markup(message)}")
-
-
-def print_result_summary(result: ConformerResult, *, verbose: bool = False) -> None:
-    """Render a conformer-generation summary panel and optional per-molecule failure table."""
-    failed_count = len(result.failures)
-    output_label = str(result.output_path) if result.output_path is not None else "N/A"
-
-    stats = Table.grid(padding=(0, 2))
-    stats.add_column(style="bold")
-    stats.add_column()
-    stats.add_row("Molecules:", f"[green]{result.n_molecules}[/green] succeeded")
-    if failed_count > 0:
-        stats.add_row("", f"[red]{failed_count}[/red] failed")
-    stats.add_row("Conformers:", f"{result.n_conformers} generated")
-    stats.add_row("Output:", f"[cyan]{escape_markup(output_label)}[/cyan]")
-    stats.add_row("Time:", format_duration(result.elapsed_seconds))
-
-    border_style = "green" if failed_count == 0 else "yellow"
-    title_style = "bold green" if failed_count == 0 else "bold yellow"
-    console.print(
-        Panel(stats, title=f"[{title_style}]Results[/{title_style}]", border_style=border_style)
-    )
-
-    if not result.failures:
-        return
-
-    console.print(f"\n[yellow]Warning: {failed_count} molecule(s) failed[/yellow]")
-    if verbose:
-        table = Table(show_header=True, header_style="bold")
-        table.add_column("Molecule")
-        table.add_column("Reason")
-        for failure in result.failures[:20]:
-            table.add_row(escape_markup(failure.id), f"[dim]{escape_markup(failure.reason)}[/dim]")
-        if failed_count > 20:
-            table.add_row("...", f"[dim]+{failed_count - 20} more[/dim]")
-        console.print(table)
+def print_info(message: str | Text) -> None:
+    """Print an informational diagnostic line to stderr with dynamic text escaped."""
+    if isinstance(message, Text):
+        error_console.print(Text.assemble(("ℹ ", "cyan"), message))
     else:
-        console.print("[dim]Run with -v/--verbose to see failed molecule details.[/dim]")
+        error_console.print(f"[cyan]ℹ[/cyan] {escape_markup(message)}")
+
+
+def print_warning(message: str | Text) -> None:
+    """Print a warning diagnostic line to stderr with dynamic text escaped."""
+    if isinstance(message, Text):
+        error_console.print(Text.assemble(("⚠ ", "yellow"), message))
+    else:
+        error_console.print(f"[yellow]⚠[/yellow] {escape_markup(message)}")
+
+
+def print_error(message: str | Text) -> None:
+    """Print an error diagnostic line to stderr with dynamic text escaped."""
+    if isinstance(message, Text):
+        error_console.print(Text.assemble(("✗ ", "red"), message))
+    else:
+        error_console.print(f"[red]✗[/red] {escape_markup(message)}")
+
+
+__all__ = [
+    "DEFAULT_NON_TTY_WIDTH",
+    "DynamicConsole",
+    "console",
+    "create_console",
+    "create_error_console",
+    "document_stream",
+    "emit_json",
+    "error_console",
+    "escape_markup",
+    "format_duration",
+    "is_color_disabled",
+    "print_error",
+    "print_info",
+    "print_success",
+    "print_warning",
+    "reserve_stdout",
+    "restore_stdout",
+    "suppress_foreign_stdout",
+]
