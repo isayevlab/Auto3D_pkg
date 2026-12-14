@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Protocol
 
-from Auto3D.foundation.config import ComputeConfig
+from Auto3D.foundation.config import Auto3DConfig, ComputeConfig
 from Auto3D.foundation.constants import MAX_SCALED_BATCH_ATOMS
 from Auto3D.foundation.exceptions import ConfigurationError
 from Auto3D.foundation.host_memory import available_memory_gb
@@ -19,6 +19,16 @@ from Auto3D.foundation.logging import get_logger
 logger = get_logger(__name__)
 
 _CUDA_INDEX_RE = re.compile(r"^cuda:(\d+)$")
+
+__all__ = [
+    "ComputeBudget",
+    "CpuMemoryProbe",
+    "GpuProbe",
+    "NvidiaSmiGpuProbe",
+    "SystemCpuMemoryProbe",
+    "plan_compute_budget",
+    "scaled_batch_atoms",
+]
 
 
 class GpuProbe(Protocol):
@@ -144,17 +154,30 @@ def _resolve_device_targets(
 
 
 def plan_compute_budget(
-    compute: ComputeConfig,
+    config: Auto3DConfig | ComputeConfig,
     *,
+    batch_atoms_override: int | None = None,
     gpu_probe: GpuProbe | None = None,
     cpu_probe: CpuMemoryProbe | None = None,
 ) -> ComputeBudget:
     """Compute devices, memory budget, chunk size, and absolute atom batch size.
 
-    Never initializes CUDA in the calling process. For explicit GPU requests, probes
-    all requested devices, takes ``min(free_vram)``, and caps CPU-RAM-bound
-    ``chunk_size`` against host/cgroup CPU memory headroom.
+    Accepts either a full :class:`Auto3DConfig` (honoring ``config.optimization.batch_atoms``)
+    or a standalone :class:`ComputeConfig`. Never initializes CUDA in the calling process.
+    For explicit GPU requests, probes all requested devices, takes ``min(free_vram)``, and
+    caps CPU-RAM-bound ``chunk_size`` against host/cgroup CPU memory headroom.
     """
+    if isinstance(config, Auto3DConfig):
+        compute = config.compute
+        explicit_batch_atoms = (
+            batch_atoms_override
+            if batch_atoms_override is not None
+            else config.optimization.batch_atoms
+        )
+    else:
+        compute = config
+        explicit_batch_atoms = batch_atoms_override
+
     gpu = NvidiaSmiGpuProbe() if gpu_probe is None else gpu_probe
     cpu = SystemCpuMemoryProbe() if cpu_probe is None else cpu_probe
 
@@ -198,8 +221,12 @@ def plan_compute_budget(
         chunk_memory_gb = memory_gb
         logger.info("Using %s.", memory_source)
 
-    chunk_size = max(1, int(chunk_memory_gb * compute.capacity_per_gb))
-    batch_atoms = scaled_batch_atoms(compute.batch_atoms_per_gb, memory_gb)
+    chunk_size = max(1, int(chunk_memory_gb * compute.molecules_per_gb))
+    batch_atoms = (
+        explicit_batch_atoms
+        if explicit_batch_atoms is not None
+        else scaled_batch_atoms(compute.batch_atoms_per_gb, memory_gb)
+    )
     return ComputeBudget(
         devices=devices,
         memory_gb=memory_gb,

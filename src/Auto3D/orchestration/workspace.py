@@ -12,7 +12,7 @@ from typing import Literal
 
 from Auto3D.foundation.config import Auto3DConfig
 from Auto3D.foundation.exceptions import ConfigurationError, InputValidationError
-from Auto3D.foundation.fs import is_same_path
+from Auto3D.foundation.fs import atomic_write_path, is_same_path
 from Auto3D.foundation.logging import get_logger
 from Auto3D.io.records import detect_input_format, encode_ids
 from Auto3D.io.sdf import read_source_ids, split_sdf_blocks
@@ -25,6 +25,13 @@ from Auto3D.orchestration.resources import (
 )
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "ChunkPaths",
+    "ChunkPlan",
+    "ChunkPlanner",
+    "ChunkWorkspace",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,14 +48,13 @@ class ChunkPaths:
     @classmethod
     def for_chunk(cls, chunk_dir: Path, input_path: Path) -> ChunkPaths:
         """Build standard chunk artifact paths rooted strictly inside ``chunk_dir``."""
-        stem = input_path.stem
         return cls(
             chunk_dir=chunk_dir,
             input_path=input_path,
             tautomer_path=chunk_dir / "tautomers.smi",
             isomer_sdf=chunk_dir / "isomers.sdf",
-            optimized_sdf=chunk_dir / f"{stem}_3d0.sdf",
-            ranked_sdf=chunk_dir / f"{stem}_3d.sdf",
+            optimized_sdf=chunk_dir / "optimized.sdf",
+            ranked_sdf=chunk_dir / "ranked.sdf",
         )
 
 
@@ -72,7 +78,7 @@ class ChunkWorkspace:
 
     @staticmethod
     def archive_or_cleanup(chunk: ChunkPaths, *, keep_intermediates: bool) -> None:
-        """Archive intermediates to ``verbose.tar.gz`` or delete them directly.
+        """Archive intermediates to ``intermediates.tar.gz`` or delete them directly.
 
         Never touches anything outside ``chunk.chunk_dir`` and always preserves
         ``chunk.ranked_sdf`` (compared via :func:`is_same_path`).
@@ -93,8 +99,8 @@ class ChunkWorkspace:
                     logger.warning("Could not remove %s; leaving it in place.", entry)
             return
 
-        staging_dir = chunk.chunk_dir / "verbose"
-        archive_path = chunk.chunk_dir / "verbose.tar.gz"
+        staging_dir = chunk.chunk_dir / "intermediates"
+        archive_path = chunk.chunk_dir / "intermediates.tar.gz"
         staging_dir.mkdir(exist_ok=True)
         for entry in chunk.chunk_dir.iterdir():
             if (
@@ -110,7 +116,10 @@ class ChunkWorkspace:
                     "Could not move %s into %s; leaving it in place.", entry, staging_dir
                 )
 
-        with tarfile.open(archive_path, "w:gz") as tar:
+        with (
+            atomic_write_path(archive_path, suffix=".tar.gz") as tmp_archive,
+            tarfile.open(tmp_archive, "w:gz") as tar,
+        ):
             tar.add(staging_dir, arcname=staging_dir.name)
         shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -136,7 +145,7 @@ class ChunkPlanner:
             raise InputValidationError(f"Input path is not a file: {src}")
 
         src_resolved = src.resolve()
-        budget = plan_compute_budget(config.compute, gpu_probe=gpu_probe, cpu_probe=cpu_probe)
+        budget = plan_compute_budget(config, gpu_probe=gpu_probe, cpu_probe=cpu_probe)
 
         job_tag = config.job_name or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         job_dir = src_resolved.parent / f"{src_resolved.stem}_{job_tag}"
@@ -244,10 +253,11 @@ class ChunkPlanner:
             chunk_dir = job_dir / f"job{job_idx}"
             chunk_dir.mkdir()
             chunk_input = chunk_dir / f"{stem}_{job_idx}.sdf"
-            chunk_input.write_text(
-                "".join(line for block in blocks for line in block),
-                encoding="utf-8",
-            )
+            with atomic_write_path(chunk_input, suffix=".sdf") as tmp_path:
+                tmp_path.write_text(
+                    "".join(line for block in blocks for line in block),
+                    encoding="utf-8",
+                )
             logger.info("Job%d: %d input(s).", job_idx, len(blocks))
             chunks.append(ChunkPaths.for_chunk(chunk_dir, chunk_input))
         return tuple(chunks)
