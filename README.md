@@ -10,46 +10,45 @@
 
 **SMILES in, low-energy 3D conformers out.** Auto3D 4.0 enumerates tautomers
 and stereoisomers, embeds and optimizes conformers with neural network
-potentials (AIMNet2, ANI2x, ANI2xt, or custom plugins), removes duplicates,
-computes native ASE-free ideal-gas RRHO/qRRHO thermochemistry, and ranks
-results by energy — in one command or one function call.
+potentials (`aimnet2`, `ani2x`, `ani2xt`, or custom plugins), removes
+duplicates, computes native ASE-free ideal-gas RRHO/qRRHO thermochemistry,
+and ranks ensembles by electronic or Gibbs free energy — in one command or one
+function call.
 
 ```bash
 pip install "Auto3D>=4.0"
-auto3d run molecules.smi --k 1
+auto3d run molecules.smi -k 3
 ```
-
-That writes `molecules_<timestamp>/molecules_out.sdf`: the lowest-energy
-conformer per input molecule, each carrying its energy and convergence metadata.
 
 ---
 
 ## Installation
 
 ```bash
-pip install "Auto3D>=4.0"              # core: AIMNet2 engines + native thermochemistry
-pip install "Auto3D[ani]>=4.0"         # + torchani (ANI2x / ANI2xt)
-pip install "Auto3D[ase]>=4.0"         # + optional ASE Calculator / BFGS bridge
-pip install "Auto3D[ani,ase]>=4.0"     # all optional chemistry extras
+pip install "Auto3D>=4.0"                  # core: aimnet2 family + native thermochemistry + Rich CLI
+pip install "Auto3D[ani]>=4.0"             # + torchani (ani2x / ani2xt)
+pip install "Auto3D[ase]>=4.0"             # + optional Auto3D.ase Calculator / BFGS bridge
+pip install "Auto3D[tui]>=4.0"             # + interactive Textual TUI workbench
+pip install "Auto3D[ani,ase,tui]>=4.0"     # all optional runtime extras
 ```
 
 Requires **Python ≥ 3.11** and **PyTorch ≥ 2.8** with a lean 8-package core
 footprint (`numpy`, `rdkit`, `torch`, `aimnet`, `pyyaml`, `pydantic`, `typer`,
 `rich`). For GPU acceleration, install a CUDA-enabled PyTorch build first.
-AIMNet2 weights download to `~/.cache/aimnet` on first use (override with
-`AIMNET_CACHE_DIR`).
+AIMNet2 weights download and SHA-256 verify into `~/.cache/aimnet` on first use
+(override with `AIMNET_CACHE_DIR`, or pre-fetch with `auto3d potentials fetch`).
 
 <details>
 <summary><b>Using conda?</b> Install from conda-forge, then add AIMNet2 with pip.</summary>
 
 The conda-forge package omits `aimnet` because its dependency
-`nvalchemi-toolkit-ops` is pip-only. It ships with ANI2x/ANI2xt (`torchani`)
-and native ASE-free thermochemistry working out of the box; add AIMNet2 inside
-the same environment with one pip command:
+`nvalchemi-toolkit-ops` is pip-only. It ships with `ani2x`/`ani2xt`
+(`torchani`) and native ASE-free thermochemistry working out of the box; add
+AIMNet2 inside the same environment with one pip command:
 
 ```bash
 conda install -c conda-forge auto3d
-pip install aimnet                    # adds the AIMNet2 engines
+pip install aimnet                         # adds the aimnet2 family
 ```
 
 To install with pip inside a conda environment instead, `installation.yml`
@@ -60,170 +59,249 @@ conda env create --file installation.yml --name auto3D
 conda activate auto3D
 ```
 
-Details: [Building the conda package](https://auto3d.readthedocs.io/en/latest/howto/conda_build.html).
-
 </details>
+
+---
 
 ## Quick start
 
-**Command line**
+### Python
 
-```bash
-auto3d run molecules.smi --k 5                  # top-5 conformers per molecule
-auto3d run molecules.smi --window 3.0           # or everything within 3 kcal/mol
-auto3d run molecules.smi --k 5 --device cpu     # force CPU
-auto3d run molecules.smi --k 5 --device cuda:0,cuda:1  # multi-GPU
-```
-
-Exactly one of `--k` or `--window` is required. `--device` defaults to `auto`
-(`cuda:0` when CUDA is available, otherwise `cpu`). Explicitly requesting
-`--device cuda` or `--device cuda:N` when CUDA is unavailable or out of range
-is a **fatal error (exit 4)**, never a silent fallback.
-
-**Python**
-
-`generate_conformers` handles both file paths and in-memory inputs (`Chem.Mol`,
-sequences of SMILES or `Chem.Mol`, and `{id: smiles}` mappings):
+`generate_conformers` accepts a single SMILES string, sequences of SMILES or
+`Chem.Mol`, `{id: smiles}` mappings (all running in memory with zero disk I/O),
+or a `Path` to a `.smi`/`.sdf` file:
 
 ```python
-from Auto3D import Auto3DConfig, generate_conformers
+from pathlib import Path
+from Auto3D import Auto3DConfig, compute_thermo, generate_conformers
 
-# From a .smi or .sdf file
-result = generate_conformers("molecules.smi", k=1)
-print(result.output_path, result.n_conformers)
+# Single SMILES in memory (zero disk I/O; default potential="aimnet2", top_k=1)
+res = generate_conformers("CCO")
+best = res.lowest_energy()
 
-# Directly in memory from SMILES
-result = generate_conformers(["CCO", "CCCO", "c1ccccc1"], k=1)
-for mol in result.to_mols():
-    print(mol.GetProp("_Name"), mol.GetProp("E_tot"), "Hartree")
+# File run with explicit top-k selection, Boltzmann analysis, and SDF export
+res = generate_conformers(Path("mols.smi"), potential="aimnet2", top_k=3)
+weights = res.boltzmann_weights(temperature_k=298.15)
+res.to_sdf("conformers.sdf", overwrite=True)
 
-# Full structured configuration (or preset / YAML)
-config = Auto3DConfig.preset("balanced").with_overrides(
-    engine="aimnet2",
+# Native ASE-free qRRHO thermochemistry (preserves full MolThermoResult on .records)
+thermo = compute_thermo(res.to_mols(), potential="aimnet2", model="grimme", temperature_k=298.15)
+for rec in thermo.records:
+    print(rec.mol.GetProp("_Name"), rec.terms.gibbs_hartree if rec.terms else rec.failed_reason)
+
+# Structured immutable configuration (valid by default; supports presets and YAML/JSON/TOML)
+cfg = Auto3DConfig.preset("balanced").with_overrides(
+    potential="aimnet2-2025",
     compute={"device": "auto"},
 )
-result = generate_conformers("molecules.smi", config=config)
+res = generate_conformers(Path("mols.smi"), config=cfg)
 ```
 
-`generate_conformers` returns a frozen `ConformerResult` carrying
-`output_path`, `molecules`, `n_molecules`, `n_conformers`, `failures`,
-`elapsed_seconds`, `job_dir`, and `.to_mols()`.
+Every workflow returns a frozen, Pythonic result object (`ConformerResult`,
+`EnergyResult`, `OptimizeResult`, `ThermoResult`, `TautomerResult`) supporting
+`len(res)`, iteration, indexing, `.ok`, `.raise_for_failures()`,
+`.by_molecule()`, `.energies()`, `.relative_energies()`, `.boltzmann_weights()`,
+`.lowest_energy()`, `.lowest_by_molecule()`, `.to_records()`, `.to_mols()`,
+`.to_sdf()`, `.to_json()`, Rich rendering, and Jupyter HTML tables.
 
-## Beyond conformer generation
+### Command line
 
-Every core operation is available both as a CLI command and as a top-level
-Python function (with matching notebooks in [`example/`](example/)):
+```bash
+# Generate top-3 conformers from a file (default potential: aimnet2, default top-k: 1)
+auto3d run molecules.smi -k 3
 
-| Command | Does | Python API |
+# Inline SMILES piped directly into native Grimme qRRHO thermochemistry over stdio
+auto3d run -s "CCO" -k 3 -o - | auto3d thermo - --model grimme
+
+# Inspect conformer ensembles, Boltzmann populations, and 2D Braille structures
+auto3d inspect conformers.sdf --mol aspirin
+
+# Discover potentials, plugins, and environment/GPU readiness (zero PyTorch startup)
+auto3d potentials list
+auto3d potentials info aimnet2-nse --periodic-table
+auto3d plugins
+auto3d doctor
+
+# Launch the optional interactive Textual workbench (requires Auto3D[tui])
+auto3d tui conformers.sdf
+```
+
+`--device` defaults to `auto` (`cuda:0` when CUDA is available, otherwise
+`cpu`). Multi-GPU runs accept comma-separated indices (`--device cuda:0,cuda:1`).
+Explicitly requesting `--device cuda` or `--device cuda:N` when CUDA is
+unavailable or out of range is a **fatal error (exit 4)**, never a silent
+fallback.
+
+---
+
+## Two-tier Terminal UX
+
+Auto3D provides two complementary terminal interfaces without bloating core
+dependencies:
+
+1. **Rich Live Dashboard (built into core)**: `auto3d run`, `energy`, `optimize`,
+   `thermo`, and `tautomers generate` render a live stage-and-convergence
+   dashboard on interactive TTYs and automatically degrade to clean plain output
+   when piped, running under CI, or when `AUTO3D_PROGRESS=off` / `--progress off`
+   is set. Every command also supports `--json` (machine-readable output with
+   stdout isolated from third-party import noise) and `-q/--quiet`.
+2. **Interactive Textual Workbench (`Auto3D[tui]`)**: installing the optional
+   `textual>=3.0.0` extra enables `auto3d tui [PATH]` and
+   `auto3d inspect <file.sdf> -i` for full-screen interactive exploration of
+   conformer ensembles, Boltzmann distributions, thermochemistry diagnostics,
+   and runs.
+
+---
+
+## Commands & Python API
+
+Every core workflow is exposed both as a CLI command and as a lazily loaded
+top-level symbol in `Auto3D` (with 12 self-contained notebooks in
+[`example/`](example/)):
+
+| CLI command | Purpose | Python API |
 |---|---|---|
-| `auto3d run` | Generate conformers from SMILES/SDF | `generate_conformers` |
-| `auto3d energy` | Single-point electronic energy (`E_hartree`, `E_tot`) | `compute_energy` |
-| `auto3d optimize` | Geometry-optimize an existing SDF | `optimize_geometry` |
-| `auto3d thermo` | Native RRHO / Truhlar & Grimme qRRHO thermochemistry | `compute_thermo` |
-| `auto3d tautomers` | Enumerate and rank stable tautomers | `generate_tautomers`, `select_tautomers` |
-| `auto3d validate` | Validate a `.smi`/`.sdf` input file | `validate_input` |
-| `auto3d config init\|show\|validate` | Create, view, and validate YAML configs | `Auto3DConfig` |
-| `auto3d models list\|info\|test` | Inspect and smoke-test potentials | `list_models`, `get_model_info`, `load_model` |
+| `auto3d run` | Generate conformers from `.smi`/`.sdf`, `-s/--smiles`, or stdin (`-`) | `generate_conformers` |
+| `auto3d energy` | Single-point electronic energies (no backward pass) | `compute_energy` |
+| `auto3d optimize` | Batched geometry optimization of existing 3D structures | `optimize_geometry` |
+| `auto3d thermo` | Native ASE-free RRHO / Truhlar & Grimme qRRHO thermochemistry | `compute_thermo` |
+| `auto3d tautomers generate\|select\|enumerate` | Enumerate 2D tautomers, generate 3D conformers, and rank tautomers | `generate_tautomers`, `select_tautomers`, `enumerate_tautomers` |
+| `auto3d inspect` | Ensemble Boltzmann summary, 2D structure preview, `.sdf`/`.csv`/`.tsv`/`.json` export | `result.boltzmann_weights()`, `result.to_records()` |
+| `auto3d validate` | Validate `.smi`/`.sdf` inputs and optional potential compatibility | `validate_input` |
+| `auto3d potentials list\|info\|fetch\|test` | List, inspect, download/verify weights, and smoke-test potentials | `list_potentials`, `get_potential_info`, `fetch_potential`, `test_potential`, `load_potential` |
+| `auto3d plugins` | Inspect built-in backends and installed entry-point plugins | `Auto3D.plugins` |
+| `auto3d config init\|show\|validate\|schema` | Create, display, validate, and export JSON Schema for configs | `Auto3DConfig` |
+| `auto3d doctor` | Zero-torch environment, cache, plugin, and GPU diagnostics | — |
+| `auto3d tui` | Interactive Textual workbench (`Auto3D[tui]`) | — |
 
-```python
-from Auto3D import compute_energy, optimize_geometry, compute_thermo, generate_tautomers
+Standalone ranking/deduplication is also available in Python via
+`rank_conformers(...)`.
 
-e_res = compute_energy("conformers.sdf", engine="aimnet2")
-opt_res = optimize_geometry("conformers.sdf", force_tol=0.002)
-thermo_res = compute_thermo("conformers.sdf", thermo_model="grimme", temperature=298.15)
-taut_res = generate_tautomers("molecules.smi", k=3)
-```
+### CLI exit codes
 
-`--json` is supported on `run`, `energy`, `optimize`, `thermo`, `tautomers`,
-`validate`, `models list|info|test`, and `config validate`. Exit codes: `0`
-success, `1` internal error, `2` config/input/output-exists error, `3` missing
-optional dependency, `4` GPU error, `5` model/numerical error, `6` partial
-success, `7` optimization error, `130` interrupted (`SIGINT`).
-
-## What you get
-
-A file run creates `<stem>_<timestamp>/` next to the input containing
-`<stem>_out.sdf` and `Auto3D.log` (or writes directly to `-o/--output`). Each
-conformer in the SDF carries:
-
-| Property | Meaning |
+| Code | Meaning |
 |---|---|
-| `E_tot` | Total electronic energy (Hartree) |
-| `E_rel(kcal/mol)` | Relative electronic energy (kcal/mol) |
-| `_Name`, `ID` | Molecule name and stable conformer identifier |
-| `fmax`, `Converged`, `Dropped_Oscillating` | Optimizer diagnostics |
-| `Stereo_changed` | Whether stereochemistry changed during optimization |
+| `0` | Success |
+| `1` | Unexpected internal error |
+| `2` | Configuration, input validation, file format, or output-exists error |
+| `3` | Missing optional dependency (`aimnet`, `torchani`, `ase`, `openeye`, `textual`) |
+| `4` | Requested GPU unavailable or index out of range |
+| `5` | Potential load, offline cache miss, or numerical error |
+| `6` | Partial success (some molecules failed) |
+| `7` | Geometry optimization error |
+| `130` | Interrupted (`SIGINT` / Ctrl-C) |
+| `143` | Terminated (`SIGTERM`) |
 
-`compute_thermo` / `auto3d thermo` runs completely natively without ASE,
-supporting `truhlar` (default entropy-only qRRHO), `grimme` (Grimme 2012 damped
-free-rotor qRRHO), and `rrho` (harmonic RRHO), and stamps `ZPE_hartree`,
-`H_hartree`, `S_hartree_per_K`, `G_hartree`, `T_K`, `Thermo_convention`,
-`Thermo_failed`, and optional `G_rel(kcal/mol)`.
+---
 
-## Engines
+## Output files & SDF schema
 
-| Engine | Networks/step | Charge | Spin | Elements |
+- **File runs** (`auto3d run molecules.smi` or `generate_conformers(Path("molecules.smi"))`)
+  create an isolated `<stem>_<timestamp>/` (or `<stem>_<job_name>/`) job
+  directory next to the input containing `Auto3D.log` and `<stem>_out.sdf`. The
+  job directory is created for chunk workspace and logs even when `-o/--output`
+  writes the final SDF to a different path.
+- **In-memory runs** (`generate_conformers("CCO")`, sequences/mappings of
+  SMILES or `Chem.Mol`, `auto3d run -s ...`, or stdin `-`) write **zero files
+  to disk** unless `output` / `-o` is explicitly provided.
+
+All SDF properties follow the canonical lowercase `PropertyKey` (`StrEnum`)
+schema:
+
+| Property key (`PropertyKey`) | Meaning |
+|---|---|
+| `id` | Molecule / conformer identifier (alongside RDKit `_Name`) |
+| `e_hartree`, `e_rel_kcal_mol` | Total and relative electronic energy (Hartree, kcal/mol) |
+| `fmax_ev_a`, `converged`, `oscillating`, `opt_failed` | Optimizer force norm (eV/Å) and convergence diagnostics |
+| `stereo_changed` | Whether stereochemistry changed during optimization |
+| `zpe_hartree`, `h_hartree`, `s_hartree_per_k`, `g_hartree`, `g_rel_kcal_mol` | Ideal-gas RRHO/qRRHO thermodynamic state functions |
+| `temperature_k`, `pressure_pa`, `thermo_model`, `thermo_convention` | Thermochemistry conditions and model metadata |
+| `n_imaginary_modes`, `is_transition_state`, `thermo_failed` | Vibrational stationary-point diagnostics |
+| `tautomer_rel_kcal_mol` | Relative energy among distinct tautomers (kcal/mol) |
+
+`compute_thermo` / `auto3d thermo` runs natively without ASE using
+`NativeBFGSRelaxer`, analytic or autograd Hessians, Eckart/Sayvetz
+translation-rotation projection, and CODATA 2018 statistical mechanics under
+`truhlar` (default entropy-only qRRHO), `grimme` (Grimme 2012 damped
+free-rotor qRRHO), or `rrho` (harmonic RRHO). Optional ASE interoperability
+(`Auto3DCalculator`, `ASEBFGSRelaxer`, `mol_to_atoms`) is exposed cleanly from
+`Auto3D.ase` when `Auto3D[ase]` is installed.
+
+---
+
+## Neural network potentials
+
+| Potential | Networks/step | Charge | Spin | Elements |
 |---|---|---|---|---|
-| **aimnet2** (`AIMNET`, default) | 1 | yes | no | H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I |
-| **aimnet2-2025** | 1 | yes | no | H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I |
-| **aimnet2-nse** | 1 | yes | yes | H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I |
-| **aimnet2-pd** | 1 | yes | no | H, B, C, N, O, F, Si, P, S, Cl, Se, Br, Pd, I |
-| **ANI2x** (`Auto3D[ani]`) | 8 (ensemble) | no | no | H, C, N, O, F, S, Cl |
-| **ANI2xt** (`Auto3D[ani]`) | 1 | no | no | H, C, N, O, F, S, Cl |
+| **`aimnet2`** (default) | 1 | yes | no | H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I |
+| **`aimnet2-2025`** | 1 | yes | no | H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I |
+| **`aimnet2-nse`** | 1 | yes | yes | H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I |
+| **`aimnet2-pd`** | 1 | yes | no | H, B, C, N, O, F, Si, P, S, Cl, Se, Br, Pd, I |
+| **`ani2x`** (`Auto3D[ani]`) | 8 (ensemble) | no | no | H, C, N, O, F, S, Cl |
+| **`ani2xt`** (`Auto3D[ani]`) | 1 | no | no | H, C, N, O, F, S, Cl |
 
-Select with `--engine` or `engine=...`. AIMNet2 models are served by
-[`aimnet`](https://github.com/isayevlab/aimnetcentral) and SHA-256 validated on
-download; `auto3d models list` shows all registered potentials. No engine speed
-benchmark is maintained in this repository, so the table reports networks
-evaluated per step rather than an unmeasured speed ranking.
+Select with `--potential` / `-p` on the CLI or `potential=...` in Python.
+AIMNet2 models are served by [`aimnet`](https://github.com/isayevlab/aimnetcentral)
+and SHA-256 verified on download; `auto3d potentials list --all` displays all
+registered potentials. Because no cross-potential speed benchmark is maintained
+in this repository, the table reports networks evaluated per step rather than an
+unmeasured speed ranking.
 
-## Plugin extensibility
+---
 
-Auto3D 4.0 exposes typed plugin registries backed by `importlib.metadata` entry
-points so external packages can extend every stage without patching Auto3D:
+## Plugin architecture
 
-- `auto3d.potentials` — custom neural network potentials (`register_potential`, `register_family`, or pass a `.pt` file implementing `CustomModule`: `forward(self, coords, species, charges) -> energies`)
-- `auto3d.optimizers` — custom batched `StepOptimizer` steppers (built-in: `fire` with `auto3d` / `bitzek2006` presets)
-- `auto3d.isomers` — custom `IsomerBackend` implementations (built-in: `rdkit`, `omega`)
-- `auto3d.tautomers` — custom `TautomerBackend` implementations (built-in: `rdkit`, `oechem`)
-- `auto3d.thermo` — custom `ThermoModel` implementations (built-in: `truhlar`, `grimme`, `rrho`)
+`Auto3D.plugins` provides a dedicated, lazily loaded plugin SDK backed by
+`importlib.metadata` entry points so external packages can extend every stage
+without patching Auto3D (`auto3d plugins` inspects all five registries):
+
+| Entry-point group | Protocol / base | Built-ins |
+|---|---|---|
+| `auto3d.potentials` | `Potential`, `BaseAutogradPotential`, `PotentialSpec`, `PotentialFamily`, `CustomModule` | `aimnet2` family, `ani2x`, `ani2xt` |
+| `auto3d.optimizers` | `StepOptimizer`, `FIRE` | `fire` (`auto3d` and `bitzek2006` presets) |
+| `auto3d.isomers` | `IsomerBackend` | `rdkit`, `omega` |
+| `auto3d.tautomers` | `TautomerBackend` | `rdkit`, `oechem` |
+| `auto3d.thermo` | `ThermoModel` | `truhlar`, `grimme`, `rrho` |
+
+You can also pass a local PyTorch model file directly via
+`potential="/path/to/model.pt"` implementing `CustomModule`
+(`forward(self, coords, species, charges) -> energies` in eV, with `coord_pad`
+and `species_pad` attributes), or register custom components programmatically
+via `Auto3D.plugins.register_potential`, `register_potential_family`,
+`register_optimizer`, `register_isomer_backend`, `register_tautomer_backend`,
+and `register_thermo_model`.
+
+---
 
 ## Configuration
 
-`Auto3DConfig` groups settings into immutable Pydantic v2 sub-configs:
+`Auto3DConfig()` is valid out of the box and groups settings into immutable
+Pydantic v2 sub-configs (load/save `.yaml`, `.yml`, `.json`, or read `.toml` via
+`from_file()` / `to_file()`):
 
 | Section | Key fields (defaults) |
 |---|---|
-| Top-level | `engine="aimnet2"`, `job_name=""`, `keep_intermediates=False` |
-| `selection` | `k=None`, `window=None` (exactly one required), `rmsd_tol=0.3` |
-| `isomers` | `engine="rdkit"`, `enumerate=True`, `max_confs=None`, `threads=4`, `parallel="auto"` |
-| `tautomers` | `enumerate=False`, `engine="rdkit"`, `pka_norm=True` |
-| `optimization` | `max_steps=2000`, `force_tol=0.01`, `patience=250`, `batch_atoms=None`, `optimizer="fire"`, `fire_preset="auto3d"` |
-| `compute` | `device="auto"`, `memory_gb=None`, `capacity_per_gb=42`, `batch_atoms_per_gb=1024`, `allow_tf32=False`, `compile_model=None`, `execution="auto"` |
+| Top-level | `potential="aimnet2"`, `job_name=None`, `keep_intermediates=False` |
+| `selection` | `top_k=1`, `window_kcal_mol=None` (mutually exclusive), `rmsd_tol=0.3` |
+| `isomers` | `backend="rdkit"`, `enumerate_stereo=True`, `max_conformers=None`, `threads=4`, `parallel="auto"`, `random_seed=42`, `embed_timeout_s=60` |
+| `tautomers` | `enabled=False`, `backend="rdkit"` |
+| `optimization` | `optimizer="fire"`, `max_steps=2000`, `force_tol=0.01`, `patience=250`, `batch_atoms=None` |
+| `thermo` | `model="truhlar"`, `temperature_k=298.15`, `pressure_pa=101325.0`, `low_freq_cutoff_cm=100.0`, `imag_cutoff_cm=50.0`, `force_tol=2e-4`, `max_steps=2000`, `relative_gibbs=False` |
+| `compute` | `device="auto"`, `memory_gb=None`, `molecules_per_gb=42`, `batch_atoms_per_gb=1024`, `execution="auto"`, `allow_tf32=False`, `compile_model=False`, `offline=False` |
 
-Generate a starter YAML config with `auto3d config init -p balanced`.
+Generate a starter configuration file with `auto3d config init -p balanced` or
+export its JSON Schema with `auto3d config schema`.
 
-## Upgrading from 3.x
-
-Auto3D 4.0 is a clean-slate breaking release: `Auto3DOptions`, `main()`,
-`smiles2mols()`, `calc_spe()`, `opt_geometry()`, `calc_thermo()`,
-`get_stable_tautomers()`, and the legacy `auto3d parameters.yaml` invocation
-are replaced by `Auto3DConfig`, `generate_conformers`, `compute_energy`,
-`optimize_geometry`, `compute_thermo`, `generate_tautomers`, and `auto3d run`.
-Custom NNP modules now take `(coords, species, charges)` (`coords` first). See
-the [4.0 migration guide](https://auto3d.readthedocs.io/en/latest/migration-4.0.html).
+---
 
 ## Documentation
 
 [**auto3d.readthedocs.io**](https://auto3d.readthedocs.io/) ·
-[Installation](https://auto3d.readthedocs.io/en/latest/installation.html) ·
-[Quickstart](https://auto3d.readthedocs.io/en/latest/howto/quickstart.html) ·
-[CLI](https://auto3d.readthedocs.io/en/latest/cli.html) ·
-[API](https://auto3d.readthedocs.io/en/latest/api.html) ·
-[Migration to 4.0](https://auto3d.readthedocs.io/en/latest/migration-4.0.html) ·
-[Custom NNPs](https://auto3d.readthedocs.io/en/latest/howto/custom_nnp.html) ·
-[Troubleshooting](https://auto3d.readthedocs.io/en/latest/howto/troubleshooting.html) ·
-[Notebooks](example/)
+[Notebooks](example/) ·
+[Issues](https://github.com/isayevlab/Auto3D_pkg/issues) ·
+[Discussions](https://github.com/isayevlab/Auto3D_pkg/discussions) ·
+[CONTRIBUTING.md](CONTRIBUTING.md) ·
+[SECURITY.md](SECURITY.md)
 
 ## Citation
 
@@ -240,12 +318,6 @@ the [4.0 migration guide](https://auto3d.readthedocs.io/en/latest/migration-4.0.
     doi={10.1021/acs.jcim.2c00817}
 }
 ```
-
-## Contributing
-
-[Issues](https://github.com/isayevlab/Auto3D_pkg/issues) ·
-[Discussions](https://github.com/isayevlab/Auto3D_pkg/discussions) ·
-[CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
 

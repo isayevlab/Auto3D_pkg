@@ -2,8 +2,9 @@
 """Assert that the slow tier's shard selections still partition it.
 
 The slow tier runs as a matrix of selections (`slow-shards` in
-.github/workflows/tests.yml): three legs name files explicitly and the last
-takes `tests/` minus exactly those files. That is two lists which
+.github/workflows/tests.yml): named legs target heavy slow test modules
+explicitly and the catch-all leg (`rest`) takes `tests/` minus exactly those
+files. That is two lists which
 have to agree, and their failure modes are not symmetric. A file named in a
 shard but left out of the catch-all's ignore list merely runs twice -- wasteful,
 visible, harmless. A file in the ignore list that no shard names runs *never*:
@@ -38,10 +39,11 @@ own test step: late, after the install and the model warm, and without saying
 which selection emptied. The invariant exists ahead of the case that makes it
 load-bearing. Selecting a test *class* (`<file>::<Class>`) is the obvious next
 step for balancing this tier, and a class is one edit away from holding no slow
-tests -- every test in it gaining the `smoke` marker is enough, and nothing
-about the partition would look wrong. That split was measured and declined (the
-balance it buys is smaller than the runner-speed variation between legs), so
-this script carries the invariant without the matrix yet needing it.
+tests -- removing `@pytest.mark.slow` from every test in it is enough, and
+nothing about the partition would look wrong. That split was measured and
+declined (the balance it buys is smaller than the runner-speed variation
+between legs), so this script carries the invariant without the matrix yet
+needing it.
 
 Invariant 3 therefore compares *file* paths: a shard argument is reduced to the
 part before `::`, so naming one class of a file counts as naming the file. That
@@ -179,8 +181,8 @@ def main(argv: list[str]) -> int:
     # the unsharded set, the shards are still disjoint, every ignored path is
     # still named, and one runner installs this project to run no tests. That is
     # the standing risk of selecting by class -- `<file>::<Class>` for a class
-    # whose tests have all become `smoke`, or that has been emptied rather than
-    # removed, collects nothing while the file it lives in still exists.
+    # whose tests are no longer marked `slow`, or that has been emptied rather
+    # than removed, collects nothing while the file it lives in still exists.
     for group, node_ids in sorted(collected.items()):
         if not node_ids:
             print(

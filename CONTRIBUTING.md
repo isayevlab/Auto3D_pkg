@@ -1,47 +1,48 @@
 # Contributing to Auto3D
 
-Thank you for your interest in contributing to Auto3D! This document provides guidelines and instructions for contributing.
+Thank you for your interest in contributing to Auto3D! This guide covers the
+development setup, quality gates, architecture boundaries, and plugin extension
+patterns for Auto3D 4.0.
 
 ## Table of Contents
 
 - [Code of Conduct](#code-of-conduct)
 - [Getting Started](#getting-started)
 - [Development Setup](#development-setup)
-- [Making Changes](#making-changes)
-- [Testing](#testing)
+- [Quality Gates & Testing](#quality-gates--testing)
+- [Architecture & Layer Boundaries](#architecture--layer-boundaries)
+- [Extending Auto3D via Plugins](#extending-auto3d-via-plugins)
+- [Benchmarking](#benchmarking)
 - [Documentation](#documentation)
 - [Submitting Changes](#submitting-changes)
 - [Style Guide](#style-guide)
 
 ## Code of Conduct
 
-Please be respectful and constructive in all interactions. We welcome contributors of all experience levels.
+Please be respectful and constructive in all interactions. We welcome
+contributors of all experience levels.
 
 ## Getting Started
 
-### Types of Contributions
-
 We welcome:
 
-- **Bug reports**: Found a bug? Open an issue with a minimal reproducible example
-- **Feature requests**: Have an idea? Open a discussion first
-- **Bug fixes**: Fix an issue and submit a PR
-- **Documentation**: Improve docs, fix typos, add examples
-- **New features**: Discuss in an issue first, then implement
+- **Bug reports**: Open an issue with a minimal reproducible example
+- **Feature requests**: Open a discussion or issue to align on design first
+- **Bug fixes & enhancements**: Submit a focused PR with tests and docs
+- **Plugins & backends**: External packages can integrate via entry points
+  without patching Auto3D core
 
-### Before You Start
-
-1. Check [existing issues](https://github.com/isayevlab/Auto3D_pkg/issues) to avoid duplicates
-2. For new features, open an issue to discuss the approach
-3. For large changes, get feedback before investing significant time
+Before starting large work, check
+[existing issues](https://github.com/isayevlab/Auto3D_pkg/issues) and open a
+brief proposal so we can review the approach early.
 
 ## Development Setup
 
 ### Prerequisites
 
-- Python 3.11 or later
+- Python **3.11** or later (3.11–3.14 for `aimnet`)
 - Git
-- conda (recommended) or pip
+- `pip` / `uv` or `conda`
 
 ### Setting Up Your Environment
 
@@ -52,371 +53,248 @@ We welcome:
    cd Auto3D_pkg
    ```
 
-2. **Create a development environment**:
+2. **Create and activate a virtual environment**:
 
    ```bash
-   # Using conda (recommended)
-   conda env create -f installation.yml -n auto3d-dev
-   conda activate auto3d-dev
-
-   # Or using pip
-   python -m venv venv
-   source venv/bin/activate  # Linux/Mac
-   # or: venv\Scripts\activate  # Windows
+   python -m venv .venv
+   source .venv/bin/activate
    ```
 
-3. **Install in development mode**:
+3. **Install in editable mode with developer and optional extras**:
 
    ```bash
-   pip install -e ".[dev]"
+   pip install -e ".[ani,ase,tui,dev,docs]"
    ```
 
-4. **Install pre-commit hooks** (optional but recommended):
+   For a minimal fast-test environment without `torchani` or docs tools,
+   `pip install -e ".[dev]"` is sufficient.
+
+4. **Install pre-commit hooks** (recommended):
 
    ```bash
-   pip install pre-commit
    pre-commit install
+   ```
+
+5. **Configure `git blame` to ignore bulk formatting commits**:
+
+   ```bash
+   git config blame.ignoreRevsFile .git-blame-ignore-revs
    ```
 
 ### Verifying Your Setup
 
 ```bash
-# Run tests
-pytest tests/
-
-# Check CLI works
 auto3d --version
-
-# Build docs
-cd docs && make html
+auto3d doctor
+pytest tests/
 ```
 
-## Making Changes
+## Quality Gates & Testing
 
-### Branching Strategy
-
-1. Create a branch from `main`:
-
-   ```bash
-   git checkout -b feature/your-feature-name
-   # or: git checkout -b fix/issue-description
-   ```
-
-2. Make your changes in small, focused commits
-
-3. Keep your branch up to date:
-
-   ```bash
-   git fetch origin
-   git rebase origin/main
-   ```
-
-### Commit Messages
-
-Use clear, descriptive commit messages:
-
-```
-type: Short description (max 50 chars)
-
-Longer description if needed. Explain what and why,
-not how (the code shows how).
-
-Fixes #123
-```
-
-Types:
-- `feat`: New feature
-- `fix`: Bug fix
-- `docs`: Documentation only
-- `test`: Adding or updating tests
-- `refactor`: Code change that neither fixes a bug nor adds a feature
-- `style`: Formatting, missing semicolons, etc.
-- `chore`: Maintenance tasks
-
-### Code Quality
-
-Before committing:
+Every pull request must pass all blocking CI checks:
 
 ```bash
-# Format code
-ruff format src/ tests/
+# 1. Lint and format check (ruff is pinned at 0.15.9 across pyproject.toml, pre-commit, and CI)
+ruff check src/Auto3D/ tests/
+ruff format --check src/Auto3D/ tests/
 
-# Check linting
-ruff check src/ tests/
+# 2. Strict static type checking (blocking with 0 errors across src/Auto3D/)
+mypy --no-incremental src/Auto3D/
 
-# Type checking
-mypy src/Auto3D/
-
-# Run tests -- the smoke set only, see below
+# 3. Fast unit, contract, CLI, and architecture-boundary suite (default addopts: -m 'not slow')
 pytest tests/
 
-# Run everything
-pytest tests/ -m ""
+# 4. Real-NNP / GPU / multi-second integration suite
+pytest -m slow tests/
+
+# 5. Full suite (fast + slow)
+pytest -m "" tests/
+
+# 6. Sphinx documentation build (warnings are fatal, matching Read the Docs and CI)
+sphinx-build -b html -W --keep-going docs/source docs/build/html
 ```
 
-**`pytest tests/` does not run the suite.** `addopts` carries `-m 'not slow'`,
-and `tests/conftest.py` marks every test `slow` unless it carries
-`@pytest.mark.smoke`, so the bare command runs about 115 tests out of 2459 --
-the set CI runs on the two per-pull-request `pytest` legs. Use `-m ""` to clear
-the filter. That applies to naming a single test too: `pytest
-tests/test_x.py::test_y` deselects it unless it is a smoke test, and `pytest -m
-"" tests/test_x.py::test_y` runs it.
+### CI Checks Overview
 
-Everything else runs in the slow tier, which is four parallel jobs and a
-required status check, so a non-smoke test still has to pass before anything
-merges -- it just passes at Python 3.12 with torchani installed, rather than on
-both of the matrix legs.
+The required checks on `main` are:
 
-The first two commands above run in CI on every pull request (the `ruff` job)
-and turn it red if they fail. `ruff`, the two fast pytest legs, the
-`no-aimnet` packaging check and the slow tier are required status checks on
-`main`, and `main` requires the branch to be up to date, so the tree that
-merges is the tree CI tested.
-`mypy` runs in the same job but on the monthly schedule only, not on pull
-requests: it is advisory by construction -- it reports a known backlog of
-pre-existing errors and its step ends in `|| true`, so it has never been able
-to turn a pull request red. Run it locally with the command above; the count it
-prints depends on which optional dependencies you have installed.
+- **`ruff`**: `ruff check src/Auto3D/ tests/` and `ruff format --check src/ tests/`.
+- **`pytest (py3.11, ani=false)`** and **`pytest (py3.12, ani=true)`**: the fast
+  unit and contract suite (`pytest tests/ -m "not slow"`), plus blocking
+  `mypy --no-incremental src/Auto3D/` on the `ani=true` leg where optional
+  dependency types (`torch`, `rdkit`, `numpy`, `ase`, `torchani`) are installed.
+- **`no-aimnet (conda package environment)`**: uninstalls `aimnet` and verifies
+  bare import, test collection, potential registry/CLI/boundary tests, exit 3 on
+  `aimnet2`, and bundled-weight `ani2xt` execution.
+- **`slow tests (NNP integration)`**: partitions `@pytest.mark.slow` tests
+  across parallel shards (`tests/test_orchestration_api.py`,
+  `tests/test_potentials_security.py`, and the `rest` catch-all covering
+  `tests/test_thermo.py`), verifies exact sharding via
+  `.github/scripts/assert_slow_shards_partition.py`, and executes
+  `example/single_point_energy.ipynb` with `nbmake`.
 
-A new test is `slow` by default. If it belongs on the pull-request path --
-because it covers a public entry point, a CLI command, an exit code, config
-validation, a model contract or a layer boundary, and costs well under a second
--- mark it `@pytest.mark.smoke` and say in a comment which of those it covers.
-
-CI installs an exact `ruff` version, and the `dev` extra pins the same one, so
-`pip install -e ".[dev]"` gives you the formatter CI will check against. A
-different version may format differently even with identical settings.
-
-`ruff format` used to be documented here without anything checking it, and the
-tree drifted until running it touched 96% of the files. It was normalized in one
-commit, listed in `.git-blame-ignore-revs`. Run this once so `git blame` skips
-that commit and keeps pointing at whoever last changed the logic:
+### Running Targeted Tests
 
 ```bash
-git config blame.ignoreRevsFile .git-blame-ignore-revs
-```
+# Run one test module
+pytest tests/test_foundation_io.py
 
-GitHub's blame view picks the file up automatically; only local git needs telling.
+# Run one test function or class
+pytest tests/test_foundation_io.py::TestConfig::test_selection_config
 
-## Testing
-
-### Running Tests
-
-```bash
-# Run the fast tier (the default; the slow tier is deselected)
-pytest tests/
-
-# Run the slow tier (loads neural network potentials; several minutes)
-pytest tests/ -m slow
-
-# Run specific test file
-pytest tests/test_auto3D.py
-
-# Run specific test
-pytest tests/test_auto3D.py::test_smiles2mols
+# Run a single @pytest.mark.slow test (clear default addopts filter with -m "")
+pytest -m "" tests/test_orchestration_api.py::TestRealNNPEndToEnd
 
 # Run with coverage
 pytest --cov=Auto3D tests/
-
-# Run with verbose output
-pytest -v tests/
 ```
 
 ### Writing Tests
 
-- Add tests for new features in `tests/`
-- Follow existing test patterns
-- Use descriptive test names
-- Include edge cases
+- Mark tests that load real neural network potentials, touch GPUs, or take
+  multiple seconds with `@pytest.mark.slow`. All other unit, contract, CLI, and
+  boundary tests run in the default fast suite.
+- **Never use dotted-string `patch("Auto3D....")`**: import the target module
+  and use `unittest.mock.patch.object(mod, "name", ...)` or
+  `monkeypatch.setattr(mod, "name", ...)`. This is enforced by
+  `tests/test_architecture_boundaries.py`.
+- **Always pass `removeHs=False`** to `Chem.SDMolSupplier(path, removeHs=False)`
+  when reading 3D conformers.
+- Keep test inputs small under `tests/files/` or construct them via helpers in
+  `tests/helpers.py`.
 
 Example:
 
 ```python
 import pytest
 
-from Auto3D import Auto3DOptions
-from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D import Auto3DConfig, ConfigurationError, SelectionConfig
 
 
-def test_auto3d_options_validation():
-    """Test that Auto3DOptions validates parameters correctly."""
-    # Valid configuration
-    config = Auto3DOptions(path="test.smi", k=1)
-    assert config.k == 1
+def test_selection_config_validation() -> None:
+    """SelectionConfig defaults to top_k=1 and rejects conflicting selectors."""
+    cfg = Auto3DConfig()
+    assert cfg.potential == "aimnet2"
+    assert cfg.selection.top_k == 1
 
-    # Invalid: both k and window set. ConfigurationError derives from
-    # Auto3DError, not ValueError.
     with pytest.raises(ConfigurationError):
-        Auto3DOptions(path="test.smi", k=1, window=5.0)
+        SelectionConfig(top_k=1, window_kcal_mol=5.0)
 ```
 
-### Test Data
+## Architecture & Layer Boundaries
 
-- Use small test molecules in `tests/files/`
-- Don't commit large data files
-- Use fixtures for common test data
+Auto3D enforces a strict **7-layer acyclic DAG** verified by AST inspection in
+`tests/test_architecture_boundaries.py`. Imports must only point downward (even
+inside function bodies — zero upward imports and zero module cycles):
 
-### Benchmarking
+```text
+L6 cli/ + Auto3D/__init__.py + Auto3D/plugins.py + Auto3D/ase.py
+  -> L5 api/
+    -> L4 orchestration/
+      -> L3 engines/          (L0-L2 + PyTorch; ASE optional ONLY in engines/thermo/ase_bridge.py)
+        -> L2 domain/         (L0-L1 + RDKit + NumPy ONLY)
+          -> L1 io/           (L0 + RDKit ONLY)
+            -> L0 foundation/ (pure stdlib + pydantic ONLY)
+```
 
-`scripts/bench_optimizer.py` is an opt-in micro-benchmark for the geometry
-optimization hot loop (FIRE optimizer, batched model wrapper, bucketing). It
-lives outside `tests/`, so it never runs in the suite or gates CI. Use it to
-get a wall-clock and throughput signal before and after changes to
-`Auto3D.engines.batch_opt`:
+Key invariants:
+
+- `L0 foundation/` never imports `rdkit`, `torch`, `numpy`, or `ase`.
+- `L1 io/` and `L2 domain/` never import `torch` or `ase`.
+- `Auto3D`, `Auto3D.plugins`, and `Auto3D.ase` stay pure stdlib at import time
+  via PEP 562 lazy `__getattr__`.
+- Core runtime dependencies stay at 8 packages (`numpy`, `rdkit`, `torch`,
+  `aimnet`, `pyyaml`, `pydantic`, `typer`, `rich`). Do not reintroduce `pandas`,
+  `requests`, `tqdm`, `psutil`, or `Send2Trash`.
+
+## Extending Auto3D via Plugins
+
+Auto3D exposes typed protocols, base classes, and registrars in `Auto3D.plugins`
+backed by `importlib.metadata` entry points across five extension groups:
+
+| Entry-point group | Protocol / base | Registrar (`Auto3D.plugins`) |
+|---|---|---|
+| `auto3d.potentials` | `Potential`, `BaseAutogradPotential`, `PotentialSpec`, `PotentialFamily` | `register_potential`, `register_potential_family` |
+| `auto3d.optimizers` | `StepOptimizer` | `register_optimizer` |
+| `auto3d.isomers` | `IsomerBackend` | `register_isomer_backend` |
+| `auto3d.tautomers` | `TautomerBackend` | `register_tautomer_backend` |
+| `auto3d.thermo` | `ThermoModel` | `register_thermo_model` |
+
+External packages can declare entry points in their own `pyproject.toml`:
+
+```toml
+[project.entry-points."auto3d.potentials"]
+my-nnp = "my_package.auto3d_plugin:SPEC"
+```
+
+Verify discovery with `auto3d plugins` (zero-torch inspection).
+
+## Benchmarking
+
+`scripts/bench_optimizer.py` is an opt-in micro-benchmark for the batched
+geometry-optimization hot loop (`load_potential`, `optimize_mols`,
+`OptimizationConfig`). It lives outside `tests/`, so it never runs in the test
+suite or gates CI:
 
 ```bash
-python scripts/bench_optimizer.py --engine AIMNET --n 200 --steps 200
-python scripts/bench_optimizer.py --engine ANI2xt --n 50 --device cuda:0
+python scripts/bench_optimizer.py --potential aimnet2 --n 200 --steps 200
+python scripts/bench_optimizer.py --potential ani2xt --n 50 --device cuda:0
 ```
 
-It builds a fixed set of drug-like conformers (RDKit ETKDG, fixed seed, so the
-geometries are identical run-to-run) and reports wall time, conformers/s, and
-peak memory. Compare the numbers from two runs of the same command on the same
-machine — it is a relative regression signal, not an absolute baseline.
+It embeds a fixed seed of drug-like conformers with RDKit ETKDGv3 and reports
+wall time, conformers/s, upper-bound conformer-steps/s, and peak memory.
+Compare two runs of the same command on the same machine — do not commit
+unmeasured cross-potential speed claims or rankings into docs or code.
 
 ## Documentation
 
-### Building Docs Locally
+Build the Furo-themed Sphinx documentation locally with warnings treated as
+errors (matching CI and Read the Docs):
 
 ```bash
 pip install -e ".[ase,ani,docs]"
-make -C docs html
-# Open docs/build/html/index.html in browser
+sphinx-build -b html -W --keep-going docs/source docs/build/html
 ```
 
-The same extras CI and Read the Docs install. `ase` and `ani` are not
-documentation tools: autodoc imports the modules it documents, and the ASE and
-torchani code paths cannot be imported without them, so a `docs`-only
-environment builds an API reference with pages missing.
-
-### Documentation Style
-
-- Use reStructuredText for Sphinx docs
-- Include code examples that actually work
-- Keep explanations concise
-- Add cross-references where helpful
-
-### Docstring Format
-
-Use Google-style docstrings:
-
-```python
-def function_name(param1: str, param2: int = 0) -> bool:
-    """Short description of function.
-
-    Longer description if needed. Explain what the function
-    does, not how it does it.
-
-    Args:
-        param1: Description of param1.
-        param2: Description of param2. Defaults to 0.
-
-    Returns:
-        Description of return value.
-
-    Raises:
-        ValueError: When param1 is empty.
-
-    Example:
-        >>> result = function_name("test", 5)
-        >>> print(result)
-        True
-    """
-```
+- Install `ase` and `ani` alongside `docs` so `autodoc` can import every
+  optional module cleanly.
+- Use Google-style docstrings for public functions and classes.
+- Every `Chem.SDMolSupplier(...)` example in `docs/` must pass `removeHs=False`.
 
 ## Submitting Changes
 
-### Pull Request Process
+### Branching & Commits
 
-1. **Ensure all tests pass**:
-
-   ```bash
-   pytest tests/
-   ```
-
-2. **Update documentation** if needed
-
-3. **Push your branch**:
+1. Branch from `main`:
 
    ```bash
-   git push origin feature/your-feature-name
+   git checkout -b feature/your-feature-name
+   # or: git checkout -b fix/issue-description
    ```
 
-4. **Open a Pull Request**:
-   - Use a clear title describing the change
-   - Reference related issues (`Fixes #123`)
-   - Describe what changes you made and why
-   - Include screenshots for UI changes
-
-5. **Address review feedback**:
-   - Make requested changes
-   - Push additional commits
-   - Re-request review when ready
+2. Keep commits focused with clear messages (`feat:`, `fix:`, `docs:`, `test:`,
+   `refactor:`, `chore:`).
+3. Rebase onto the latest `origin/main` before opening or updating a PR.
 
 ### PR Checklist
 
-- [ ] Tests pass locally
-- [ ] New code has tests
-- [ ] Documentation updated (if needed)
-- [ ] Commit messages are clear
-- [ ] Branch is up to date with main
-- [ ] No unrelated changes included
+- [ ] `ruff check src/Auto3D/ tests/` and `ruff format --check src/Auto3D/ tests/` pass
+- [ ] `mypy --no-incremental src/Auto3D/` passes with 0 errors
+- [ ] `pytest tests/` passes (and `pytest -m slow tests/` when touching NNP/pipeline/thermo paths)
+- [ ] `sphinx-build -b html -W --keep-going docs/source docs/build/html` passes when touching public APIs or docs
+- [ ] New behavior is covered by tests and documented
 
 ## Style Guide
 
-### Python Style
-
-We follow PEP 8 with these specifics:
-
-- **Line length**: 100 characters max
-- **Imports**: Use `isort` ordering
-- **Formatting**: Use `ruff format`
-- **Type hints**: Required for public APIs
-
-### Code Organization
-
-```python
-# Standard library imports
-import os
-from pathlib import Path
-
-# Third-party imports
-import torch
-from rdkit import Chem
-
-# Local imports
-from Auto3D.foundation.config import Auto3DOptions
-from Auto3D.foundation.exceptions import Auto3DError
-```
-
-### Naming Conventions
-
-- `snake_case` for functions, variables, modules
-- `PascalCase` for classes
-- `UPPER_CASE` for constants
-- Descriptive names over abbreviations
-
-### Type Hints
-
-```python
-def process_molecules(
-    smiles: list[str],
-    config: Auto3DOptions,
-) -> list[Chem.Mol]:
-    """Process molecules with type hints."""
-    ...
-```
+- **Line length**: 100 characters max (`ruff format`)
+- **Imports**: Standard library, third-party, then `Auto3D` (enforced by Ruff `I`)
+- **Typing**: Strict PEP 484 / PEP 604 type hints (`X | Y`, `from __future__ import annotations`); `mypy --no-incremental src/Auto3D/` must pass with 0 errors
+- **Naming**: `snake_case` for functions/modules/variables and canonical potential/property identifiers, `PascalCase` for classes, `UPPER_CASE` for constants
 
 ## Getting Help
 
-- **Questions**: Open a [Discussion](https://github.com/isayevlab/Auto3D_pkg/discussions)
-- **Bugs**: Open an [Issue](https://github.com/isayevlab/Auto3D_pkg/issues)
+- **Questions**: [GitHub Discussions](https://github.com/isayevlab/Auto3D_pkg/discussions)
+- **Bugs**: [GitHub Issues](https://github.com/isayevlab/Auto3D_pkg/issues)
 - **Security**: See [SECURITY.md](SECURITY.md)
-
-## Recognition
-
-Contributors are recognized in:
-- Release notes
-- The contributors list
 
 Thank you for contributing to Auto3D!
