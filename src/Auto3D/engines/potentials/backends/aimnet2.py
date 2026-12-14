@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-import yaml
-
 from Auto3D.engines.potentials.spec import (
-    BackendDisplay,
-    BackendSpec,
+    CacheStatus,
     Capabilities,
     DependencySpec,
+    PotentialDisplay,
+    PotentialSpec,
 )
-from Auto3D.foundation.exceptions import ConfigurationError, ModelLoadError, NumericalError
+from Auto3D.foundation.exceptions import ConfigurationError, NumericalError, PotentialLoadError
 from Auto3D.foundation.logging import get_logger
 
 if TYPE_CHECKING:
@@ -96,18 +97,18 @@ _FALLBACK_CAPS: Final[Capabilities] = Capabilities(
     species_pad=0,
 )
 
-_DISPLAY_DEFAULT: Final[BackendDisplay] = BackendDisplay(
+_DISPLAY_DEFAULT: Final[PotentialDisplay] = PotentialDisplay(
     title="AIMNet2",
     description="Neural network potential for organic and main-group chemistry (wB97M-D3).",
     networks_per_step="1",
     accuracy="Best for organic molecules",
     reference="https://github.com/isayevlab/AIMNet2",
     notes=(
-        "Default engine (recommended); supports charged and neutral species.",
+        "Default potential (recommended); supports charged and neutral species.",
         "Weights auto-download into ~/.cache/aimnet on first use.",
     ),
 )
-_DISPLAY_2025: Final[BackendDisplay] = BackendDisplay(
+_DISPLAY_2025: Final[PotentialDisplay] = PotentialDisplay(
     title="aimnet2-2025",
     description="AIMNet2 model trained on B97-3c with improved non-covalent interactions.",
     networks_per_step="1",
@@ -115,7 +116,7 @@ _DISPLAY_2025: Final[BackendDisplay] = BackendDisplay(
     reference="https://github.com/isayevlab/aimnetcentral",
     notes=("B97-3c level of theory; auto-downloaded into ~/.cache/aimnet.",),
 )
-_DISPLAY_NSE: Final[BackendDisplay] = BackendDisplay(
+_DISPLAY_NSE: Final[PotentialDisplay] = PotentialDisplay(
     title="aimnet2-nse",
     description="Spin-aware open-shell AIMNet2 neural network potential (NSE).",
     networks_per_step="1",
@@ -126,7 +127,7 @@ _DISPLAY_NSE: Final[BackendDisplay] = BackendDisplay(
         "Set explicit SDF 'multiplicity' for diradicals or closed-shell-drawn triplets.",
     ),
 )
-_DISPLAY_PD: Final[BackendDisplay] = BackendDisplay(
+_DISPLAY_PD: Final[PotentialDisplay] = PotentialDisplay(
     title="aimnet2-pd",
     description="AIMNet2 model with palladium support for organometallic catalysis.",
     networks_per_step="1",
@@ -143,7 +144,7 @@ _FAMILY_CAPABILITIES: Final[dict[str, Capabilities]] = {
     "pd": _PD_CAPS,
     "rxn": _RXN_CAPS,
 }
-_FAMILY_DISPLAY: Final[dict[str, BackendDisplay]] = {
+_FAMILY_DISPLAY: Final[dict[str, PotentialDisplay]] = {
     "wb97m-d3": _DISPLAY_DEFAULT,
     "b973c-d3": _DISPLAY_DEFAULT,
     "b973c-2025-d3": _DISPLAY_2025,
@@ -161,16 +162,33 @@ def _model_cache_dir() -> str:
 
 
 def _aimnet_registry_path() -> Path | None:
-    import aimnet
+    """Locate ``aimnet``'s ``model_registry.yaml`` without executing ``aimnet`` imports."""
+    if "aimnet" in sys.modules:
+        mod = sys.modules["aimnet"]
+        pkg_file = getattr(mod, "__file__", None) if mod is not None else None
+        if not pkg_file:
+            return None
+        return Path(pkg_file).resolve().parent / "calculators" / "model_registry.yaml"
 
-    pkg_file = getattr(aimnet, "__file__", None)
-    if not pkg_file:
+    try:
+        spec = importlib.util.find_spec("aimnet")
+    except (ImportError, ValueError):
         return None
-    return Path(pkg_file).resolve().parent / "calculators" / "model_registry.yaml"
+    if spec is None:
+        return None
+    if spec.origin:
+        return Path(spec.origin).resolve().parent / "calculators" / "model_registry.yaml"
+    if spec.submodule_search_locations:
+        first = next(iter(spec.submodule_search_locations), None)
+        if first:
+            return Path(first).resolve() / "calculators" / "model_registry.yaml"
+    return None
 
 
 def _load_aimnet_registry(path: Path | None = None) -> dict[str, Any] | None:
     """Read aimnet's model_registry.yaml directly without importing ``aimnet.calculators``."""
+    import yaml
+
     try:
         reg_path = path if path is not None else _aimnet_registry_path()
         if reg_path is None:
@@ -214,6 +232,58 @@ def _cached_model_is_valid(cfg: dict[str, Any], cache_dir: str) -> bool:
     return digest.hexdigest() == expected
 
 
+def _cache_status_aimnet2(name: str) -> CacheStatus:
+    """Inspect local AIMNet2 weight cache readiness without importing torch or network code."""
+    cache_dir = _model_cache_dir()
+    cache_root = Path(cache_dir)
+    if not AIMNET_DEPENDENCY.is_available():
+        return CacheStatus(
+            cached=False,
+            path=cache_root,
+            detail="aimnet package not installed",
+        )
+    registry = _load_aimnet_registry()
+    if registry is None:
+        return CacheStatus(
+            cached=None,
+            path=cache_root,
+            detail="AIMNet2 model registry unavailable",
+        )
+    resolved_key = _resolve_in_registry(name, registry)
+    if resolved_key is None:
+        return CacheStatus(
+            cached=None,
+            path=cache_root,
+            detail=f"model {name!r} not found in AIMNet2 registry",
+        )
+    cfg = registry["models"].get(resolved_key)
+    file_name = cfg.get("file") if isinstance(cfg, dict) else None
+    if not isinstance(file_name, str):
+        return CacheStatus(
+            cached=None,
+            path=cache_root,
+            detail="artifact filename missing from AIMNet2 registry",
+        )
+    artifact_path = cache_root / file_name
+    if not artifact_path.is_file():
+        return CacheStatus(
+            cached=False,
+            path=artifact_path,
+            detail="not cached (auto-downloads on first use)",
+        )
+    if isinstance(cfg, dict) and _cached_model_is_valid(cfg, cache_dir):
+        return CacheStatus(
+            cached=True,
+            path=artifact_path,
+            detail="cached (SHA-256 verified)",
+        )
+    return CacheStatus(
+        cached=False,
+        path=artifact_path,
+        detail="cached artifact failed SHA-256 verification",
+    )
+
+
 def _is_requests_exception(exc: BaseException) -> bool:
     """Detect ``requests`` exceptions without importing ``requests``."""
     return any(cls.__module__.startswith("requests") for cls in type(exc).__mro__)
@@ -227,17 +297,22 @@ def preflight_aimnet2(canonical: str, offline: bool = False) -> None:
     """
     cache_dir = _model_cache_dir()
     registry = _load_aimnet_registry()
-    cfg = registry["models"].get(canonical) if registry is not None else None
+    resolved_key = _resolve_in_registry(canonical, registry) if registry is not None else None
+    cfg = (
+        registry["models"].get(resolved_key)
+        if registry is not None and resolved_key is not None
+        else None
+    )
     if isinstance(cfg, dict) and _cached_model_is_valid(cfg, cache_dir):
         return
 
     if offline:
         expected_file = cfg.get("file") if isinstance(cfg, dict) else None
         file_hint = f" (expected {expected_file!r})" if isinstance(expected_file, str) else ""
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Offline mode is active and no verified cached artifact exists for {canonical!r}"
             f"{file_hint} in {cache_dir!r} (override with AIMNET_CACHE_DIR).",
-            model_name=canonical,
+            potential_name=canonical,
             cache_dir=cache_dir,
         )
 
@@ -252,46 +327,46 @@ def preflight_aimnet2(canonical: str, offline: bool = False) -> None:
         if "checksum" not in low:
             raise
         if "http://" in low or "https://" in low:
-            raise ModelLoadError(
+            raise PotentialLoadError(
                 f"Downloaded artifact for {canonical!r} failed SHA-256 verification: {msg}. "
                 f"Retry or pre-populate {cache_dir!r} (override with AIMNET_CACHE_DIR).",
-                model_name=canonical,
+                potential_name=canonical,
                 cache_dir=cache_dir,
             ) from exc
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Cached artifact for {canonical!r} failed SHA-256 verification: {msg}. "
             f"Remove the corrupted file from {cache_dir!r} (override with AIMNET_CACHE_DIR) "
             "and rerun to re-download it.",
-            model_name=canonical,
+            potential_name=canonical,
             cache_dir=cache_dir,
         ) from exc
     except (ConnectionError, TimeoutError) as exc:
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Network error downloading {canonical!r}: {exc}. Check connectivity or "
             f"pre-populate {cache_dir!r} (override with AIMNET_CACHE_DIR).",
-            model_name=canonical,
+            potential_name=canonical,
             cache_dir=cache_dir,
         ) from exc
     except OSError as exc:
         if _is_requests_exception(exc):
-            raise ModelLoadError(
+            raise PotentialLoadError(
                 f"Network error downloading {canonical!r}: {exc}. Check connectivity or "
                 f"pre-populate {cache_dir!r} (override with AIMNET_CACHE_DIR).",
-                model_name=canonical,
+                potential_name=canonical,
                 cache_dir=cache_dir,
             ) from exc
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Cannot read or write AIMNet2 cache directory {cache_dir!r} for {canonical!r} "
             f"(override with AIMNET_CACHE_DIR): {exc}",
-            model_name=canonical,
+            potential_name=canonical,
             cache_dir=cache_dir,
         ) from exc
     except Exception as exc:
         if _is_requests_exception(exc):
-            raise ModelLoadError(
+            raise PotentialLoadError(
                 f"Network error downloading {canonical!r}: {exc}. Check connectivity or "
                 f"pre-populate {cache_dir!r} (override with AIMNET_CACHE_DIR).",
-                model_name=canonical,
+                potential_name=canonical,
                 cache_dir=cache_dir,
             ) from exc
         raise
@@ -299,6 +374,8 @@ def preflight_aimnet2(canonical: str, offline: bool = False) -> None:
 
 def _infer_family_tag(canonical: str) -> str | None:
     low = canonical.casefold()
+    if low == "aimnet2":
+        return "wb97m-d3"
     if "rxn" in low:
         return "rxn"
     if "pd" in low:
@@ -317,10 +394,10 @@ def _make_aimnet_spec(
     family_tag: str | None,
     *,
     aliases: tuple[str, ...] = (),
-) -> BackendSpec:
+) -> PotentialSpec:
     caps = _FAMILY_CAPABILITIES.get(family_tag or "", _FALLBACK_CAPS)
     display = _FAMILY_DISPLAY.get(family_tag or "", _DISPLAY_DEFAULT)
-    return BackendSpec(
+    return PotentialSpec(
         name=name,
         loader=_load_aimnet2,
         capabilities=caps,
@@ -328,27 +405,25 @@ def _make_aimnet_spec(
         aliases=aliases,
         dependency=AIMNET_DEPENDENCY,
         preflight=preflight_aimnet2,
+        cache_checker=_cache_status_aimnet2,
     )
 
 
 class AIMNet2Family:
-    """Dynamic backend family backed by ``aimnet``'s model registry."""
+    """Dynamic potential family backed by ``aimnet``'s model registry."""
 
     prefix: str = "aimnet2"
 
-    def featured_specs(self) -> tuple[BackendSpec, ...]:
-        return (
-            _make_aimnet_spec("aimnet2", "wb97m-d3", aliases=("aimnet",)),
-            _make_aimnet_spec("aimnet2-2025", "b973c-2025-d3"),
-            _make_aimnet_spec("aimnet2-nse", "nse"),
-            _make_aimnet_spec("aimnet2-pd", "pd"),
-        )
+    def featured_specs(self) -> tuple[PotentialSpec, ...]:
+        return tuple(_FEATURED_SPECS.values())
 
-    def resolve(self, name: str) -> BackendSpec | None:
+    def resolve(self, name: str) -> PotentialSpec | None:
         lowered = name.strip().casefold()
-        is_prefixed = lowered == "aimnet" or lowered.startswith("aimnet")
-        candidate = "aimnet2" if lowered == "aimnet" else lowered
+        featured = _FEATURED_SPECS.get(lowered)
+        if featured is not None:
+            return featured
 
+        is_prefixed = lowered.startswith("aimnet2")
         if not AIMNET_DEPENDENCY.is_available():
             if is_prefixed:
                 AIMNET_DEPENDENCY.require()
@@ -356,7 +431,7 @@ class AIMNet2Family:
 
         registry = _load_aimnet_registry()
         if registry is not None:
-            canonical = _resolve_in_registry(candidate, registry)
+            canonical = _resolve_in_registry(lowered, registry)
             if canonical is None:
                 return None
             cfg = registry["models"].get(canonical)
@@ -368,7 +443,7 @@ class AIMNet2Family:
         from aimnet.calculators.model_registry import resolve_registry_model_name
 
         try:
-            canonical = str(resolve_registry_model_name(candidate))
+            canonical = str(resolve_registry_model_name(lowered))
         except ValueError:
             return None
         return _make_aimnet_spec(canonical, _infer_family_tag(canonical))
@@ -383,7 +458,7 @@ class AIMNet2Potential:
         device: torch.device | None = None,
         *,
         compile_model: bool = False,
-        spec: BackendSpec | None = None,
+        spec: PotentialSpec | None = None,
     ) -> None:
         import torch
 
@@ -403,12 +478,15 @@ class AIMNet2Potential:
         self._spec = (
             spec
             if spec is not None
-            else _make_aimnet_spec(model_name, _infer_family_tag(model_name))
+            else (
+                AIMNet2Family().resolve(model_name)
+                or _make_aimnet_spec(model_name, _infer_family_tag(model_name))
+            )
         )
         self._warned_open_shell = False
 
     @property
-    def spec(self) -> BackendSpec:
+    def spec(self) -> PotentialSpec:
         return self._spec
 
     @property
@@ -531,7 +609,7 @@ class AIMNet2Potential:
         return hessian
 
     def to_double(self) -> None:
-        raise NotImplementedError(
+        raise ConfigurationError(
             "AIMNet2 has no float64 form: it runs in float32 and provides analytic_hessian()."
         )
 
@@ -545,3 +623,11 @@ def _load_aimnet2(
     family = AIMNet2Family()
     spec = family.resolve(name)
     return AIMNet2Potential(name, device, compile_model=compile_model, spec=spec)
+
+
+_FEATURED_SPECS: Final[dict[str, PotentialSpec]] = {
+    "aimnet2": _make_aimnet_spec("aimnet2", "wb97m-d3"),
+    "aimnet2-2025": _make_aimnet_spec("aimnet2-2025", "b973c-2025-d3"),
+    "aimnet2-nse": _make_aimnet_spec("aimnet2-nse", "nse"),
+    "aimnet2-pd": _make_aimnet_spec("aimnet2-pd", "pd"),
+}

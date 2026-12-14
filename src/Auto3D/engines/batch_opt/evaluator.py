@@ -17,6 +17,11 @@ logger = get_logger(__name__)
 
 _T = TypeVar("_T")
 
+__all__ = [
+    "BatchedEvaluator",
+    "is_oom_error",
+]
+
 
 def is_oom_error(exc: BaseException) -> bool:
     """Return True for a CUDA OOM error (typed ``OutOfMemoryError`` or matching ``RuntimeError``)."""

@@ -35,12 +35,7 @@ if TYPE_CHECKING:
     import ase
     from ase.calculators.calculator import Calculator as _ASECalculatorBase
 else:
-    try:
-        from ase.calculators.calculator import Calculator as _ASECalculatorBase
-    except ModuleNotFoundError as _exc:
-        if (_exc.name or "").split(".")[0] != "ase":
-            raise
-        _ASECalculatorBase = object
+    _ASECalculatorBase = object
 
 __all__ = [
     "ASEBFGSRelaxer",
@@ -76,13 +71,8 @@ def mol_to_atoms(
     return atoms
 
 
-class Auto3DCalculator(_ASECalculatorBase):
-    """ASE ``Calculator`` wrapping any Auto3D :class:`Potential`.
-
-    Stores ``charge`` and ``multiplicity`` inside ASE's ``self.parameters`` with
-    ``discard_results_on_any_change = True`` so cached energies and forces always
-    invalidate when charge or spin state changes.
-    """
+class _Auto3DCalculatorImpl(_ASECalculatorBase):
+    """Implementation base for :class:`Auto3DCalculator` (zero top-level ``ase`` import)."""
 
     implemented_properties = ["energy", "forces"]
     discard_results_on_any_change = True
@@ -186,6 +176,56 @@ class Auto3DCalculator(_ASECalculatorBase):
         )
 
 
+if TYPE_CHECKING:
+
+    class Auto3DCalculator(_Auto3DCalculatorImpl):
+        """ASE ``Calculator`` wrapping any Auto3D :class:`Potential`.
+
+        Stores ``charge`` and ``multiplicity`` inside ASE's ``self.parameters`` with
+        ``discard_results_on_any_change = True`` so cached energies and forces always
+        invalidate when charge or spin state changes.
+        """
+
+    def _get_auto3d_calculator_class() -> type[Auto3DCalculator]: ...
+else:
+    _AUTO3D_CALCULATOR_CLS: type[Any] | None = None
+
+    def _get_auto3d_calculator_class() -> type[Any]:
+        global _AUTO3D_CALCULATOR_CLS
+        if _AUTO3D_CALCULATOR_CLS is not None:
+            return _AUTO3D_CALCULATOR_CLS
+        try:
+            from ase.calculators.calculator import Calculator
+
+            base_cls: type[Any] = Calculator
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] != "ase":
+                raise
+            base_cls = object
+
+        class Auto3DCalculator(_Auto3DCalculatorImpl, base_cls):
+            """ASE ``Calculator`` wrapping any Auto3D :class:`Potential`.
+
+            Stores ``charge`` and ``multiplicity`` inside ASE's ``self.parameters`` with
+            ``discard_results_on_any_change = True`` so cached energies and forces always
+            invalidate when charge or spin state changes.
+            """
+
+        Auto3DCalculator.__module__ = __name__
+        Auto3DCalculator.__qualname__ = "Auto3DCalculator"
+        _AUTO3D_CALCULATOR_CLS = Auto3DCalculator
+        return Auto3DCalculator
+
+    def __getattr__(name: str) -> Any:
+        if name == "Auto3DCalculator":
+            return _get_auto3d_calculator_class()
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(__all__) | {n for n in globals() if not n.startswith("_")})
+
+
 @dataclass(frozen=True, slots=True)
 class ASEBFGSRelaxer:
     """Single-molecule relaxer delegating to ``ase.optimize.BFGS``."""
@@ -218,7 +258,9 @@ class ASEBFGSRelaxer:
         )
         n_atoms = int(pos.shape[0])
         atoms = ase.Atoms(numbers=[int(z) for z in atomic_numbers], positions=pos)
-        atoms.calc = Auto3DCalculator(potential, charge=charge, multiplicity=multiplicity)
+        atoms.calc = _get_auto3d_calculator_class()(
+            potential, charge=charge, multiplicity=multiplicity
+        )
 
         if n_atoms == 1:
             energy_ev = float(atoms.get_potential_energy())
@@ -234,7 +276,7 @@ class ASEBFGSRelaxer:
 
         initial_forces = np.asarray(atoms.get_forces(), dtype=np.float64)
         initial_fmax = float(np.max(np.linalg.norm(initial_forces, axis=1)))
-        if initial_fmax <= tol:
+        if initial_fmax <= tol or limit == 0:
             return RelaxResult(
                 coords=np.array(atoms.get_positions(), dtype=np.float64, copy=True),
                 energy_ev=float(atoms.get_potential_energy()),

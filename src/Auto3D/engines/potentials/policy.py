@@ -8,20 +8,29 @@ from rdkit import Chem
 from rdkit.Chem import rdmolops
 
 from Auto3D.domain.multiplicity import electron_count
-from Auto3D.engines.potentials.spec import BackendSpec, format_elements
+from Auto3D.engines.potentials.spec import PotentialSpec, format_elements
 from Auto3D.foundation.exceptions import ConfigurationError
 from Auto3D.foundation.logging import get_logger
+from Auto3D.foundation.properties import PropertyKey
 from Auto3D.io.records import record_name
+from Auto3D.io.results import ValidationIssue
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "check_molecule_compatibility",
+    "is_open_shell",
+    "is_zwitterion",
+    "validate_molecules",
+]
 
 
 def _explicit_valid_multiplicity(mol: Chem.Mol) -> int | None:
     """Return a valid explicit ``multiplicity`` property without mutating ``mol``."""
-    if not mol.HasProp("multiplicity"):
+    if not mol.HasProp(PropertyKey.MULTIPLICITY):
         return None
     try:
-        value = int(mol.GetProp("multiplicity"))
+        value = int(mol.GetProp(PropertyKey.MULTIPLICITY))
     except (ValueError, TypeError):
         return None
     n_electrons = electron_count(mol)
@@ -59,15 +68,97 @@ def is_zwitterion(mol: Chem.Mol) -> bool:
     return free_cation and free_anion
 
 
+def check_molecule_compatibility(
+    mols: Chem.Mol | Iterable[Chem.Mol],
+    spec: PotentialSpec,
+) -> list[ValidationIssue]:
+    """Check ``mols`` against ``spec.capabilities`` without raising or emitting logs.
+
+    Returns structured :class:`ValidationIssue` entries: ``severity="error"`` for
+    hard capability violations (unsupported elements, formal charges, rejected open-shell
+    species) and ``severity="warning"`` for chemical advisories (zwitterions on
+    neutral-only potentials, open-shell species on single-channel potentials).
+    """
+    mol_list = [mols] if isinstance(mols, Chem.Mol) else list(mols)
+    caps = spec.capabilities
+    issues: list[ValidationIssue] = []
+
+    for mol in mol_list:
+        name = record_name(mol, fallback="<unnamed>")
+        if caps.elements is not None:
+            extra = {int(a.GetAtomicNum()) for a in mol.GetAtoms()} - caps.elements
+            if extra:
+                issues.append(
+                    ValidationIssue(
+                        line=None,
+                        id=name,
+                        reason=(
+                            f"unsupported element(s) {format_elements(extra)} "
+                            f"(supported: {format_elements(caps.elements)})"
+                        ),
+                        severity="error",
+                    )
+                )
+        if not caps.supports_charge and rdmolops.GetFormalCharge(mol) != 0:
+            issues.append(
+                ValidationIssue(
+                    line=None,
+                    id=name,
+                    reason=(f"nonzero formal charge ({spec.name} supports neutral molecules only)"),
+                    severity="error",
+                )
+            )
+        open_shell = is_open_shell(mol)
+        if caps.reject_open_shell and open_shell:
+            issues.append(
+                ValidationIssue(
+                    line=None,
+                    id=name,
+                    reason=(
+                        f"open-shell / radical species ({spec.name} supports "
+                        "closed-shell singlets only)"
+                    ),
+                    severity="error",
+                )
+            )
+        if not caps.supports_charge and is_zwitterion(mol):
+            issues.append(
+                ValidationIssue(
+                    line=None,
+                    id=name,
+                    reason=(
+                        f"net-zero zwitterion on neutral-only potential {spec.name}; "
+                        "consider 'aimnet2'"
+                    ),
+                    severity="warning",
+                )
+            )
+        if not caps.reject_open_shell and not caps.supports_spin and open_shell:
+            issues.append(
+                ValidationIssue(
+                    line=None,
+                    id=name,
+                    reason=(
+                        f"open-shell species on single-channel potential {spec.name}; "
+                        "select 'aimnet2-nse' for spin-aware evaluation"
+                    ),
+                    severity="warning",
+                )
+            )
+
+    return issues
+
+
 def validate_molecules(
     mols: Chem.Mol | Iterable[Chem.Mol],
-    spec: BackendSpec,
+    spec: PotentialSpec,
 ) -> None:
     """Validate that ``spec`` can represent every molecule in ``mols``.
 
     Enforces element coverage, charge support, and open-shell rejection strictly from
     ``spec.capabilities``. Emits at most one advisory warning per call for net-zero
-    zwitterions on neutral-only models and for open-shell species on single-channel models.
+    zwitterions on neutral-only potentials and for open-shell species on single-channel
+    potentials.
 
     Raises:
         ConfigurationError: One or more molecules violate ``spec.capabilities``.

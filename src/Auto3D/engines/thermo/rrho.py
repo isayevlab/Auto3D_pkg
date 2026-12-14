@@ -2,23 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
-import numpy as np
-
-from Auto3D.engines.thermo.properties import (
-    GeometryClass,
-    MolecularGeometry,
-    inertia_tensor_and_moments,
-)
-from Auto3D.engines.thermo.vibrations import VibrationSpectrum
 from Auto3D.foundation.constants import (
     AMU_KG,
     ANGSTROM_M,
     BOLTZMANN_K,
+    DEFAULT_LOW_FREQ_CUTOFF_CM,
     ELECTRON_CHARGE_C,
     EV_TO_HARTREE,
     GAS_CONSTANT_EV_PER_K,
@@ -29,7 +23,10 @@ from Auto3D.foundation.constants import (
 from Auto3D.foundation.exceptions import ConfigurationError, NumericalError
 from Auto3D.foundation.registry import Registry
 
-DEFAULT_LOW_FREQ_CUTOFF_CM: Final[float] = 100.0
+if TYPE_CHECKING:
+    from Auto3D.engines.thermo.properties import GeometryClass, MolecularGeometry
+    from Auto3D.engines.thermo.vibrations import VibrationSpectrum
+
 DEFAULT_GRIMME_ALPHA: Final[float] = 4.0
 DEFAULT_GRIMME_B_AV_KG_M2: Final[float] = 1e-44
 
@@ -37,6 +34,22 @@ DEFAULT_GRIMME_B_AV_KG_M2: Final[float] = 1e-44
 _WAVENUMBER_TO_EV: Final[float] = PLANCK_H * SPEED_OF_LIGHT_CM / ELECTRON_CHARGE_C
 _EXP_OVERFLOW_GUARD: Final[float] = 700.0
 _VALID_ROTORS: Final[frozenset[str]] = frozenset({"monatomic", "linear", "nonlinear"})
+
+__all__ = [
+    "DEFAULT_GRIMME_ALPHA",
+    "DEFAULT_GRIMME_B_AV_KG_M2",
+    "DEFAULT_LOW_FREQ_CUTOFF_CM",
+    "GrimmeQRRHOModel",
+    "RRHOModel",
+    "THERMO_MODELS",
+    "ThermoModel",
+    "ThermoTerms",
+    "TruhlarQRRHOModel",
+    "create_thermo_model",
+    "list_thermo_models",
+    "register_thermo_model",
+    "unregister_thermo_model",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +92,7 @@ class ThermoTerms:
         return self.gibbs_ev * EV_TO_HARTREE
 
 
+@runtime_checkable
 class ThermoModel(Protocol):
     """Contract for ideal-gas / quasi-harmonic thermochemistry models."""
 
@@ -152,6 +166,10 @@ def _rotational_enthalpy_and_entropy(
     """Return ``(H_rot, S_rot)`` in ``(eV, eV/K)`` for monatomic, linear, or nonlinear rotors."""
     if rotor_geometry == "monatomic":
         return 0.0, 0.0
+
+    import numpy as np
+
+    from Auto3D.engines.thermo.properties import inertia_tensor_and_moments
 
     moments, _ = inertia_tensor_and_moments(geometry.coords_angstrom, geometry.masses_amu)
     si_scale = AMU_KG * (ANGSTROM_M**2)
@@ -432,17 +450,49 @@ class GrimmeQRRHOModel:
         )
 
 
-def _build_rrho(*, low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM) -> ThermoModel:
+def _build_rrho(
+    *,
+    low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM,
+    **model_options: Any,
+) -> ThermoModel:
     _validate_finite_float(low_freq_cutoff_cm, "low_freq_cutoff_cm", positive=False)
+    if model_options:
+        unknown = ", ".join(repr(k) for k in sorted(model_options))
+        raise ConfigurationError(f"Thermo model 'rrho' does not accept model_options: {unknown}.")
     return RRHOModel()
 
 
-def _build_truhlar(*, low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM) -> ThermoModel:
+def _build_truhlar(
+    *,
+    low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM,
+    **model_options: Any,
+) -> ThermoModel:
+    if model_options:
+        unknown = ", ".join(repr(k) for k in sorted(model_options))
+        raise ConfigurationError(
+            f"Thermo model 'truhlar' does not accept model_options: {unknown}."
+        )
     return TruhlarQRRHOModel(cutoff_cm=low_freq_cutoff_cm)
 
 
-def _build_grimme(*, low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM) -> ThermoModel:
-    return GrimmeQRRHOModel(cutoff_cm=low_freq_cutoff_cm)
+def _build_grimme(
+    *,
+    low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM,
+    alpha: float = DEFAULT_GRIMME_ALPHA,
+    b_av_kg_m2: float = DEFAULT_GRIMME_B_AV_KG_M2,
+    **model_options: Any,
+) -> ThermoModel:
+    if model_options:
+        unknown = ", ".join(repr(k) for k in sorted(model_options))
+        raise ConfigurationError(
+            f"Thermo model 'grimme' received unknown model_options: {unknown}. "
+            "Supported options: 'alpha', 'b_av_kg_m2'."
+        )
+    return GrimmeQRRHOModel(
+        cutoff_cm=low_freq_cutoff_cm,
+        alpha=_validate_finite_float(alpha, "alpha", positive=True),
+        b_av_kg_m2=_validate_finite_float(b_av_kg_m2, "b_av_kg_m2", positive=True),
+    )
 
 
 THERMO_MODELS: Registry[Callable[..., ThermoModel], str] = Registry(
@@ -450,17 +500,109 @@ THERMO_MODELS: Registry[Callable[..., ThermoModel], str] = Registry(
     case_insensitive=True,
     entry_point_group="auto3d.thermo",
 )
-THERMO_MODELS.register("rrho", _build_rrho, "Unfloored harmonic rigid-rotor ideal-gas RRHO")
-THERMO_MODELS.register("truhlar", _build_truhlar, "Truhlar entropy-only quasi-harmonic RRHO")
-THERMO_MODELS.register("grimme", _build_grimme, "Grimme (2012) damped free-rotor qRRHO")
+
+
+def register_thermo_model(
+    name: str,
+    factory: Callable[..., ThermoModel],
+    *,
+    aliases: tuple[str, ...] = (),
+    meta: str | None = None,
+    replace: bool = False,
+) -> None:
+    """Register a thermochemistry model factory under ``name``."""
+    if not isinstance(name, str) or not name.strip():
+        raise ConfigurationError("Thermo model name must be a non-empty string.")
+    if not callable(factory):
+        raise ConfigurationError(
+            f"Thermo model factory for {name!r} must be callable, got {type(factory).__name__}."
+        )
+    THERMO_MODELS.register(
+        name.strip(),
+        factory,
+        "" if meta is None else meta,
+        aliases=tuple(aliases),
+        replace=replace,
+    )
+
+
+def unregister_thermo_model(name: str) -> bool:
+    """Unregister a thermochemistry model by canonical name or alias."""
+    return THERMO_MODELS.unregister(name.strip())
+
+
+def list_thermo_models() -> tuple[str, ...]:
+    """Return canonical names of all registered thermochemistry models sorted alphabetically."""
+    return tuple(THERMO_MODELS.names())
+
+
+register_thermo_model(
+    "rrho",
+    _build_rrho,
+    meta="Unfloored harmonic rigid-rotor ideal-gas RRHO",
+)
+register_thermo_model(
+    "truhlar",
+    _build_truhlar,
+    meta="Truhlar entropy-only quasi-harmonic RRHO",
+)
+register_thermo_model(
+    "grimme",
+    _build_grimme,
+    meta="Grimme (2012) damped free-rotor qRRHO",
+)
 
 
 def create_thermo_model(
     name: str,
     *,
     low_freq_cutoff_cm: float = DEFAULT_LOW_FREQ_CUTOFF_CM,
+    **model_options: Any,
 ) -> ThermoModel:
     """Resolve and instantiate a registered thermochemistry model by ``name``."""
-    _validate_finite_float(low_freq_cutoff_cm, "low_freq_cutoff_cm", positive=False)
-    factory = THERMO_MODELS.resolve(name.strip())
-    return factory(low_freq_cutoff_cm=low_freq_cutoff_cm)
+    if not isinstance(name, str) or not name.strip():
+        raise ConfigurationError("Thermo model name must be a non-empty string.")
+    cutoff = _validate_finite_float(low_freq_cutoff_cm, "low_freq_cutoff_cm", positive=False)
+    entry = THERMO_MODELS.entry(name.strip())
+    factory = entry.value
+
+    try:
+        sig: inspect.Signature | None = inspect.signature(factory)
+    except (TypeError, ValueError):
+        sig = None
+
+    accepts_cutoff = True
+    if sig is not None:
+        accepts_var_kw = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+        kw_names = {
+            param_name
+            for param_name, param in sig.parameters.items()
+            if param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        }
+        accepts_cutoff = accepts_var_kw or "low_freq_cutoff_cm" in kw_names
+        if model_options and not accepts_var_kw:
+            allowed = kw_names - {"low_freq_cutoff_cm"}
+            unknown = sorted(k for k in model_options if k not in allowed)
+            if unknown:
+                joined = ", ".join(repr(k) for k in unknown)
+                raise ConfigurationError(
+                    f"Thermo model {entry.name!r} received unsupported model_options: {joined}."
+                )
+
+    if accepts_cutoff:
+        model = factory(low_freq_cutoff_cm=cutoff, **model_options)
+    else:
+        model = factory(**model_options)
+
+    if not isinstance(model, ThermoModel):
+        raise ConfigurationError(
+            f"Thermo model factory for {entry.name!r} returned {type(model).__name__}, "
+            "which does not satisfy the ThermoModel protocol."
+        )
+    return model

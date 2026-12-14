@@ -13,7 +13,7 @@ from rdkit.Chem.EnumerateStereoisomers import (
 )
 from rdkit.Geometry import Point3D
 
-from Auto3D.domain.properties import STEREO_CHANGED_PROP
+from Auto3D.domain.properties import is_stereo_changed, set_stereo_changed
 from Auto3D.foundation.logging import get_logger
 
 logger = get_logger(__name__)
@@ -205,16 +205,14 @@ def apply_optimized_coords(
     coords: Sequence[Sequence[float]],
     conf_id: int = -1,
 ) -> bool:
-    """Overwrite conformer coordinates and stamp ``Stereo_changed`` if 3D stereo changed."""
+    """Overwrite conformer coordinates and stamp :attr:`PropertyKey.STEREO_CHANGED`."""
     before = stereo_descriptors_from_3d(mol, conf_id=conf_id)
     set_conformer_positions(mol, coords, conf_id=conf_id)
     preserved = stereo_descriptors_from_3d(mol, conf_id=conf_id) == before
-    mol.SetProp(STEREO_CHANGED_PROP, str(not preserved))
+    set_stereo_changed(mol, not preserved)
     return preserved
 
 
 def stereo_preserved(mol: Chem.Mol) -> bool:
-    """Return True unless ``mol`` explicitly carries ``Stereo_changed=True``."""
-    if not mol.HasProp(STEREO_CHANGED_PROP):
-        return True
-    return str(mol.GetProp(STEREO_CHANGED_PROP)).strip().lower() != "true"
+    """Return True unless ``mol`` explicitly carries ``stereo_changed=True``."""
+    return not is_stereo_changed(mol)

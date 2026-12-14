@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Final, Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -24,6 +24,7 @@ __all__ = [
     "DEFAULT_BFGS_ALPHA",
     "DEFAULT_BFGS_MAXSTEP",
     "NativeBFGSRelaxer",
+    "NoOpRelaxer",
     "RelaxResult",
     "SingleMolRelaxer",
 ]
@@ -40,6 +41,7 @@ class RelaxResult:
     converged: bool
 
 
+@runtime_checkable
 class SingleMolRelaxer(Protocol):
     """Contract for single-molecule geometry relaxers used prior to Hessian evaluation."""
 
@@ -90,6 +92,102 @@ def _validate_relax_inputs(
     return pos, tol, max_steps
 
 
+def _build_single_mol_tensors(
+    atomic_numbers: Sequence[int],
+    charge: int,
+    multiplicity: int,
+    potential: Potential,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    n_atoms = len(atomic_numbers)
+    device = potential.device
+    dtype = potential.dtype
+    species_t = torch.tensor(
+        [potential.encode_species(atomic_numbers)],
+        dtype=torch.long,
+        device=device,
+    )
+    charges_t = torch.tensor([float(charge)], dtype=dtype, device=device)
+    atom_mask_t = torch.ones((1, n_atoms), dtype=torch.bool, device=device)
+    mults_t: torch.Tensor | None = (
+        None
+        if multiplicity == 1
+        else torch.tensor([float(multiplicity)], dtype=dtype, device=device)
+    )
+    return species_t, charges_t, atom_mask_t, mults_t
+
+
+def _single_point_result(
+    pos: NDArray[np.float64],
+    atomic_numbers: Sequence[int],
+    charge: int,
+    multiplicity: int,
+    potential: Potential,
+) -> RelaxResult:
+    n_atoms = int(pos.shape[0])
+    device = potential.device
+    dtype = potential.dtype
+    species_t, charges_t, atom_mask_t, mults_t = _build_single_mol_tensors(
+        atomic_numbers, charge, multiplicity, potential
+    )
+    batch = MolecularBatch(
+        coords=torch.as_tensor(pos, dtype=dtype, device=device).unsqueeze(0),
+        species=species_t,
+        charges=charges_t,
+        atom_mask=atom_mask_t,
+        mults=mults_t,
+    )
+    if n_atoms == 1:
+        with torch.no_grad():
+            energies = potential.energy(batch)
+        energy_ev = float(energies.reshape(-1)[0].item())
+        if not math.isfinite(energy_ev):
+            raise NumericalError(f"Non-finite single-atom energy: {energy_ev!r}.")
+        return RelaxResult(
+            coords=pos,
+            energy_ev=energy_ev,
+            fmax=0.0,
+            steps=0,
+            converged=True,
+        )
+
+    with torch.enable_grad():
+        energies, forces_t = potential.energy_and_forces(batch)
+    energy_ev = float(energies.reshape(-1)[0].item())
+    forces = np.asarray(forces_t.squeeze(0).detach().cpu().numpy(), dtype=np.float64)
+    if not math.isfinite(energy_ev) or not np.all(np.isfinite(forces)):
+        raise NumericalError("Non-finite energy or forces during single-point evaluation.")
+    fmax = float(np.max(np.linalg.norm(forces, axis=1)))
+    return RelaxResult(
+        coords=pos,
+        energy_ev=energy_ev,
+        fmax=fmax,
+        steps=0,
+        converged=True,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class NoOpRelaxer:
+    """Single-point evaluator that leaves coordinates unchanged (for ``max_steps=0`` / ``--no-relax``)."""
+
+    def relax(
+        self,
+        coords: NDArray[np.float64],
+        atomic_numbers: Sequence[int],
+        charge: int,
+        multiplicity: int,
+        potential: Potential,
+        *,
+        force_tol: float,
+        max_steps: int,
+    ) -> RelaxResult:
+        """Evaluate single-point energy and forces without moving ``coords``."""
+        pos, _tol, _limit = _validate_relax_inputs(
+            coords, atomic_numbers, multiplicity, force_tol, max_steps
+        )
+        return _single_point_result(pos, atomic_numbers, charge, multiplicity, potential)
+
+
 @dataclass(frozen=True, slots=True)
 class NativeBFGSRelaxer:
     """Pure NumPy/PyTorch BFGS relaxer matching ASE's proven defaults without ASE.
@@ -123,20 +221,13 @@ class NativeBFGSRelaxer:
             coords, atomic_numbers, multiplicity, force_tol, max_steps
         )
         n_atoms = int(pos.shape[0])
+        if n_atoms == 1 or limit == 0:
+            return _single_point_result(pos, atomic_numbers, charge, multiplicity, potential)
+
         device = potential.device
         dtype = potential.dtype
-
-        species_t = torch.tensor(
-            [potential.encode_species(atomic_numbers)],
-            dtype=torch.long,
-            device=device,
-        )
-        charges_t = torch.tensor([float(charge)], dtype=dtype, device=device)
-        atom_mask_t = torch.ones((1, n_atoms), dtype=torch.bool, device=device)
-        mults_t: torch.Tensor | None = (
-            None
-            if multiplicity == 1
-            else torch.tensor([float(multiplicity)], dtype=dtype, device=device)
+        species_t, charges_t, atom_mask_t, mults_t = _build_single_mol_tensors(
+            atomic_numbers, charge, multiplicity, potential
         )
 
         def _make_batch(xyz: NDArray[np.float64]) -> MolecularBatch:
@@ -146,20 +237,6 @@ class NativeBFGSRelaxer:
                 charges=charges_t,
                 atom_mask=atom_mask_t,
                 mults=mults_t,
-            )
-
-        if n_atoms == 1:
-            with torch.no_grad():
-                energies = potential.energy(_make_batch(pos))
-            energy_ev = float(energies.reshape(-1)[0].item())
-            if not math.isfinite(energy_ev):
-                raise NumericalError(f"Non-finite single-atom energy: {energy_ev!r}.")
-            return RelaxResult(
-                coords=pos,
-                energy_ev=energy_ev,
-                fmax=0.0,
-                steps=0,
-                converged=True,
             )
 
         def _eval(xyz: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:

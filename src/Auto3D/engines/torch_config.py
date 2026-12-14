@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from Auto3D.foundation.exceptions import ConfigurationError, GPUError
 
+if TYPE_CHECKING:
+    from Auto3D.foundation.config import ComputeConfig
+
 _CUDA_INDEX_RE = re.compile(r"^cuda:(\d+)$")
+
+__all__ = [
+    "TorchConfig",
+    "apply_torch_config",
+    "configure_torch",
+    "resolve_devices",
+    "resolve_single_device",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,13 +40,24 @@ class TorchConfig:
     deterministic_warn_only: bool = True
     random_seed: int | None = None
 
+    @classmethod
+    def from_compute_config(cls, compute: ComputeConfig) -> TorchConfig:
+        """Build a :class:`TorchConfig` from a validated :class:`ComputeConfig`."""
+        return cls(
+            allow_tf32=compute.allow_tf32,
+            cudnn_benchmark=False if compute.deterministic else None,
+            deterministic=compute.deterministic,
+            random_seed=compute.random_seed,
+        )
 
-def configure_torch(config: TorchConfig | None = None, *, allow_tf32: bool = False) -> None:
-    """Apply PyTorch precision and determinism settings globally.
+
+def apply_torch_config(config: TorchConfig | None = None, *, allow_tf32: bool = False) -> None:
+    """Apply PyTorch precision, seeding, and determinism settings globally.
 
     Sets both legacy ``allow_tf32`` flags and PyTorch 2.9+ ``fp32_precision``
     (``"ieee"`` or ``"tf32"``). Leaves ``cudnn_benchmark`` and ``deterministic``
-    untouched when ``None``.
+    untouched when ``None`` (disabling ``cudnn.benchmark`` when ``deterministic=True``
+    unless ``cudnn_benchmark`` was explicitly specified).
     """
     cfg = TorchConfig(allow_tf32=allow_tf32) if config is None else config
 
@@ -47,8 +71,11 @@ def configure_torch(config: TorchConfig | None = None, *, allow_tf32: bool = Fal
 
     if cfg.cudnn_benchmark is not None:
         torch.backends.cudnn.benchmark = cfg.cudnn_benchmark
+    elif cfg.deterministic is True:
+        torch.backends.cudnn.benchmark = False
 
     if cfg.random_seed is not None:
+        random.seed(cfg.random_seed)
         torch.manual_seed(cfg.random_seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(cfg.random_seed)
@@ -59,6 +86,9 @@ def configure_torch(config: TorchConfig | None = None, *, allow_tf32: bool = Fal
     if cfg.deterministic is not None:
         torch.use_deterministic_algorithms(cfg.deterministic, warn_only=cfg.deterministic_warn_only)
         torch.backends.cudnn.deterministic = cfg.deterministic
+
+
+configure_torch = apply_torch_config
 
 
 def _validate_cuda_index(index: int) -> torch.device:

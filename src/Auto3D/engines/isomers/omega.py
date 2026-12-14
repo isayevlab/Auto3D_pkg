@@ -13,14 +13,16 @@ from typing import Any, Final
 
 from rdkit import Chem
 
+from Auto3D.domain.properties import set_mol_id
 from Auto3D.domain.stereo import deduplicate_enantiomers, enantiomer_key
 from Auto3D.foundation.config import IsomerConfig
 from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
+from Auto3D.foundation.events import EventSink, ItemProgressEvent, StageId
 from Auto3D.foundation.exceptions import ConfigurationError, DependencyError
 from Auto3D.foundation.fs import atomic_write_path
 from Auto3D.foundation.logging import get_logger
 from Auto3D.io.records import MolRecord, detect_input_format, record_name
-from Auto3D.io.sdf import open_sdf, write_sdf_atomic
+from Auto3D.io.sdf import iter_sdf_raw_blocks, open_sdf, write_sdf_atomic
 from Auto3D.io.smi import iter_smi_records, write_smi_records
 
 logger = get_logger(__name__)
@@ -28,6 +30,7 @@ logger = get_logger(__name__)
 OMEGA_MODES: Final[frozenset[str]] = frozenset(
     {"classic", "dense", "pose", "rocs", "fast_rocs", "macrocycle"}
 )
+_ALLOWED_OMEGA_OPTIONS: Final[frozenset[str]] = frozenset({"omega_mode"})
 _DEFAULT_MAX_CONFS: Final[int] = 1000
 _TRAILING_ISOMER_INDEX_RE = re.compile(r"_\d+$")
 
@@ -40,18 +43,63 @@ def _import_openeye() -> tuple[Any, Any]:
         raise DependencyError(
             "Omega isomer backend requires OpenEye Toolkits, which are not installed.",
             package="openeye",
-            install_hint="Install OpenEye Toolkits or use engine='rdkit'.",
+            install_hint="Install OpenEye Toolkits or use backend='rdkit'.",
         ) from exc
     return oechem, oeomega
 
 
-def _validate_mode(mode: str) -> str:
+def _validate_mode(mode: object) -> str:
     """Validate and normalize an Omega sampling mode."""
+    if not isinstance(mode, str):
+        choices = ", ".join(sorted(OMEGA_MODES))
+        raise ConfigurationError(f"omega_mode must be one of {choices}, got {mode!r}.")
     normalized = mode.strip().lower()
     if normalized not in OMEGA_MODES:
         choices = ", ".join(sorted(OMEGA_MODES))
         raise ConfigurationError(f"omega_mode must be one of {choices}, got {mode!r}.")
     return normalized
+
+
+def _resolve_omega_mode(config: IsomerConfig) -> str:
+    """Validate ``config.options`` and return the normalized ``omega_mode``."""
+    unknown = sorted(set(config.options) - _ALLOWED_OMEGA_OPTIONS)
+    if unknown:
+        keys = ", ".join(repr(k) for k in unknown)
+        allowed = ", ".join(repr(k) for k in sorted(_ALLOWED_OMEGA_OPTIONS))
+        raise ConfigurationError(
+            f"Omega isomer backend received unknown option key(s): {keys}. "
+            f"Allowed options: {allowed}."
+        )
+    raw_mode: object = config.options.get("omega_mode", "classic")
+    return _validate_mode(raw_mode)
+
+
+def _emit_isomer_progress(
+    on_event: EventSink | None,
+    *,
+    completed: int,
+    total: int,
+    succeeded: int,
+    failed: int,
+    current_id: str,
+    detail: str = "",
+) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(
+            ItemProgressEvent(
+                stage=StageId.ISOMERS,
+                completed=completed,
+                total=total,
+                succeeded=succeeded,
+                failed=failed,
+                current_id=current_id,
+                detail=detail,
+            )
+        )
+    except Exception:
+        logger.debug("Omega isomer event sink raised; ignoring.", exc_info=True)
 
 
 def _build_omega(
@@ -179,15 +227,15 @@ class OmegaIsomerBackend:
     name: str = "omega"
 
     def preflight(self, config: IsomerConfig) -> None:
-        """Verify Omega mode, OpenEye toolkit import, and ``OE_LICENSE`` availability."""
-        _validate_mode(config.omega_mode)
+        """Verify Omega options, OpenEye toolkit import, and ``OE_LICENSE`` availability."""
+        _resolve_omega_mode(config)
         _import_openeye()
         if not os.environ.get("OE_LICENSE", "").strip():
             raise DependencyError(
                 "Omega isomer backend requires the OE_LICENSE environment variable.",
                 package="openeye",
                 install_hint=(
-                    "Set OE_LICENSE to your OpenEye license file path, or use engine='rdkit'."
+                    "Set OE_LICENSE to your OpenEye license file path, or use backend='rdkit'."
                 ),
             )
 
@@ -198,6 +246,7 @@ class OmegaIsomerBackend:
         config: IsomerConfig,
         *,
         rmsd_tol: float = DEFAULT_RMSD_TOL,
+        on_event: EventSink | None = None,
     ) -> Path:
         """Run Flipper/Omega from ``input_path`` into ``output_path`` without polluting CWD."""
         self.preflight(config)
@@ -206,8 +255,8 @@ class OmegaIsomerBackend:
         src_abs = os.path.abspath(input_path)
         dst_abs = os.path.abspath(output_path)
         fmt = detect_input_format(src_abs)
-        mode = _validate_mode(config.omega_mode)
-        max_confs = _DEFAULT_MAX_CONFS if config.max_confs is None else config.max_confs
+        mode = _resolve_omega_mode(config)
+        max_confs = _DEFAULT_MAX_CONFS if config.max_conformers is None else config.max_conformers
         work_dir = os.path.dirname(dst_abs) or "."
         os.makedirs(work_dir, exist_ok=True)
 
@@ -222,7 +271,8 @@ class OmegaIsomerBackend:
                 mode=mode,
                 max_confs=max_confs,
                 rmsd_tol=rmsd_tol,
-                enumerate_isomers=config.enumerate,
+                enumerate_isomers=config.enumerate_stereo,
+                on_event=on_event,
             )
         return Path(dst_abs)
 
@@ -239,6 +289,7 @@ class OmegaIsomerBackend:
         max_confs: int,
         rmsd_tol: float,
         enumerate_isomers: bool,
+        on_event: EventSink | None = None,
     ) -> None:
         omega = _build_omega(oechem, oeomega, mode, max_confs, rmsd_tol)
         with tempfile.TemporaryDirectory(dir=work_dir, prefix=".omega_") as tmp_dir:
@@ -258,6 +309,17 @@ class OmegaIsomerBackend:
                 omega_source = src_abs
                 needs_isomer_index = True
 
+            total = 0
+            if on_event is not None:
+                if fmt == "smi":
+                    total = sum(1 for _ in iter_smi_records(omega_source, on_malformed="skip"))
+                else:
+                    total = sum(1 for _ in iter_sdf_raw_blocks(omega_source))
+
+            completed = 0
+            succeeded = 0
+            failed = 0
+
             logger.info("Generating 3D conformers with OpenEye Omega (%s)...", mode)
             with atomic_write_path(dst_abs, suffix=".sdf") as tmp_out:
                 ifs = oechem.oemolistream()
@@ -271,25 +333,48 @@ class OmegaIsomerBackend:
                             title = f"{title}_0"
                             mol.SetTitle(title)
                         ret_code = omega.Build(mol)
+                        completed += 1
                         if ret_code == oeomega.OEOmegaReturnCode_Success:
+                            n_confs = 0
                             for conf_idx, conf in enumerate(mol.GetConfs()):
                                 conf.SetTitle(f"{title}_{conf_idx}")
+                                n_confs += 1
                             oechem.OEWriteMolecule(ofs, mol)
+                            succeeded += 1
+                            _emit_isomer_progress(
+                                on_event,
+                                completed=completed,
+                                total=max(total, completed),
+                                succeeded=succeeded,
+                                failed=failed,
+                                current_id=title,
+                                detail=f"{n_confs} conformer(s)",
+                            )
                         else:
-                            oechem.OEThrow.Warning(f"{title}: {oeomega.OEGetOmegaError(ret_code)}")
+                            err_msg = str(oeomega.OEGetOmegaError(ret_code))
+                            oechem.OEThrow.Warning(f"{title}: {err_msg}")
+                            failed += 1
+                            _emit_isomer_progress(
+                                on_event,
+                                completed=completed,
+                                total=max(total, completed),
+                                succeeded=succeeded,
+                                failed=failed,
+                                current_id=title,
+                                detail=err_msg,
+                            )
                 finally:
                     ofs.close()
                     ifs.close()
 
-    def generate(
+    def _generate_iter(
         self,
         records: Sequence[MolRecord],
         config: IsomerConfig,
         *,
-        rmsd_tol: float = DEFAULT_RMSD_TOL,
+        rmsd_tol: float,
+        on_event: EventSink | None,
     ) -> Iterator[MolRecord]:
-        """Generate 3D conformers for in-memory records via an isolated Omega staging directory."""
-        self.preflight(config)
         if not records:
             return
 
@@ -318,7 +403,13 @@ class OmegaIsomerBackend:
                 ]
                 write_smi_records(in_path, smi_rows)
 
-            out_path = self.run_file(in_path, tmp_root / "output.sdf", config, rmsd_tol=rmsd_tol)
+            out_path = self.run_file(
+                in_path,
+                tmp_root / "output.sdf",
+                config,
+                rmsd_tol=rmsd_tol,
+                on_event=on_event,
+            )
             with open_sdf(out_path, remove_hs=False) as supplier:
                 out_idx = 0
                 for mol in supplier:
@@ -326,6 +417,21 @@ class OmegaIsomerBackend:
                         continue
                     name = record_name(mol, fallback=f"mol_{out_idx}")
                     mol.SetProp("_Name", name)
-                    mol.SetProp("ID", name)
+                    set_mol_id(mol, name)
                     yield MolRecord(mol=mol, name=name, index=out_idx)
                     out_idx += 1
+
+    def generate(
+        self,
+        records: Sequence[MolRecord],
+        config: IsomerConfig,
+        *,
+        rmsd_tol: float = DEFAULT_RMSD_TOL,
+        on_event: EventSink | None = None,
+    ) -> Iterator[MolRecord]:
+        """Generate 3D conformers for in-memory records via an isolated Omega staging directory."""
+        self.preflight(config)
+        return self._generate_iter(records, config, rmsd_tol=rmsd_tol, on_event=on_event)
+
+
+__all__ = ["OMEGA_MODES", "OmegaIsomerBackend"]

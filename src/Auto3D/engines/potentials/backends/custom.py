@@ -1,19 +1,37 @@
-"""User-supplied custom PyTorch NNP backend (unified 4.0 ``(coords, species, charges)`` contract)."""
+"""User-supplied custom PyTorch NNP backend (canonical 4.0 ``(coords, species, charges)`` contract)."""
 
 from __future__ import annotations
 
+import functools
 import inspect
 import warnings
 from pathlib import Path
-from typing import Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
-import torch
-import torch.nn as nn
+from Auto3D.engines.potentials.spec import (
+    CacheStatus,
+    Capabilities,
+    PotentialDisplay,
+    PotentialSpec,
+)
+from Auto3D.foundation.exceptions import PotentialLoadError
 
-from Auto3D.engines.potentials.batch import MolecularBatch
-from Auto3D.engines.potentials.protocol import BaseAutogradPotential
-from Auto3D.engines.potentials.spec import BackendDisplay, BackendSpec, Capabilities
-from Auto3D.foundation.exceptions import ModelLoadError
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+
+    from Auto3D.engines.potentials.batch import MolecularBatch
+    from Auto3D.engines.potentials.protocol import Potential
+
+    class _CustomPotentialCtor(Protocol):
+        def __call__(
+            self,
+            model_path: str | Path,
+            device: torch.device,
+            *,
+            compile_model: bool = False,
+        ) -> Potential: ...
+
 
 EXPECTED_CUSTOM_SIGNATURE: Final[str] = "forward(self, coords, species, charges) -> energies"
 
@@ -26,6 +44,7 @@ _SPECIES_NAMES: Final[frozenset[str]] = frozenset(
 _CHARGES_NAMES: Final[frozenset[str]] = frozenset({"charges", "charge", "q"})
 
 
+@runtime_checkable
 class CustomModule(Protocol):
     """Contract satisfied by user-supplied PyTorch custom potential modules in Auto3D 4.0.
 
@@ -56,6 +75,9 @@ def _classify_param(name: str) -> str | None:
 
 
 def _has_inherited_stub_forward(model: nn.Module) -> bool:
+    import torch
+    import torch.nn as nn
+
     if isinstance(model, torch.jit.ScriptModule):
         return False
     try:
@@ -67,25 +89,25 @@ def _has_inherited_stub_forward(model: nn.Module) -> bool:
 def _validate_custom_module(model: nn.Module, path: Path) -> None:
     missing = [attr for attr in ("coord_pad", "species_pad") if not hasattr(model, attr)]
     if missing:
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model at {path} is missing required attribute(s): {', '.join(missing)}. "
             "Set self.coord_pad and self.species_pad in __init__ (or __constants__ for TorchScript).",
-            model_name=str(path),
+            potential_name=str(path),
         )
 
     if _has_inherited_stub_forward(model):
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model at {path} defines no forward method of its own. "
             f"Expected {EXPECTED_CUSTOM_SIGNATURE}.",
-            model_name=str(path),
+            potential_name=str(path),
         )
 
     forward = getattr(model, "forward", None)
     if forward is None:
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model at {path} defines no forward method. "
             f"Expected {EXPECTED_CUSTOM_SIGNATURE}.",
-            model_name=str(path),
+            potential_name=str(path),
         )
 
     try:
@@ -105,51 +127,50 @@ def _validate_custom_module(model: nn.Module, path: Path) -> None:
     required = [p for p in positional if p.default is inspect.Parameter.empty]
     rendered = str(signature.replace(return_annotation=inspect.Signature.empty))
     if len(positional) < 3 or len(required) > 3:
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model at {path} has forward{rendered}, which cannot be called with "
             f"three positional arguments. Expected {EXPECTED_CUSTOM_SIGNATURE}.",
-            model_name=str(path),
+            potential_name=str(path),
         )
 
-    first_two = tuple(p.name.lower() for p in positional[:2])
-    if first_two == ("species", "coords"):
-        raise ModelLoadError(
-            f"Custom model at {path} has legacy Auto3D 3.x signature forward{rendered} "
-            "with (species, coords, ...). Auto3D 4.0 unified the custom model contract to "
-            f"{EXPECTED_CUSTOM_SIGNATURE} (coords first). Update forward() parameter order.",
-            model_name=str(path),
-        )
-
+    expected_roles = ("coords", "species", "charges")
     classified = [_classify_param(p.name) for p in positional[:3]]
-    if None not in classified and classified != ["coords", "species", "charges"]:
-        raise ModelLoadError(
+    matched = sum(role is not None for role in classified)
+    if matched >= 2 and any(
+        role is not None and role != expected
+        for role, expected in zip(classified, expected_roles, strict=True)
+    ):
+        raise PotentialLoadError(
             f"Custom model at {path} has forward{rendered}, but Auto3D 4.0 calls custom "
             f"models as {EXPECTED_CUSTOM_SIGNATURE} (coords first, species second, charges third).",
-            model_name=str(path),
+            potential_name=str(path),
         )
 
 
 def load_custom_module(path: Path, device: torch.device) -> nn.Module:
     """Load and validate a user-supplied TorchScript archive or eager ``nn.Module``."""
+    import torch
+    import torch.nn as nn
+
     model_path = Path(path)
     if model_path.is_dir():
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model path {model_path} is a directory, not a model file.",
-            model_name=str(model_path),
+            potential_name=str(model_path),
         )
     if not model_path.is_file():
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model file {model_path} does not exist or is not a regular file.",
-            model_name=str(model_path),
+            potential_name=str(model_path),
         )
 
     try:
         model: nn.Module = torch.jit.load(str(model_path), map_location=device)
     except (ValueError, OSError) as exc:
-        raise ModelLoadError(
+        raise PotentialLoadError(
             f"Custom model at {model_path} failed to load as TorchScript: "
             f"{type(exc).__name__}: {exc}",
-            model_name=str(model_path),
+            potential_name=str(model_path),
         ) from exc
     except RuntimeError:
         warnings.warn(
@@ -162,16 +183,16 @@ def load_custom_module(path: Path, device: torch.device) -> nn.Module:
         try:
             loaded = torch.load(str(model_path), map_location=device, weights_only=False)
         except Exception as exc:
-            raise ModelLoadError(
+            raise PotentialLoadError(
                 f"Custom model at {model_path} could not be loaded as TorchScript or an "
                 f"eager nn.Module: {type(exc).__name__}: {exc}",
-                model_name=str(model_path),
+                potential_name=str(model_path),
             ) from exc
         if not isinstance(loaded, nn.Module):
-            raise ModelLoadError(
+            raise PotentialLoadError(
                 f"Custom model at {model_path} did not deserialize to an nn.Module "
                 f"(got {type(loaded).__name__}).",
-                model_name=str(model_path),
+                potential_name=str(model_path),
             )
         model = loaded.to(device)
 
@@ -180,47 +201,64 @@ def load_custom_module(path: Path, device: torch.device) -> nn.Module:
     return model
 
 
-class CustomPotential(BaseAutogradPotential):
-    """Autograd potential wrapper for user-supplied PyTorch models."""
+@functools.lru_cache(maxsize=1)
+def _build_custom_potential_cls() -> _CustomPotentialCtor:
+    """Lazily construct Torch-dependent :class:`CustomPotential` on first use."""
+    import torch
 
-    def __init__(
-        self,
-        model_path: str | Path,
-        device: torch.device,
-        *,
-        compile_model: bool = False,
-    ) -> None:
-        self._model_path = Path(model_path)
-        model = load_custom_module(self._model_path, device)
-        compile_custom = compile_model and not isinstance(model, torch.jit.ScriptModule)
-        if compile_model and not compile_custom:
-            warnings.warn(
-                "compile_model=True ignored for TorchScript custom model (already compiled); "
-                "save an eager nn.Module via torch.save to use torch.compile.",
-                UserWarning,
-                stacklevel=2,
-            )
-        custom_mod = cast(CustomModule, model)
-        spec = make_custom_spec(
-            str(self._model_path),
-            coord_pad=float(custom_mod.coord_pad),
-            species_pad=int(custom_mod.species_pad),
-        )
-        super().__init__(spec, model, device, compile_model=compile_custom)
+    from Auto3D.engines.potentials.protocol import BaseAutogradPotential
 
-    def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
-        energies: torch.Tensor = self._model(
-            batch.coords,
-            batch.species,
-            batch.charges.to(batch.coords.dtype),
-        )
-        if tuple(energies.shape) != (batch.batch_size,):
-            raise ModelLoadError(
-                f"Custom model at {self._model_path} must return energies of shape "
-                f"({batch.batch_size},); got {tuple(energies.shape)}.",
-                model_name=str(self._model_path),
+    class CustomPotential(BaseAutogradPotential):
+        """Autograd potential wrapper for user-supplied PyTorch models."""
+
+        def __init__(
+            self,
+            model_path: str | Path,
+            device: torch.device,
+            *,
+            compile_model: bool = False,
+        ) -> None:
+            self._model_path = Path(model_path)
+            model = load_custom_module(self._model_path, device)
+            compile_custom = compile_model and not isinstance(model, torch.jit.ScriptModule)
+            if compile_model and not compile_custom:
+                warnings.warn(
+                    "compile_model=True ignored for TorchScript custom model (already compiled); "
+                    "save an eager nn.Module via torch.save to use torch.compile.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            custom_mod = cast(CustomModule, model)
+            spec = make_custom_spec(
+                str(self._model_path),
+                coord_pad=float(custom_mod.coord_pad),
+                species_pad=int(custom_mod.species_pad),
             )
-        return energies
+            super().__init__(spec, model, device, compile_model=compile_custom)
+
+        def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
+            energies: torch.Tensor = self._model(
+                batch.coords,
+                batch.species,
+                batch.charges.to(batch.coords.dtype),
+            )
+            if tuple(energies.shape) != (batch.batch_size,):
+                raise PotentialLoadError(
+                    f"Custom model at {self._model_path} must return energies of shape "
+                    f"({batch.batch_size},); got {tuple(energies.shape)}.",
+                    potential_name=str(self._model_path),
+                )
+            return energies
+
+    CustomPotential.__qualname__ = "CustomPotential"
+    return CustomPotential
+
+
+def _cache_status_custom(path: str) -> CacheStatus:
+    model_path = Path(path)
+    if model_path.is_file():
+        return CacheStatus(cached=True, path=model_path, detail="local model file")
+    return CacheStatus(cached=False, path=model_path, detail="local model file missing")
 
 
 def _load_custom(
@@ -228,8 +266,15 @@ def _load_custom(
     device: torch.device,
     *,
     compile_model: bool = False,
-) -> CustomPotential:
-    return CustomPotential(name, device, compile_model=compile_model)
+) -> Potential:
+    custom_cls = _build_custom_potential_cls()
+    return custom_cls(name, device, compile_model=compile_model)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CustomPotential":
+        return _build_custom_potential_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def make_custom_spec(
@@ -237,9 +282,9 @@ def make_custom_spec(
     *,
     coord_pad: float = 0.0,
     species_pad: int = -1,
-) -> BackendSpec:
-    """Construct a :class:`BackendSpec` describing a user-supplied custom model file."""
-    return BackendSpec(
+) -> PotentialSpec:
+    """Construct a :class:`PotentialSpec` describing a user-supplied custom model file."""
+    return PotentialSpec(
         name=path,
         loader=_load_custom,
         capabilities=Capabilities(
@@ -252,9 +297,10 @@ def make_custom_spec(
             coord_pad=coord_pad,
             species_pad=species_pad,
         ),
-        display=BackendDisplay(
+        display=PotentialDisplay(
             title=Path(path).name or path,
             description="User-supplied custom PyTorch neural network potential.",
             networks_per_step="custom",
         ),
+        cache_checker=_cache_status_custom,
     )

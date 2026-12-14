@@ -8,11 +8,11 @@ from collections.abc import Iterable, Iterator, Sequence
 from rdkit import Chem
 
 from Auto3D.domain.properties import (
-    E_REL_PROP,
     ENERGY_BASIS_SPECS,
-    G_REL_PROP,
-    T_K_PROP,
     EnergyBasis,
+    PropertyKey,
+    clear_prop,
+    set_relative_energy,
     try_energy_hartree,
 )
 from Auto3D.domain.stereo import species_key
@@ -24,7 +24,7 @@ logger = get_logger(__name__)
 
 
 def distinct_temperatures(mols: Sequence[Chem.Mol]) -> tuple[int, list[str]]:
-    """Return ``(n_distinct, sorted_display_labels)`` across ``T_K`` properties in ``mols``.
+    """Return ``(n_distinct, sorted_display_labels)`` across ``temperature_k`` in ``mols``.
 
     Finite numeric values compare numerically (so ``'298.15'`` and ``'298.150'``
     agree), while non-finite or non-numeric labels compare verbatim.
@@ -33,9 +33,9 @@ def distinct_temperatures(mols: Sequence[Chem.Mol]) -> tuple[int, list[str]]:
     seen_raw: set[str] = set()
     display: set[str] = set()
     for mol in mols:
-        if not mol.HasProp(T_K_PROP):
+        if not mol.HasProp(PropertyKey.TEMPERATURE_K):
             continue
-        raw = str(mol.GetProp(T_K_PROP)).strip()
+        raw = str(mol.GetProp(PropertyKey.TEMPERATURE_K)).strip()
         if not raw:
             continue
         display.add(raw)
@@ -51,15 +51,14 @@ def distinct_temperatures(mols: Sequence[Chem.Mol]) -> tuple[int, list[str]]:
     return len(seen_numeric) + len(seen_raw), sorted(display)
 
 
-def _clear_prop(mols: Iterable[Chem.Mol], prop: str) -> None:
+def _clear_prop(mols: Iterable[Chem.Mol], prop: PropertyKey) -> None:
     for mol in mols:
-        if mol.HasProp(prop):
-            mol.ClearProp(prop)
+        clear_prop(mol, prop)
 
 
 def _identity_groups(
     mols: Sequence[Chem.Mol],
-    rel_prop: str,
+    rel_prop: PropertyKey,
 ) -> Iterator[tuple[str, list[Chem.Mol]]]:
     """Group ``mols`` by ``(_Name, species_key, formal_charge)``, clearing untitled records."""
     by_name: dict[str, list[Chem.Mol]] = {}
@@ -72,7 +71,7 @@ def _identity_groups(
             logger.warning(
                 "%d record(s) carry no name; %s is withheld because a title is required to group.",
                 len(group),
-                rel_prop,
+                rel_prop.value,
             )
             continue
 
@@ -88,7 +87,7 @@ def _identity_groups(
                 len(group),
                 name,
                 len(subgroups),
-                rel_prop,
+                rel_prop.value,
             )
 
         for subgroup in subgroups.values():
@@ -101,16 +100,16 @@ def annotate_relative_energies(
     basis: EnergyBasis = EnergyBasis.ELECTRONIC,
     group_by_identity: bool = True,
 ) -> None:
-    """Write ``E_rel(kcal/mol)`` or ``G_rel(kcal/mol)`` relative to each group minimum.
+    """Write ``e_rel_kcal_mol`` or ``g_rel_kcal_mol`` relative to each group minimum.
 
     Subtracts stored Hartree values BEFORE multiplying by ``HARTREE_TO_KCAL_PER_MOL``
     to avoid catastrophic cancellation. When ``basis == EnergyBasis.GIBBS``, any
-    group spanning multiple ``T_K`` temperatures has its relative Gibbs energy
+    group spanning multiple ``temperature_k`` values has its relative Gibbs energy
     withheld and cleared.
 
     Args:
         mols: Molecules to annotate in place.
-        basis: Electronic (``E_tot``) or Gibbs (``G_hartree``) energy basis.
+        basis: Electronic (``e_hartree``) or Gibbs (``g_hartree``) energy basis.
         group_by_identity: When True, partition by ``(_Name, species_key, formal_charge)``
             and withhold untitled records. When False, treat ``mols`` as one group.
     """
@@ -138,7 +137,7 @@ def annotate_relative_energies(
                     name,
                     n_temps,
                     ", ".join(temp_labels),
-                    rel_prop,
+                    rel_prop.value,
                 )
                 continue
 
@@ -152,9 +151,9 @@ def annotate_relative_energies(
         for mol, energy in usable:
             rel_kcal = (energy - reference) * HARTREE_TO_KCAL_PER_MOL
             if math.isfinite(rel_kcal):
-                mol.SetProp(rel_prop, str(rel_kcal))
+                set_relative_energy(mol, rel_kcal, basis=basis)
             else:
-                _clear_prop((mol,), rel_prop)
+                clear_prop(mol, rel_prop)
 
 
 def clear_relative_energies(
@@ -165,9 +164,7 @@ def clear_relative_energies(
     """Remove relative-energy properties from ``mols`` (both bases when ``basis is None``)."""
     if basis is None:
         for mol in mols:
-            if mol.HasProp(E_REL_PROP):
-                mol.ClearProp(E_REL_PROP)
-            if mol.HasProp(G_REL_PROP):
-                mol.ClearProp(G_REL_PROP)
+            clear_prop(mol, PropertyKey.E_REL_KCAL_MOL)
+            clear_prop(mol, PropertyKey.G_REL_KCAL_MOL)
         return
     _clear_prop(mols, ENERGY_BASIS_SPECS[basis].rel_prop)

@@ -1,7 +1,7 @@
-"""Lightweight potential metadata, capability descriptors, and family protocols.
+"""Lightweight potential metadata, capability descriptors, cache status, and family protocols.
 
-Pure stdlib + ``foundation`` only (no torch, RDKit, or network imports) so CLI
-help and plugin inspection remain cheap.
+Pure stdlib + ``foundation`` only (no torch, numpy, RDKit, or network imports) so CLI
+help, listing, cache inspection, config validation, and tab-completion remain cheap.
 """
 
 from __future__ import annotations
@@ -11,7 +11,8 @@ import importlib.util
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Protocol
+from pathlib import Path
+from typing import Any, Final, Protocol, runtime_checkable
 
 from Auto3D.foundation.constants import DEFAULT_DUPLICATE_ENERGY_TOL_EV
 from Auto3D.foundation.exceptions import DependencyError
@@ -180,7 +181,7 @@ class DependencySpec:
                 cap_major, cap_minor = self.python_ceiling
                 hint = (
                     f"Use Python 3.11-{cap_major}.{cap_minor - 1} for {self.package!r}, "
-                    "or choose another engine (e.g. ANI2x or ANI2xt)."
+                    "or choose another potential (e.g. ani2x or ani2xt)."
                 )
                 raise DependencyError(
                     f"Package {self.package!r} is not available on Python "
@@ -212,8 +213,8 @@ class Capabilities:
 
 
 @dataclass(frozen=True, slots=True)
-class BackendDisplay:
-    """Human-readable metadata for CLI listings and model info views."""
+class PotentialDisplay:
+    """Human-readable metadata for CLI listings and potential info views."""
 
     title: str
     description: str
@@ -221,6 +222,23 @@ class BackendDisplay:
     accuracy: str = ""
     reference: str = ""
     notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CacheStatus:
+    """Lightweight zero-torch weight cache readiness report for a potential."""
+
+    cached: bool | None
+    path: Path | None = None
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this cache status."""
+        return {
+            "cached": self.cached,
+            "path": str(self.path) if self.path is not None else None,
+            "detail": self.detail,
+        }
 
 
 class PotentialLoader(Protocol):
@@ -236,40 +254,63 @@ class PotentialLoader(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class BackendSpec:
-    """Complete declarative descriptor for a registered potential backend."""
+class PotentialSpec:
+    """Complete declarative descriptor for a registered neural network potential."""
 
     name: str
     loader: PotentialLoader
     capabilities: Capabilities
-    display: BackendDisplay
+    display: PotentialDisplay
     aliases: tuple[str, ...] = ()
     dependency: DependencySpec | None = None
     preflight: Callable[[str, bool], None] | None = None
+    cache_checker: Callable[[str], CacheStatus] | None = None
+
+    def cache_status(self) -> CacheStatus:
+        """Return lightweight zero-torch weight cache status for this potential."""
+        if self.cache_checker is not None:
+            return self.cache_checker(self.name)
+        return CacheStatus(cached=None, path=None, detail="unknown")
 
 
-class BackendFamily(Protocol):
+@runtime_checkable
+class PotentialFamily(Protocol):
     """Dynamic family of related potential models (e.g. AIMNet2 registry models)."""
 
     prefix: str
 
-    def featured_specs(self) -> Sequence[BackendSpec]: ...
+    def featured_specs(self) -> Sequence[PotentialSpec]: ...
 
-    def resolve(self, name: str) -> BackendSpec | None: ...
+    def resolve(self, name: str) -> PotentialSpec | None: ...
 
 
 class PotentialRegistrar(Protocol):
     """Structural target accepted by built-in and plugin potential registrars."""
 
-    def register(self, spec: BackendSpec) -> None: ...
+    def register(self, spec: PotentialSpec, *, replace: bool = False) -> None: ...
 
-    def register_family(self, family: BackendFamily) -> None: ...
+    def register_family(self, family: PotentialFamily, *, replace: bool = False) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
-class ResolvedBackend:
+class ResolvedPotential:
     """Result of resolving a user-supplied potential identifier or local file path."""
 
-    spec: BackendSpec
+    spec: PotentialSpec
     canonical: str
     is_custom_path: bool = False
+
+
+__all__ = [
+    "CacheStatus",
+    "Capabilities",
+    "DependencySpec",
+    "ELEMENT_SYMBOLS",
+    "PotentialDisplay",
+    "PotentialFamily",
+    "PotentialLoader",
+    "PotentialRegistrar",
+    "PotentialSpec",
+    "ResolvedPotential",
+    "format_elements",
+]

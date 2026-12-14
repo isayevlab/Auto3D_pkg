@@ -61,28 +61,28 @@ class GPUError(Auto3DError):
         return (type(self), (str(self), self.reason))
 
 
-class ModelError(Auto3DError):
+class PotentialError(Auto3DError):
     """Base exception for neural-network potential execution errors."""
 
 
-class ModelLoadError(ModelError):
-    """Model weights failed to download, resolve, verify, or load."""
+class PotentialLoadError(PotentialError):
+    """Potential weights failed to download, resolve, verify, or load."""
 
     def __init__(
         self,
         message: str,
-        model_name: str | None = None,
+        potential_name: str | None = None,
         cache_dir: str | None = None,
     ) -> None:
         super().__init__(message)
-        self.model_name: str | None = model_name
+        self.potential_name: str | None = potential_name
         self.cache_dir: str | None = cache_dir
 
-    def __reduce__(self) -> tuple[type[ModelLoadError], tuple[str, str | None, str | None]]:
-        return (type(self), (str(self), self.model_name, self.cache_dir))
+    def __reduce__(self) -> tuple[type[PotentialLoadError], tuple[str, str | None, str | None]]:
+        return (type(self), (str(self), self.potential_name, self.cache_dir))
 
 
-class NumericalError(ModelError):
+class NumericalError(PotentialError):
     """Non-finite (NaN/Inf) energy, force, or Hessian detected during evaluation."""
 
 

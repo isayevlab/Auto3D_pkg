@@ -18,6 +18,7 @@ from Auto3D.foundation.fs import (
     check_output_overwrite,
 )
 from Auto3D.foundation.logging import get_logger
+from Auto3D.foundation.properties import PropertyKey
 
 logger = get_logger(__name__)
 
@@ -235,7 +236,7 @@ def decode_ids(
     *,
     overwrite: bool = False,
 ) -> Path:
-    """Restore original molecule ``_Name`` and ``ID`` properties (preserving ``@tautN``)."""
+    """Restore original molecule ``_Name`` and ``id`` properties (preserving ``@tautN``)."""
     src = Path(input_path)
     dst = Path(output_path)
     check_output_not_input(src, dst)
@@ -264,18 +265,19 @@ def decode_ids(
             new_name = original + name[len(base) :] if base != name else original
             mol.SetProp("_Name", new_name)
 
-            if mol.HasProp("ID"):
-                raw_id = mol.GetProp("ID").strip()
+            if mol.HasProp(PropertyKey.ID):
+                raw_id = mol.GetProp(PropertyKey.ID).strip()
                 parts = raw_id.split("_", 1)
                 new_id = f"{new_name}_{parts[1]}" if len(parts) > 1 and parts[1] else new_name
             else:
                 logger.warning(
-                    "Molecule %r at index %d has no 'ID' property; falling back to decoded name.",
+                    "Molecule %r at index %d has no %r property; falling back to decoded name.",
                     new_name,
                     i,
+                    PropertyKey.ID.value,
                 )
                 new_id = new_name
-            mol.SetProp("ID", new_id)
+            mol.SetProp(PropertyKey.ID, new_id)
             writer.write(mol)
     return dst
 
