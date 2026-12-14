@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from Auto3D.foundation.properties import PropertyKey
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 PKG_ROOT = SRC_ROOT / "Auto3D"
@@ -30,11 +32,46 @@ LAYER_ORDER: dict[str, int] = {
     "cli": 6,
 }
 
+# Top-level facade modules under src/Auto3D/ and their maximum allowed dependency layer.
+# Public Python/plugin/ASE facades sit at L5 (may re-export L0..L5, never CLI);
+# __main__ is the CLI entrypoint at L6.
+ROOT_FACADE_LAYERS: dict[str, int] = {
+    "Auto3D": 5,
+    "Auto3D.plugins": 5,
+    "Auto3D.ase": 5,
+    "Auto3D.__main__": 6,
+}
+
 BANNED_L0_IMPORTS: frozenset[str] = frozenset(
-    {"rdkit", "torch", "numpy", "pandas", "requests", "psutil", "tqdm", "ase"}
+    {"rdkit", "torch", "numpy", "pandas", "requests", "psutil", "tqdm", "ase", "rich", "textual"}
 )
 BANNED_PACKAGING_DEPS: frozenset[str] = frozenset(
     {"pandas", "requests", "tqdm", "psutil", "send2trash"}
+)
+
+# Narrow, explicit allowlist of (rel_path, literal) pairs where a string matching a
+# PropertyKey value is a genuine non-SDF identifier (dataclass/JSON dict key, Python
+# function/attribute name, enum value, ASE Calculator parameter key, or failure reason).
+_NON_SDF_PROPERTY_LITERAL_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("api/optimize.py", "oscillating"),
+        ("api/thermo.py", "pressure_pa"),
+        ("api/thermo.py", "temperature_k"),
+        ("cli/dashboard.py", "converged"),
+        ("cli/errors.py", "converged"),
+        ("domain/__init__.py", "is_transition_state"),
+        ("domain/analysis.py", "temperature_k"),
+        ("domain/filtering.py", "thermo_failed"),
+        ("domain/properties.py", "is_transition_state"),
+        ("engines/thermo/ase_bridge.py", "multiplicity"),
+        ("engines/thermo/rrho.py", "pressure_pa"),
+        ("engines/thermo/rrho.py", "temperature_k"),
+        ("engines/thermo/runner.py", "stereo_changed"),
+        ("io/results.py", "id"),
+        ("io/results.py", "is_transition_state"),
+        ("io/results.py", "temperature_k"),
+        ("io/results.py", "zpe_hartree"),
+    }
 )
 
 
@@ -51,13 +88,21 @@ def _module_name_from_path(path: Path) -> str:
 
 
 def _layer_for_module(module_name: str) -> int:
-    if module_name == "Auto3D":
-        return 6
+    if module_name in ROOT_FACADE_LAYERS:
+        return ROOT_FACADE_LAYERS[module_name]
     parts = module_name.split(".")
     assert parts[0] == "Auto3D" and len(parts) >= 2, f"Unexpected module name: {module_name}"
     top_pkg = parts[1]
     assert top_pkg in LAYER_ORDER, f"Unknown Auto3D layer package {top_pkg!r} in {module_name}"
     return LAYER_ORDER[top_pkg]
+
+
+def _package_group_for_module(module_name: str) -> str:
+    if module_name == "Auto3D.__main__":
+        return "__main__"
+    if module_name in ROOT_FACADE_LAYERS:
+        return "__facade__"
+    return module_name.split(".")[1]
 
 
 def _resolve_relative_module(
@@ -162,6 +207,33 @@ def _run_cold_python(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _run_mypy_strict(snippet: Path, cwd: Path, cache_dir: Path) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    existing_mypypath = env.get("MYPYPATH", "")
+    env["MYPYPATH"] = (
+        f"{SRC_ROOT}{os.pathsep}{existing_mypypath}" if existing_mypypath else str(SRC_ROOT)
+    )
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            f"--cache-dir={cache_dir}",
+            "--follow-imports=silent",
+            "--config-file",
+            os.devnull,
+            str(snippet),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+
+
 class TestSevenLayerDAG:
     """Enforce the strict 7-layer acyclic DAG across module and function scopes."""
 
@@ -170,8 +242,10 @@ class TestSevenLayerDAG:
         assert files, "No Python modules found under src/Auto3D"
 
         all_modules = {_module_name_from_path(path) for path in files}
-        upward_violations: list[str] = []
+        for facade in ROOT_FACADE_LAYERS:
+            assert facade in all_modules, f"Expected root facade module {facade!r} to exist"
 
+        upward_violations: list[str] = []
         for path in files:
             src_mod = _module_name_from_path(path)
             src_layer = _layer_for_module(src_mod)
@@ -198,11 +272,13 @@ class TestSevenLayerDAG:
         all_modules = {_module_name_from_path(path) for path in files}
 
         module_graph: dict[str, set[str]] = {mod: set() for mod in all_modules}
-        package_graph: dict[str, set[str]] = {pkg: set() for pkg in (*LAYER_ORDER, "__root__")}
+        package_graph: dict[str, set[str]] = {
+            pkg: set() for pkg in (*LAYER_ORDER, "__facade__", "__main__")
+        }
 
         for path in files:
             src_mod = _module_name_from_path(path)
-            src_pkg = "__root__" if src_mod == "Auto3D" else src_mod.split(".")[1]
+            src_pkg = _package_group_for_module(src_mod)
             _, targets = _extract_imports(path)
 
             for target in targets:
@@ -212,7 +288,7 @@ class TestSevenLayerDAG:
                 if resolved not in all_modules or resolved == src_mod:
                     continue
                 module_graph[src_mod].add(resolved)
-                dst_pkg = "__root__" if resolved == "Auto3D" else resolved.split(".")[1]
+                dst_pkg = _package_group_for_module(resolved)
                 if dst_pkg != src_pkg:
                     package_graph[src_pkg].add(dst_pkg)
 
@@ -224,14 +300,31 @@ class TestSevenLayerDAG:
 
     def test_layer_third_party_boundaries(self) -> None:
         violations: list[str] = []
-        l1_banned = {"torch", "numpy", "pandas", "requests", "psutil", "tqdm", "ase"}
-        l2_banned = {"torch", "pandas", "requests", "psutil", "tqdm", "ase"}
+        l1_banned = {"torch", "numpy", "pandas", "requests", "psutil", "tqdm", "ase", "textual"}
+        l2_banned = {"torch", "pandas", "requests", "psutil", "tqdm", "ase", "rich", "textual"}
+        facade_banned = {
+            "rdkit",
+            "torch",
+            "numpy",
+            "pandas",
+            "requests",
+            "psutil",
+            "tqdm",
+            "ase",
+            "rich",
+            "textual",
+            "typer",
+        }
 
         for path in _iter_package_files():
             rel = path.relative_to(PKG_ROOT)
             top_pkgs, _ = _extract_imports(path)
 
-            if rel.parts[0] == "io":
+            if len(rel.parts) == 1:
+                bad = sorted(top_pkgs & facade_banned)
+                if bad:
+                    violations.append(f"Root facade {rel} imports banned packages: {bad}")
+            elif rel.parts[0] == "io":
                 bad = sorted(top_pkgs & l1_banned)
                 if bad:
                     violations.append(f"L1 {rel} imports banned packages: {bad}")
@@ -243,15 +336,21 @@ class TestSevenLayerDAG:
             if "ase" in top_pkgs and rel.as_posix() != "engines/thermo/ase_bridge.py":
                 violations.append(f"ASE imported outside ase_bridge.py: {rel}")
 
+            if "textual" in top_pkgs and not rel.as_posix().startswith("cli/tui/"):
+                violations.append(f"Textual imported outside cli/tui/: {rel}")
+
         assert not violations, "\n".join(violations)
 
 
 class TestLayerIsolationAndColdImportBudget:
-    """Enforce pure L0 isolation, process/logging isolation, and cold import budgets."""
+    """Enforce pure L0 isolation, process/logging isolation, cold import budgets, and zero-torch registries."""
 
     def test_foundation_ast_and_cold_import_isolation(self) -> None:
         foundation_files = sorted((PKG_ROOT / "foundation").rglob("*.py"))
         assert foundation_files
+        expected_l0 = {"foundation", "events", "properties", "config", "constants", "exceptions"}
+        found_stems = {p.stem for p in foundation_files} | {"foundation"}
+        assert expected_l0 <= found_stems
 
         ast_violations: list[str] = []
         module_names: list[str] = []
@@ -276,137 +375,178 @@ class TestLayerIsolationAndColdImportBudget:
         loaded_banned = json.loads(proc.stdout)
         assert loaded_banned == [], f"L0 foundation pulled banned modules: {loaded_banned}"
 
-    def test_foundation_process_has_zero_auto3d_imports(self) -> None:
+    def test_foundation_process_imports_only_stdlib_and_constants(self) -> None:
         process_path = PKG_ROOT / "foundation" / "process.py"
-        top_pkgs, auto3d_targets = _extract_imports(process_path)
-        assert "Auto3D" not in top_pkgs
-        assert not auto3d_targets, f"foundation/process.py imports Auto3D: {sorted(auto3d_targets)}"
+        _, auto3d_targets = _extract_imports(process_path)
+        allowed_targets = {
+            "Auto3D.foundation.constants",
+            "Auto3D.foundation.constants.EXIT_TERMINATED",
+        }
+        assert auto3d_targets <= allowed_targets, (
+            f"foundation/process.py imports unexpected Auto3D targets: "
+            f"{sorted(auto3d_targets - allowed_targets)}"
+        )
+
+        banned = sorted(BANNED_L0_IMPORTS | {"pydantic", "yaml"})
+        script = (
+            "import json, sys, Auto3D.foundation.process\n"
+            f"loaded = sorted(m for m in sys.modules if m.split('.')[0] in {banned!r})\n"
+            "print(json.dumps(loaded))\n"
+        )
+        proc = _run_cold_python(script)
+        assert proc.returncode == 0, f"Cold foundation.process import failed:\n{proc.stderr}"
+        assert json.loads(proc.stdout) == []
 
     def test_logging_runtime_has_zero_heavy_imports(self) -> None:
         logging_runtime_path = PKG_ROOT / "orchestration" / "logging_runtime.py"
         top_pkgs, _ = _extract_imports(logging_runtime_path)
-        banned = {"torch", "rdkit", "numpy"}
+        banned = {"torch", "rdkit", "numpy", "pydantic", "rich", "textual", "ase"}
         assert not (top_pkgs & banned), f"logging_runtime.py imports {sorted(top_pkgs & banned)}"
 
         script = (
             "import json, sys, Auto3D.orchestration.logging_runtime\n"
-            "loaded = sorted(m for m in sys.modules if m.split('.')[0] in {'torch', 'rdkit', 'numpy'})\n"
+            f"loaded = sorted(m for m in sys.modules if m.split('.')[0] in {sorted(banned)!r})\n"
             "print(json.dumps(loaded))\n"
         )
         proc = _run_cold_python(script)
         assert proc.returncode == 0, f"Cold logging_runtime import failed:\n{proc.stderr}"
         assert json.loads(proc.stdout) == []
 
-    def test_cold_root_import_budget_and_dir_contract(self) -> None:
+    def test_cold_root_facades_import_budget_and_dir_contracts(self) -> None:
+        banned_heavy = sorted({"torch", "rdkit", "numpy", "ase", "rich", "textual"})
         script = (
             "import json, sys, Auto3D\n"
-            "heavy = sorted(m for m in sys.modules if m.split('.')[0] in {'torch', 'rdkit'})\n"
+            "root_dir_ok = dir(Auto3D) == sorted(Auto3D.__all__)\n"
+            "import Auto3D.plugins, Auto3D.ase\n"
+            f"heavy = sorted(m for m in sys.modules if m.split('.')[0] in {banned_heavy!r})\n"
             "print(json.dumps({\n"
             "    'count': len(sys.modules),\n"
             "    'heavy': heavy,\n"
-            "    'dir_matches_all': dir(Auto3D) == sorted(Auto3D.__all__),\n"
+            "    'root_dir_ok': root_dir_ok,\n"
+            "    'plugins_dir_ok': dir(Auto3D.plugins) == sorted(Auto3D.plugins.__all__),\n"
+            "    'ase_dir_ok': dir(Auto3D.ase) == sorted(Auto3D.ase.__all__),\n"
             "}))\n"
         )
         proc = _run_cold_python(script)
-        assert proc.returncode == 0, f"Cold Auto3D import failed:\n{proc.stderr}"
+        assert proc.returncode == 0, f"Cold Auto3D facade import failed:\n{proc.stderr}"
         payload = json.loads(proc.stdout)
-        assert payload["count"] < 250, f"Cold import loaded {payload['count']} modules (>= 250)"
-        assert payload["heavy"] == [], (
-            f"Cold import Auto3D loaded heavy packages: {payload['heavy']}"
+        assert payload["count"] < 250, (
+            f"Cold facade import loaded {payload['count']} modules (>= 250)"
         )
-        assert payload["dir_matches_all"] is True
+        assert payload["heavy"] == [], (
+            f"Cold import of Auto3D/plugins/ase loaded heavy packages: {payload['heavy']}"
+        )
+        assert payload["root_dir_ok"] is True
+        assert payload["plugins_dir_ok"] is True
+        assert payload["ase_dir_ok"] is True
 
-    def test_cold_cli_import_loads_no_torch_or_rdkit(self) -> None:
+    def test_cold_cli_import_loads_no_heavy_science_or_tui_packages(self) -> None:
+        banned = sorted({"torch", "rdkit", "numpy", "ase", "textual"})
         script = (
             "import json, sys, Auto3D.cli.app\n"
-            "heavy = sorted(m for m in sys.modules if m.split('.')[0] in {'torch', 'rdkit'})\n"
+            f"heavy = sorted(m for m in sys.modules if m.split('.')[0] in {banned!r})\n"
             "print(json.dumps(heavy))\n"
         )
         proc = _run_cold_python(script)
         assert proc.returncode == 0, f"Cold Auto3D.cli.app import failed:\n{proc.stderr}"
         assert json.loads(proc.stdout) == []
 
+    def test_all_five_registries_metadata_queries_are_zero_torch(self) -> None:
+        banned = sorted({"torch", "rdkit", "numpy", "ase", "textual"})
+        script = (
+            "import json, sys\n"
+            "from Auto3D.plugins import (\n"
+            "    list_potentials,\n"
+            "    list_optimizers,\n"
+            "    list_isomer_backends,\n"
+            "    list_tautomer_backends,\n"
+            "    list_thermo_models,\n"
+            ")\n"
+            "pots = list_potentials()\n"
+            "cache_states = {p.name: p.cache_status().cached for p in pots}\n"
+            "opts = list(list_optimizers())\n"
+            "isos = list(list_isomer_backends())\n"
+            "tauts = list(list_tautomer_backends())\n"
+            "thermos = list(list_thermo_models())\n"
+            f"heavy = sorted(m for m in sys.modules if m.split('.')[0] in {banned!r})\n"
+            "print(json.dumps({\n"
+            "    'potentials': [p.name for p in pots],\n"
+            "    'cache_keys': sorted(cache_states),\n"
+            "    'optimizers': opts,\n"
+            "    'isomers': isos,\n"
+            "    'tautomers': tauts,\n"
+            "    'thermo': thermos,\n"
+            "    'heavy': heavy,\n"
+            "}))\n"
+        )
+        proc = _run_cold_python(script)
+        assert proc.returncode == 0, f"Cold 5-registry metadata check failed:\n{proc.stderr}"
+        payload = json.loads(proc.stdout)
+        assert payload["heavy"] == [], (
+            f"Registry metadata queries loaded heavy packages: {payload['heavy']}"
+        )
+        assert {"aimnet2", "aimnet2-2025", "ani2x", "ani2xt"} <= set(payload["potentials"])
+        assert "fire" in payload["optimizers"]
+        assert {"rdkit", "omega"} <= set(payload["isomers"])
+        assert {"rdkit", "oechem"} <= set(payload["tautomers"])
+        assert {"rrho", "truhlar", "grimme"} <= set(payload["thermo"])
+
 
 class TestPEP561StrictTyping:
-    """Verify PEP 561 py.typed exports real signatures and rejects invalid names under mypy --strict."""
+    """Verify PEP 561 py.typed exports real signatures across Auto3D, plugins, and ase under mypy --strict."""
 
-    def test_py_typed_marker_and_strict_top_level_typing(self, tmp_path: Path) -> None:
+    def test_py_typed_marker_and_strict_facade_typing(self, tmp_path: Path) -> None:
         assert (PKG_ROOT / "py.typed").is_file(), "Missing PEP 561 marker src/Auto3D/py.typed"
-
-        env = os.environ.copy()
-        existing_mypypath = env.get("MYPYPATH", "")
-        env["MYPYPATH"] = (
-            f"{SRC_ROOT}{os.pathsep}{existing_mypypath}" if existing_mypypath else str(SRC_ROOT)
-        )
 
         valid_snippet = tmp_path / "valid_consumer.py"
         valid_snippet.write_text(
-            "from Auto3D import Auto3DConfig, compute_thermo, generate_conformers\n"
-            "cfg: Auto3DConfig = Auto3DConfig()\n"
+            "from Auto3D import Auto3DConfig, Preset, compute_thermo, generate_conformers\n"
+            "from Auto3D.plugins import PotentialSpec, register_optimizer, register_thermo_model\n"
+            "from Auto3D.ase import ASEBFGSRelaxer, Auto3DCalculator, mol_to_atoms\n"
+            "cfg: Auto3DConfig = Auto3DConfig.preset(Preset.BALANCED)\n"
             "reveal_type(generate_conformers)\n"
             "reveal_type(Auto3DConfig)\n"
-            "reveal_type(compute_thermo)\n",
+            "reveal_type(compute_thermo)\n"
+            "reveal_type(PotentialSpec)\n"
+            "reveal_type(register_optimizer)\n"
+            "reveal_type(register_thermo_model)\n"
+            "reveal_type(Auto3DCalculator)\n"
+            "reveal_type(ASEBFGSRelaxer)\n"
+            "reveal_type(mol_to_atoms)\n",
             encoding="utf-8",
         )
-        ok_proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "mypy",
-                "--strict",
-                "--no-incremental",
-                "--cache-dir=/dev/null",
-                "--follow-imports=silent",
-                "--config-file",
-                os.devnull,
-                str(valid_snippet),
-            ],
-            capture_output=True,
-            text=True,
-            cwd=tmp_path,
-            env=env,
-            timeout=60,
-            check=False,
-        )
+        cache_dir = tmp_path / ".mypy_cache"
+        ok_proc = _run_mypy_strict(valid_snippet, tmp_path, cache_dir)
         assert ok_proc.returncode == 0, (
-            f"mypy --strict failed on valid import:\n{ok_proc.stdout}\n{ok_proc.stderr}"
+            f"mypy --strict failed on valid facade imports:\n{ok_proc.stdout}\n{ok_proc.stderr}"
         )
         revealed_lines = [
             line for line in ok_proc.stdout.splitlines() if "Revealed type is" in line
         ]
-        assert len(revealed_lines) == 3, f"Unexpected reveal_type output:\n{ok_proc.stdout}"
+        assert len(revealed_lines) == 9, f"Unexpected reveal_type output:\n{ok_proc.stdout}"
         for line in revealed_lines:
-            assert 'Revealed type is "Any"' not in line, f"Top-level export resolved to Any: {line}"
+            assert 'Revealed type is "Any"' not in line, f"Facade export resolved to Any: {line}"
         assert "ConformerResult" in revealed_lines[0]
         assert "Auto3DConfig" in revealed_lines[1]
         assert "ThermoResult" in revealed_lines[2]
+        assert "PotentialSpec" in revealed_lines[3]
+        assert "Auto3DCalculator" in revealed_lines[6]
 
         invalid_snippet = tmp_path / "invalid_consumer.py"
-        invalid_snippet.write_text("from Auto3D import does_not_exist\n", encoding="utf-8")
-        bad_proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "mypy",
-                "--strict",
-                "--no-incremental",
-                "--cache-dir=/dev/null",
-                "--follow-imports=silent",
-                "--config-file",
-                os.devnull,
-                str(invalid_snippet),
-            ],
-            capture_output=True,
-            text=True,
-            cwd=tmp_path,
-            env=env,
-            timeout=60,
-            check=False,
+        invalid_snippet.write_text(
+            "from Auto3D import does_not_exist_root\n"
+            "from Auto3D.plugins import does_not_exist_plugin\n"
+            "from Auto3D.ase import does_not_exist_ase\n",
+            encoding="utf-8",
         )
+        bad_proc = _run_mypy_strict(invalid_snippet, tmp_path, cache_dir)
         assert bad_proc.returncode != 0, (
-            "Expected mypy --strict to reject 'from Auto3D import does_not_exist', "
-            f"but it exited 0:\n{bad_proc.stdout}"
+            f"Expected mypy --strict to reject nonexistent facade imports:\n{bad_proc.stdout}"
         )
+        for missing_name in ("does_not_exist_root", "does_not_exist_plugin", "does_not_exist_ase"):
+            assert missing_name in bad_proc.stdout, (
+                f"Expected mypy error mentioning {missing_name!r}, got:\n{bad_proc.stdout}"
+            )
 
 
 class TestSingleSourceLiteralsAndSuiteHygiene:
@@ -414,7 +554,8 @@ class TestSingleSourceLiteralsAndSuiteHygiene:
 
     def test_single_source_hartree_and_property_literals(self) -> None:
         hartree_target = 27.211386245988
-        property_literals = {"Converged", "E_tot", "G_hartree"}
+        legacy_literals = frozenset({"Converged", "E_tot", "G_hartree"})
+        property_literals = frozenset(key.value for key in PropertyKey) | legacy_literals
 
         hartree_violations: list[str] = []
         prop_violations: list[str] = []
@@ -436,15 +577,18 @@ class TestSingleSourceLiteralsAndSuiteHygiene:
                     if rel != "foundation/constants.py":
                         hartree_violations.append(f"{rel}:{node.lineno}")
                 elif isinstance(node.value, str) and node.value in property_literals:
-                    if rel != "domain/properties.py":
-                        prop_violations.append(f"{rel}:{node.lineno} ({node.value!r})")
+                    if rel == "foundation/properties.py":
+                        continue
+                    if (rel, node.value) in _NON_SDF_PROPERTY_LITERAL_ALLOWLIST:
+                        continue
+                    prop_violations.append(f"{rel}:{node.lineno} ({node.value!r})")
 
         assert not hartree_violations, (
             f"27.211386245988 must appear only in foundation/constants.py: {hartree_violations}"
         )
         assert not prop_violations, (
-            "Exact property literals 'Converged'/'E_tot'/'G_hartree' must appear only in "
-            f"domain/properties.py: {prop_violations}"
+            "Raw PropertyKey or legacy SDF property literals must appear only in "
+            f"foundation/properties.py: {prop_violations}"
         )
 
     def test_no_dotted_string_auto3d_patch_calls_in_tests(self) -> None:
@@ -484,7 +628,7 @@ class TestSingleSourceLiteralsAndSuiteHygiene:
 
 
 class TestPackagingMetadata:
-    """Validate pyproject.toml, CHANGELOG.md, conda-recipe/meta.yaml, MANIFEST.in, and weights."""
+    """Validate pyproject.toml, CHANGELOG.md, conda-recipe/meta.yaml, MANIFEST.in, and bundled data."""
 
     def test_versions_match_across_pyproject_changelog_and_conda_recipe(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -519,10 +663,31 @@ class TestPackagingMetadata:
         assert marker_match is not None, f"Missing python_version ceiling in {aimnet_reqs[0]!r}"
         assert marker_match.group(1) == expected_ceiling
 
-    def test_zero_removed_legacy_dependencies_in_packaging(self) -> None:
+    def test_core_deps_extras_and_zero_removed_legacy_dependencies(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        all_reqs: list[str] = list(pyproject["project"]["dependencies"])
-        for extra_deps in pyproject["project"].get("optional-dependencies", {}).values():
+        core_deps: list[str] = list(pyproject["project"]["dependencies"])
+        assert len(core_deps) == 8, f"Expected exactly 8 core dependencies, got {len(core_deps)}"
+        core_names = {
+            re.split(r"[<>=!~;\[\s]", req.strip(), maxsplit=1)[0].lower() for req in core_deps
+        }
+        assert core_names == {
+            "numpy",
+            "rdkit",
+            "torch",
+            "aimnet",
+            "pyyaml",
+            "pydantic",
+            "typer",
+            "rich",
+        }
+
+        extras = pyproject["project"].get("optional-dependencies", {})
+        assert {"ani", "ase", "tui", "dev", "docs", "all"} <= set(extras)
+        assert any(dep.lower().startswith("textual") for dep in extras["tui"])
+        assert any(dep.lower().startswith("sphinx") for dep in extras["docs"])
+
+        all_reqs: list[str] = list(core_deps)
+        for extra_deps in extras.values():
             all_reqs.extend(extra_deps)
 
         pyproject_bad: list[str] = []
@@ -547,7 +712,7 @@ class TestPackagingMetadata:
                 conda_bad.append(stripped)
         assert not conda_bad, f"Banned legacy deps in conda-recipe/meta.yaml: {conda_bad}"
 
-    def test_manifest_excludes_bytecode_and_pycache(self) -> None:
+    def test_manifest_excludes_bytecode_and_includes_tui_styles(self) -> None:
         manifest_lines = [
             line.strip()
             for line in (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
@@ -555,8 +720,9 @@ class TestPackagingMetadata:
         ]
         assert any("*.py[cod]" in line and "exclude" in line for line in manifest_lines)
         assert any("__pycache__" in line and "exclude" in line for line in manifest_lines)
+        assert any("*.tcss" in line and "include" in line for line in manifest_lines)
 
-    def test_cli_script_entrypoint_and_bundled_ani2xt_weights(self) -> None:
+    def test_cli_script_entrypoint_and_bundled_package_data(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         entry = pyproject["project"]["scripts"]["auto3d"]
         assert entry == "Auto3D.cli.app:app"
@@ -572,15 +738,39 @@ class TestPackagingMetadata:
         assert weights_path.is_file(), f"Missing bundled ANI2xt weights at {weights_path}"
         assert weights_path.stat().st_size > 0
 
+        tcss_path = PKG_ROOT / "cli" / "tui" / "theme.tcss"
+        assert tcss_path.is_file(), f"Missing bundled TUI theme at {tcss_path}"
+        assert tcss_path.stat().st_size > 0
+
         pkg_data = pyproject["tool"]["setuptools"]["package-data"]["Auto3D"]
         assert "engines/potentials/backends/*.pt" in pkg_data
+        assert "cli/tui/*.tcss" in pkg_data
         assert "py.typed" in pkg_data
 
 
-@pytest.mark.parametrize("export_name", ["generate_conformers", "Auto3DConfig", "compute_thermo"])
-def test_root_lazy_exports_resolve_at_runtime(export_name: str) -> None:
-    import Auto3D
-
-    assert export_name in Auto3D.__all__
-    obj = getattr(Auto3D, export_name)
+@pytest.mark.parametrize(
+    ("module_name", "export_name"),
+    [
+        ("Auto3D", "generate_conformers"),
+        ("Auto3D", "Auto3DConfig"),
+        ("Auto3D", "Preset"),
+        ("Auto3D", "PropertyKey"),
+        ("Auto3D", "EventBus"),
+        ("Auto3D", "PotentialError"),
+        ("Auto3D", "PotentialLoadError"),
+        ("Auto3D", "compute_thermo"),
+        ("Auto3D.plugins", "PotentialSpec"),
+        ("Auto3D.plugins", "PotentialFamily"),
+        ("Auto3D.plugins", "NoOpRelaxer"),
+        ("Auto3D.plugins", "register_optimizer"),
+        ("Auto3D.plugins", "register_thermo_model"),
+        ("Auto3D.ase", "Auto3DCalculator"),
+        ("Auto3D.ase", "ASEBFGSRelaxer"),
+        ("Auto3D.ase", "mol_to_atoms"),
+    ],
+)
+def test_facade_lazy_exports_resolve_at_runtime(module_name: str, export_name: str) -> None:
+    mod = importlib.import_module(module_name)
+    assert export_name in mod.__all__
+    obj = getattr(mod, export_name)
     assert obj is not None

@@ -6,6 +6,7 @@ import logging
 import math
 import warnings
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import ase
@@ -14,19 +15,10 @@ import numpy as np
 import pytest
 import torch
 from ase.thermochemistry import IdealGasThermo
-from helpers import DummyPotential, make_3d_mol, make_mol, make_mol_with_coords
+from helpers import DummyPotential, make_3d_mol, make_mol, make_mol_with_coords, read_sdf, write_sdf
 from numpy.typing import NDArray
 from rdkit import Chem
 
-from Auto3D.domain.properties import (
-    CONVERGED_PROP,
-    E_REL_PROP,
-    E_TOT_PROP,
-    G_HARTREE_PROP,
-    G_REL_PROP,
-    STEREO_CHANGED_PROP,
-    THERMO_FAILED_PROP,
-)
 from Auto3D.engines.potentials.protocol import Potential
 from Auto3D.engines.thermo import rrho as rrho_mod
 from Auto3D.engines.thermo.ase_bridge import ASEBFGSRelaxer, Auto3DCalculator, mol_to_atoms
@@ -45,7 +37,7 @@ from Auto3D.engines.thermo.properties import (
     masses_from_mol,
     symmetry_number_from_mol,
 )
-from Auto3D.engines.thermo.relaxer import NativeBFGSRelaxer, RelaxResult
+from Auto3D.engines.thermo.relaxer import NativeBFGSRelaxer, NoOpRelaxer, RelaxResult
 from Auto3D.engines.thermo.rrho import (
     _WAVENUMBER_TO_EV,
     DEFAULT_GRIMME_B_AV_KG_M2,
@@ -56,6 +48,9 @@ from Auto3D.engines.thermo.rrho import (
     TruhlarQRRHOModel,
     _grimme_mode_entropy,
     create_thermo_model,
+    list_thermo_models,
+    register_thermo_model,
+    unregister_thermo_model,
 )
 from Auto3D.engines.thermo.runner import compute_mol_thermo, compute_thermo_mols
 from Auto3D.engines.thermo.vibrations import (
@@ -76,8 +71,11 @@ from Auto3D.foundation.constants import (
     STANDARD_PRESSURE_PA,
     STANDARD_TEMPERATURE_K,
 )
+from Auto3D.foundation.events import ItemProgressEvent, RunEvent, StageId
 from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.properties import PropertyKey
 from Auto3D.foundation.registry import Registry
+from Auto3D.io.results import ThermoRecordProtocol
 
 # ---------------------------------------------------------------------------
 # Helpers for constructing exact translation/rotation-invariant Hessians
@@ -145,8 +143,8 @@ class TestThermoProperties:
         state = SymmetryWarningState()
         m1 = make_mol("O", name="w1")
         m2 = make_mol("C", name="m2")
-        m_sym = make_mol("C", name="ch4", props={"symmetry_number": "12"})
-        m_bad = make_mol("C", name="bad", props={"symmetry_number": "999"})
+        m_sym = make_mol("C", name="ch4", props={PropertyKey.SYMMETRY_NUMBER: "12"})
+        m_bad = make_mol("C", name="bad", props={PropertyKey.SYMMETRY_NUMBER: "999"})
 
         with caplog.at_level(logging.WARNING, logger="Auto3D.engines.thermo.properties"):
             assert symmetry_number_from_mol(m1, warning_state=state) == 1
@@ -246,12 +244,9 @@ class TestVibrations:
         # 3. Verify exact Gibbs free energy continuity right at the quantum-rotor crossover:
         # At I_0 = floor = h^2 / (8 pi^3 k_B T), choosing an equilateral bend where I_1 ~= I_2,
         # G_nonlinear - G_linear vanishes continuously (quantum-rotor crossover condition).
-        # For a symmetric bent triatomic with C at (0, dy, 0) and O at (+-L, 0, 0):
-        # I_0 = (m_C * 2*m_O / M_tot) * dy^2 -> solve for dy such that I_0 == floor.
         m_c, m_o = masses[0], masses[1]
         m_tot = m_c + 2.0 * m_o
         dy_cross = math.sqrt(floor * m_tot / (m_c * 2.0 * m_o))
-        # Large L ensures I_1 and I_2 agree closely (I_2 = I_1 + I_0 -> ratio (I_1/I_2)^0.5 ~ 1).
         cross_xyz = np.array([[0.0, dy_cross, 0.0], [-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
         geom_cross = MolecularGeometry(cross_xyz, (6, 8, 8), masses, 0, 1, 2, MOST_ABUNDANT_MASSES)
         spec_cross = VibrationSpectrum(
@@ -272,7 +267,6 @@ class TestVibrations:
             electronic_energy_ev=-100.0,
             temperature_k=temp,
         ).gibbs_ev
-        # Only residual is the O(I_0 / I_2) difference between sqrt(I_1 * I_2) and I_2 (< 1e-6 eV).
         assert abs(g_nonlin - g_lin) < 1e-5
 
     def test_analyze_spectrum_soft_inversion_ts_and_higher_order_saddle(self) -> None:
@@ -474,9 +468,6 @@ class TestRRHOAndQRRHO:
                 (complex(0.0, abs(nu) * _WAVENUMBER_TO_EV) if nu < 0.0 else nu * _WAVENUMBER_TO_EV)
                 for nu in raw_freqs
             ]
-            # IdealGasThermo drops the first 3N-n_vib entries when len(vib_energies) > n_vib,
-            # or uses all entries when exact real count is passed; for TS we pass the imaginary mode
-            # with ignore_imag_modes=True (ASE >= 3.23).
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 ase_thermo = IdealGasThermo(
@@ -498,7 +489,7 @@ class TestRRHOAndQRRHO:
             assert abs(terms.entropy_hartree_per_k - s_ase) < 1e-10, f"{label} S mismatch"
             assert abs(terms.gibbs_hartree - g_ase) < 1e-10, f"{label} G mismatch"
 
-    def test_truhlar_grimme_and_custom_thermo_model_plugin(
+    def test_truhlar_grimme_options_and_custom_thermo_model_plugin(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         xyz = np.array([[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]])
@@ -559,7 +550,6 @@ class TestRRHOAndQRRHO:
             for nu in nu_grid
         ]
         assert all(math.isfinite(s) for s in entropies)
-        # Strictly monotone increasing as frequency decreases to 0.
         for a, b in zip(entropies, entropies[1:], strict=False):
             assert b >= a - 1e-15
         expected_ceiling = GAS_CONSTANT_EV_PER_K * (
@@ -577,8 +567,28 @@ class TestRRHOAndQRRHO:
         assert entropies[-1] == pytest.approx(expected_ceiling, rel=1e-12)
         assert entropies[-2] == pytest.approx(expected_ceiling, rel=1e-7)
 
-        # Custom ThermoModel plugin registration on isolated registry.
+        # create_thermo_model forwards Grimme (alpha, b_av_kg_m2) and rejects unknown options.
+        assert {"grimme", "rrho", "truhlar"} <= set(list_thermo_models())
+        grimme_tuned = create_thermo_model(
+            "grimme",
+            low_freq_cutoff_cm=80.0,
+            alpha=3.0,
+            b_av_kg_m2=2.5e-44,
+        )
+        assert isinstance(grimme_tuned, GrimmeQRRHOModel)
+        assert grimme_tuned.cutoff_cm == pytest.approx(80.0)
+        assert grimme_tuned.alpha == pytest.approx(3.0)
+        assert grimme_tuned.b_av_kg_m2 == pytest.approx(2.5e-44)
+        with pytest.raises(ConfigurationError, match="unknown model_options"):
+            create_thermo_model("grimme", bogus_param=1.0)
+        with pytest.raises(ConfigurationError, match="does not accept model_options"):
+            create_thermo_model("truhlar", alpha=4.0)
+
+        # Custom ThermoModel plugin registration (register, replace, unregister) on isolated registry.
         class _ConstantOffsetModel:
+            def __init__(self, offset: float = 0.5) -> None:
+                self._offset = offset
+
             @property
             def name(self) -> str:
                 return "offset_test"
@@ -606,7 +616,7 @@ class TestRRHOAndQRRHO:
                     zpe_ev=base.zpe_ev,
                     enthalpy_ev=base.enthalpy_ev,
                     entropy_ev_per_k=base.entropy_ev_per_k,
-                    gibbs_ev=base.gibbs_ev + 0.5,
+                    gibbs_ev=base.gibbs_ev + self._offset,
                     temperature_k=base.temperature_k,
                     pressure_pa=base.pressure_pa,
                     n_raised_modes=0,
@@ -615,11 +625,15 @@ class TestRRHOAndQRRHO:
 
         isolated: Registry[Any, str] = Registry(kind="thermo model", case_insensitive=True)
         monkeypatch.setattr(rrho_mod, "THERMO_MODELS", isolated)
-        isolated.register(
-            "offset_test", lambda *, low_freq_cutoff_cm=100.0: _ConstantOffsetModel(), "custom"
+        register_thermo_model(
+            "offset_test",
+            lambda *, low_freq_cutoff_cm=100.0, offset=0.5: _ConstantOffsetModel(offset=offset),
+            aliases=("ot",),
+            meta="custom",
         )
+        assert list_thermo_models() == ("offset_test",)
 
-        custom: ThermoModel = create_thermo_model("OFFSET_TEST")
+        custom: ThermoModel = create_thermo_model("OT", offset=0.75)
         t_custom = custom.evaluate(
             geometry=geom,
             spectrum=spec,
@@ -628,11 +642,20 @@ class TestRRHOAndQRRHO:
             temperature_k=temp,
         )
         assert t_custom.convention == "OffsetTest"
-        assert t_custom.gibbs_ev == pytest.approx(t_rrho.gibbs_ev + 0.5)
+        assert t_custom.gibbs_ev == pytest.approx(t_rrho.gibbs_ev + 0.75)
+
+        register_thermo_model(
+            "offset_test",
+            lambda *, low_freq_cutoff_cm=100.0: _ConstantOffsetModel(offset=1.0),
+            aliases=("ot2",),
+            replace=True,
+        )
+        assert unregister_thermo_model("ot2") is True
+        assert unregister_thermo_model("offset_test") is False
 
 
 # ===========================================================================
-# 4. Relaxer & thermo runner: convergence, pristine rollback, temp validation, isolation
+# 4. Relaxer (BFGS & NoOp), symmetry round-trip, runner, & ItemProgressEvent
 # ===========================================================================
 
 
@@ -668,9 +691,14 @@ class _FixedOutcomeRelaxer:
 
 
 class TestRelaxerAndRunner:
-    def test_native_bfgs_relaxer_converges_and_validates(self) -> None:
+    def test_native_bfgs_and_noop_relaxer_and_max_steps_zero(self, tmp_path: Path) -> None:
         eq = np.array([[0.0, 0.0, 0.12], [0.0, 0.76, -0.47], [0.0, -0.76, -0.47]], dtype=np.float64)
-        pot = DummyPotential(spring_k=10.0, target_coords=eq, dtype=torch.float64)
+        pot = DummyPotential(
+            spring_k=10.0,
+            target_coords=eq,
+            provide_analytic_hessian=True,
+            dtype=torch.float64,
+        )
         start = eq + np.array([[0.15, -0.05, 0.08], [-0.1, 0.05, 0.0], [0.05, 0.1, -0.04]])
 
         relaxer = NativeBFGSRelaxer()
@@ -689,15 +717,64 @@ class TestRelaxerAndRunner:
         res_unconv = relaxer.relax(start, (8, 1, 1), 0, 1, pot, force_tol=1e-9, max_steps=1)
         assert res_unconv.converged is False
 
+        # NoOpRelaxer evaluates single-point energy/forces without moving coords.
+        noop_res = NoOpRelaxer().relax(start, (8, 1, 1), 0, 1, pot, force_tol=1e-6, max_steps=100)
+        assert noop_res.converged is True
+        assert noop_res.steps == 0
+        assert noop_res.fmax > 0.0
+        np.testing.assert_array_equal(noop_res.coords, start)
+
+        # ThermoConfig(max_steps=0) selects NoOpRelaxer automatically, preserves coordinates,
+        # satisfies ThermoRecordProtocol, and round-trips symmetry_number through SDF.
+        h2_xyz = np.array([[0.0, 0.0, 0.0], [0.76, 0.0, 0.0]], dtype=np.float64)
+        pot_h2 = DummyPotential(
+            spring_k=40.0,
+            target_coords=np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]], dtype=np.float64),
+            provide_analytic_hessian=True,
+            dtype=torch.float64,
+        )
+        h2_s2 = make_mol_with_coords(
+            "[H][H]",
+            h2_xyz,
+            name="h2_s2",
+            add_hs=False,
+            props={PropertyKey.SYMMETRY_NUMBER: "2"},
+        )
+        cfg_norelax = ThermoConfig(
+            model="grimme",
+            model_options={"alpha": 3.5, "b_av_kg_m2": 1.5e-44},
+            temperature_k=298.15,
+            max_steps=0,
+        )
+        res_nr = compute_mol_thermo(h2_s2, pot_h2, cfg_norelax)
+        assert isinstance(res_nr, ThermoRecordProtocol)
+        assert res_nr.failed_reason is None
+        assert res_nr.converged is True
+        np.testing.assert_allclose(res_nr.mol.GetConformer().GetPositions(), h2_xyz, atol=1e-12)
+        assert res_nr.mol.GetProp(PropertyKey.SYMMETRY_NUMBER) == "2"
+        assert res_nr.mol.GetProp(PropertyKey.THERMO_MODEL) == "grimme"
+
+        # Round-trip through SDF preserves symmetry_number and reproduces exact Gibbs energy.
+        sdf_rt = write_sdf(tmp_path / "sym_rt.sdf", [res_nr.mol])
+        loaded_h2 = read_sdf(sdf_rt)[0]
+        assert loaded_h2.GetProp(PropertyKey.SYMMETRY_NUMBER) == "2"
+        res_rt = compute_mol_thermo(loaded_h2, pot_h2, cfg_norelax)
+        assert res_rt.terms is not None and res_nr.terms is not None
+        assert res_rt.terms.gibbs_hartree == pytest.approx(res_nr.terms.gibbs_hartree, abs=1e-12)
+
     def test_post_relaxation_failures_keep_pristine_input_coords(self) -> None:
-        cfg = ThermoConfig(temperature=298.15)
+        cfg = ThermoConfig(temperature_k=298.15)
         pot = DummyPotential(spring_k=10.0, provide_analytic_hessian=True, dtype=torch.float64)
 
-        # 1. Relaxation not converged -> Converged=False, Thermo_failed=not_converged, pristine coords.
+        # 1. Relaxation not converged -> converged=False, thermo_failed=not_converged, pristine coords.
         chiral = make_3d_mol(
             "C[C@H](F)Cl",
             name="chiral",
-            props={G_HARTREE_PROP: "-999.0", G_REL_PROP: "1.0", "symmetry_number": "1"},
+            props={
+                PropertyKey.G_HARTREE: "-999.0",
+                PropertyKey.G_REL_KCAL_MOL: "1.0",
+                PropertyKey.SYMMETRY_NUMBER: "1",
+            },
         )
         pristine = np.asarray(chiral.GetConformer().GetPositions(), dtype=np.float64).copy()
         res_unconv = compute_mol_thermo(
@@ -707,14 +784,14 @@ class TestRelaxerAndRunner:
             relaxer=_FixedOutcomeRelaxer(pristine + 0.5, converged=False, fmax=0.2),
         )
         assert res_unconv.failed_reason == "not_converged"
-        assert res_unconv.mol.GetProp(CONVERGED_PROP) == "False"
-        assert res_unconv.mol.GetProp(THERMO_FAILED_PROP) == "not_converged"
-        assert not res_unconv.mol.HasProp(G_HARTREE_PROP)
+        assert res_unconv.mol.GetProp(PropertyKey.CONVERGED) == "False"
+        assert res_unconv.mol.GetProp(PropertyKey.THERMO_FAILED) == "not_converged"
+        assert not res_unconv.mol.HasProp(PropertyKey.G_HARTREE)
         np.testing.assert_allclose(
             res_unconv.mol.GetConformer().GetPositions(), pristine, atol=1e-12
         )
 
-        # 2. Stereo inversion during relaxation -> Stereo_changed=True, Thermo_failed=stereo_changed, pristine coords.
+        # 2. Stereo inversion during relaxation -> stereo_changed=True, thermo_failed=stereo_changed, pristine coords.
         mirrored = pristine.copy()
         mirrored[:, 0] *= -1.0
         res_stereo = compute_mol_thermo(
@@ -724,19 +801,19 @@ class TestRelaxerAndRunner:
             relaxer=_FixedOutcomeRelaxer(mirrored, converged=True),
         )
         assert res_stereo.failed_reason == "stereo_changed"
-        assert res_stereo.mol.GetProp(STEREO_CHANGED_PROP) == "True"
-        assert res_stereo.mol.GetProp(THERMO_FAILED_PROP) == "stereo_changed"
+        assert res_stereo.mol.GetProp(PropertyKey.STEREO_CHANGED) == "True"
+        assert res_stereo.mol.GetProp(PropertyKey.THERMO_FAILED) == "stereo_changed"
         np.testing.assert_allclose(
             res_stereo.mol.GetConformer().GetPositions(), pristine, atol=1e-12
         )
 
-        # 3. Connectivity broken during relaxation -> Thermo_failed=connectivity, pristine coords.
+        # 3. Connectivity broken during relaxation -> thermo_failed=connectivity, pristine coords.
         h2 = make_mol_with_coords(
             "[H][H]",
             [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
             name="h2",
             add_hs=False,
-            props={"symmetry_number": "2"},
+            props={PropertyKey.SYMMETRY_NUMBER: "2"},
         )
         h2_pristine = np.asarray(h2.GetConformer().GetPositions(), dtype=np.float64).copy()
         stretched = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=np.float64)
@@ -744,19 +821,21 @@ class TestRelaxerAndRunner:
             h2, pot, cfg, relaxer=_FixedOutcomeRelaxer(stretched, converged=True)
         )
         assert res_conn.failed_reason == "connectivity"
-        assert res_conn.mol.GetProp(THERMO_FAILED_PROP) == "connectivity"
+        assert res_conn.mol.GetProp(PropertyKey.THERMO_FAILED) == "connectivity"
         np.testing.assert_allclose(
             res_conn.mol.GetConformer().GetPositions(), h2_pristine, atol=1e-12
         )
 
-    def test_temperature_rejection_exception_isolation_and_input_order(self) -> None:
-        cfg = ThermoConfig(temperature=298.15, relative_gibbs=True)
+    def test_temperature_rejection_exception_isolation_input_order_and_item_progress_events(
+        self,
+    ) -> None:
+        cfg = ThermoConfig(temperature_k=298.15, relative_gibbs=True)
         h2_a = make_mol_with_coords(
             "[H][H]",
             [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
             name="h2",
             add_hs=False,
-            props={"symmetry_number": "2"},
+            props={PropertyKey.SYMMETRY_NUMBER: "2"},
         )
         pot_ok = DummyPotential(
             spring_k=40.0,
@@ -773,7 +852,7 @@ class TestRelaxerAndRunner:
             with pytest.raises(ConfigurationError):
                 compute_thermo_mols([h2_a], pot_ok, cfg, temperature=bad_t)
 
-        # Batch exception isolation + exact input-order preservation across:
+        # Batch exception isolation + exact input-order preservation + ItemProgressEvent telemetry:
         #   [0] valid h2 ("first"),
         #   [1] defective no-conformer mol ("no_conf"),
         #   [2] mol whose temperature callable raises ("bad_temp_cb"),
@@ -783,7 +862,7 @@ class TestRelaxerAndRunner:
             [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
             name="first",
             add_hs=False,
-            props={"symmetry_number": "2"},
+            props={PropertyKey.SYMMETRY_NUMBER: "2"},
         )
         m1 = make_mol("O", name="no_conf", add_hs=True)
         m2 = make_mol_with_coords(
@@ -791,14 +870,14 @@ class TestRelaxerAndRunner:
             [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
             name="bad_temp_cb",
             add_hs=False,
-            props={"symmetry_number": "2"},
+            props={PropertyKey.SYMMETRY_NUMBER: "2"},
         )
         m3 = make_mol_with_coords(
             "[H][H]",
             [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
             name="last",
             add_hs=False,
-            props={"symmetry_number": "2"},
+            props={PropertyKey.SYMMETRY_NUMBER: "2"},
         )
 
         def _per_mol_temp(mol: Chem.Mol) -> float:
@@ -806,26 +885,47 @@ class TestRelaxerAndRunner:
                 raise ValueError("corrupt mol_info temperature")
             return 298.15
 
-        results = compute_thermo_mols([m0, m1, m2, m3], pot_ok, cfg, temperature=_per_mol_temp)
+        events: list[RunEvent] = []
+        results = compute_thermo_mols(
+            [m0, m1, m2, m3],
+            pot_ok,
+            cfg,
+            temperature=_per_mol_temp,
+            on_event=events.append,
+        )
         assert [r.mol.GetProp("_Name") for r in results] == [
             "first",
             "no_conf",
             "bad_temp_cb",
             "last",
         ]
+        assert all(isinstance(r, ThermoRecordProtocol) for r in results)
+
         assert results[0].failed_reason is None
-        assert results[0].mol.HasProp(G_HARTREE_PROP)
-        assert results[0].mol.HasProp(E_REL_PROP)
-        assert results[0].mol.HasProp(G_REL_PROP)
+        assert results[0].mol.HasProp(PropertyKey.G_HARTREE)
+        assert results[0].mol.HasProp(PropertyKey.E_REL_KCAL_MOL)
+        assert results[0].mol.HasProp(PropertyKey.G_REL_KCAL_MOL)
 
         assert results[1].failed_reason == "no_conformer"
-        assert results[1].mol.GetProp(THERMO_FAILED_PROP) == "no_conformer"
+        assert results[1].mol.GetProp(PropertyKey.THERMO_FAILED) == "no_conformer"
 
         assert results[2].failed_reason == "ValueError"
-        assert results[2].mol.GetProp(THERMO_FAILED_PROP) == "ValueError"
+        assert results[2].mol.GetProp(PropertyKey.THERMO_FAILED) == "ValueError"
 
         assert results[3].failed_reason is None
-        assert results[3].mol.HasProp(G_HARTREE_PROP)
+        assert results[3].mol.HasProp(PropertyKey.G_HARTREE)
+
+        # ItemProgressEvent covers phases ("relax", "hessian", "rrho", "done") & final counts.
+        item_evs = [ev for ev in events if isinstance(ev, ItemProgressEvent)]
+        assert item_evs
+        assert all(ev.stage is StageId.THERMO for ev in item_evs)
+        details = {ev.detail for ev in item_evs}
+        assert {"relax", "hessian", "rrho", "done"} <= details
+        assert item_evs[-1].completed == 4
+        assert item_evs[-1].total == 4
+        assert item_evs[-1].succeeded == 2
+        assert item_evs[-1].failed == 2
+        assert item_evs[-1].skipped == 1
 
 
 # ===========================================================================
@@ -898,10 +998,12 @@ class TestLiveNNPThermo:
         pot = load_hessian_potential("aimnet2", "cpu")
         assert pot.spec.capabilities.has_analytic_hessian is True
 
-        water = make_3d_mol("O", name="water", seed=42, props={"symmetry_number": "2"})
-        ch4_s1 = make_3d_mol("C", name="ch4_s1", seed=42, props={"symmetry_number": "1"})
-        ch4_s12 = make_3d_mol("C", name="ch4_s12", seed=42, props={"symmetry_number": "12"})
-        cfg = ThermoConfig(temperature=298.15, force_tol=1e-3, max_steps=300)
+        water = make_3d_mol("O", name="water", seed=42, props={PropertyKey.SYMMETRY_NUMBER: "2"})
+        ch4_s1 = make_3d_mol("C", name="ch4_s1", seed=42, props={PropertyKey.SYMMETRY_NUMBER: "1"})
+        ch4_s12 = make_3d_mol(
+            "C", name="ch4_s12", seed=42, props={PropertyKey.SYMMETRY_NUMBER: "12"}
+        )
+        cfg = ThermoConfig(temperature_k=298.15, force_tol=1e-3, max_steps=300)
 
         results = compute_thermo_mols([water, ch4_s1, ch4_s12], pot, cfg)
         for res in results:
@@ -909,37 +1011,41 @@ class TestLiveNNPThermo:
             assert res.terms is not None
             assert res.spectrum is not None
             assert res.spectrum.n_removed == 0
-            assert res.mol.GetProp(THERMO_FAILED_PROP) == ""
+            assert res.mol.GetProp(PropertyKey.THERMO_FAILED) == ""
 
         # Exact symmetry correction: G(sigma=12) - G(sigma=1) == k_B * T * ln(12).
-        g_s1 = float(results[1].mol.GetProp(G_HARTREE_PROP))
-        g_s12 = float(results[2].mol.GetProp(G_HARTREE_PROP))
+        assert results[1].mol.GetProp(PropertyKey.SYMMETRY_NUMBER) == "1"
+        assert results[2].mol.GetProp(PropertyKey.SYMMETRY_NUMBER) == "12"
+        g_s1 = float(results[1].mol.GetProp(PropertyKey.G_HARTREE))
+        g_s12 = float(results[2].mol.GetProp(PropertyKey.G_HARTREE))
         expected_dg = GAS_CONSTANT_EV_PER_K * 298.15 * math.log(12.0) * EV_TO_HARTREE
         assert abs((g_s12 - g_s1) - expected_dg) < 1e-10
 
     def test_ani2xt_fp64_consistent_pes_and_grimme_vs_truhlar(self) -> None:
-        pot_ani = load_hessian_potential("ANI2xt", "cpu")
+        pot_ani = load_hessian_potential("ani2xt", "cpu")
         assert pot_ani.dtype == torch.float64
         assert pot_ani.spec.capabilities.has_analytic_hessian is False
 
         # Verify fp64 autograd Hessian + single consistent fp64 PES on water.
-        water = make_3d_mol("O", name="water", seed=42, props={"symmetry_number": "2"})
+        water = make_3d_mol("O", name="water", seed=42, props={PropertyKey.SYMMETRY_NUMBER: "2"})
         cfg_truhlar = ThermoConfig(
-            temperature=298.15, force_tol=1e-3, max_steps=300, thermo_model="truhlar"
+            temperature_k=298.15, force_tol=1e-3, max_steps=300, model="truhlar"
         )
         res_w = compute_mol_thermo(water, pot_ani, cfg_truhlar)
         assert res_w.failed_reason is None
         assert res_w.terms is not None
-        assert math.isfinite(float(res_w.mol.GetProp(E_TOT_PROP)))
-        assert math.isfinite(float(res_w.mol.GetProp(G_HARTREE_PROP)))
+        assert math.isfinite(float(res_w.mol.GetProp(PropertyKey.E_HARTREE)))
+        assert math.isfinite(float(res_w.mol.GetProp(PropertyKey.G_HARTREE)))
         relaxed_xyz = np.asarray(res_w.mol.GetConformer().GetPositions(), dtype=np.float64)
         hess = compute_hessian(relaxed_xyz, (8, 1, 1), 0, 1, pot_ani)
         assert hess.shape == (9, 9) and np.all(np.isfinite(hess))
 
         # Compare Grimme vs Truhlar on ethanol with AIMNet2 analytic Hessian.
         pot_aimnet = load_hessian_potential("aimnet2", "cpu")
-        ethanol = make_3d_mol("CCO", name="ethanol", seed=42, props={"symmetry_number": "1"})
-        cfg_grimme = cfg_truhlar.with_overrides(thermo_model="grimme")
+        ethanol = make_3d_mol(
+            "CCO", name="ethanol", seed=42, props={PropertyKey.SYMMETRY_NUMBER: "1"}
+        )
+        cfg_grimme = cfg_truhlar.with_overrides(model="grimme")
         res_truhlar = compute_mol_thermo(ethanol, pot_aimnet, cfg_truhlar)
         res_grimme = compute_mol_thermo(ethanol, pot_aimnet, cfg_grimme)
         assert res_truhlar.failed_reason is None and res_grimme.failed_reason is None
@@ -952,5 +1058,5 @@ class TestLiveNNPThermo:
             res_grimme.terms.enthalpy_hartree, abs=1e-9
         )
         assert res_truhlar.terms.entropy_hartree_per_k != res_grimme.terms.entropy_hartree_per_k
-        assert "qRRHO-Truhlar" in res_truhlar.mol.GetProp("Thermo_convention")
-        assert "qRRHO-Grimme" in res_grimme.mol.GetProp("Thermo_convention")
+        assert "qRRHO-Truhlar" in res_truhlar.mol.GetProp(PropertyKey.THERMO_CONVENTION)
+        assert "qRRHO-Grimme" in res_grimme.mol.GetProp(PropertyKey.THERMO_CONVENTION)

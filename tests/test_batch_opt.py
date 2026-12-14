@@ -10,13 +10,6 @@ import pytest
 import torch
 from helpers import DummyPotential, make_3d_mol, make_mol, read_sdf, write_sdf
 
-from Auto3D.domain.properties import (
-    CONVERGED_PROP,
-    E_HARTREE_PROP,
-    E_TOT_PROP,
-    FMAX_PROP,
-    OPT_FAILED_PROP,
-)
 from Auto3D.engines.batch_opt import steppers as steppers_mod
 from Auto3D.engines.batch_opt.driver import (
     make_size_buckets,
@@ -24,20 +17,24 @@ from Auto3D.engines.batch_opt.driver import (
     optimize_sdf,
     single_point_mols,
 )
-from Auto3D.engines.batch_opt.engine import ProgressSnapshot, optimize_batch
+from Auto3D.engines.batch_opt.engine import optimize_batch
 from Auto3D.engines.batch_opt.evaluator import BatchedEvaluator
 from Auto3D.engines.batch_opt.steppers import (
     FIRE,
     FIRE_PRESETS,
     StepOptimizer,
     StepperFactory,
-    create_stepper_factory,
-    register_stepper,
+    create_stepper,
+    list_optimizers,
+    register_optimizer,
+    unregister_optimizer,
 )
 from Auto3D.engines.potentials.batch import MolecularBatch
 from Auto3D.foundation.config import OptimizationConfig
 from Auto3D.foundation.constants import HARTREE_TO_EV
+from Auto3D.foundation.events import ItemProgressEvent, ProgressEvent, RunEvent, StageId
 from Auto3D.foundation.exceptions import ConfigurationError, NumericalError, OptimizationError
+from Auto3D.foundation.properties import PropertyKey
 from Auto3D.foundation.registry import Registry
 
 # ===========================================================================
@@ -98,7 +95,9 @@ class TestFireAndSteppers:
         assert fire_both.dt.shape == (1,)
         assert torch.allclose(fire_both.dt, fire_1.dt)
 
-    def test_fire_presets_and_custom_stepper_plugin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_fire_presets_and_custom_optimizer_plugin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         coords = torch.ones((1, 2, 3), dtype=torch.float32)
         forces = torch.ones((1, 2, 3), dtype=torch.float32)
 
@@ -112,19 +111,29 @@ class TestFireAndSteppers:
 
         with pytest.raises(ConfigurationError):
             FIRE.factory("unknown_preset")
+        with pytest.raises(ConfigurationError, match="Unknown FIRE option"):
+            FIRE.factory("auto3d", nonexistent_opt=1.0)
 
-        # Register custom StepOptimizer plugin on an isolated registry and use in optimize_batch.
+        assert "fire" in list_optimizers()
+        assert callable(create_stepper("fire", preset="bitzek2006"))
+
+        # Register, replace, and unregister custom StepOptimizer plugin on an isolated registry.
         isolated: Registry[object, str] = Registry("optimizer", case_insensitive=True)
         monkeypatch.setattr(steppers_mod, "STEPPER_REGISTRY", isolated)
 
-        def _sd_factory_builder() -> StepperFactory:
+        def _sd_factory_builder(step_size: float = 0.25) -> StepperFactory:
             def _build(c: torch.Tensor) -> StepOptimizer:
-                return _SteepestDescentStepper(c, step_size=0.25)
+                return _SteepestDescentStepper(c, step_size=step_size)
 
             return _build
 
-        register_stepper("sd_custom", _sd_factory_builder, description="Steepest descent")
-        assert callable(create_stepper_factory("SD_CUSTOM"))
+        register_optimizer("sd_custom", _sd_factory_builder, aliases=("sd",), meta="SD")
+        assert list_optimizers() == ["sd_custom"]
+        assert callable(create_stepper("SD"))
+
+        # replace=True updates existing registration cleanly.
+        register_optimizer("sd_custom", _sd_factory_builder, aliases=("sd2",), replace=True)
+        assert callable(create_stepper("SD2", step_size=0.25))
 
         pot = DummyPotential(spring_k=2.0)
         batch = MolecularBatch.unpadded(
@@ -135,10 +144,19 @@ class TestFireAndSteppers:
         res = optimize_batch(
             batch,
             BatchedEvaluator(pot, batch_atoms=64),
-            OptimizationConfig(optimizer="sd_custom", force_tol=1e-3, max_steps=40),
+            OptimizationConfig(
+                optimizer="sd_custom",
+                options={"step_size": 0.25},
+                force_tol=1e-3,
+                max_steps=40,
+            ),
         )
         assert bool(res.converged[0].item()) is True
         assert float(res.fmax[0].item()) <= 1e-3
+
+        assert unregister_optimizer("sd2") is True
+        assert unregister_optimizer("sd_custom") is False
+        assert list_optimizers() == []
 
 
 # ===========================================================================
@@ -227,12 +245,12 @@ class TestBatchedEvaluator:
 
 
 # ===========================================================================
-# 3. optimize_batch state machine & invariants
+# 3. optimize_batch state machine, step-0 fused ProgressEvent & invariants
 # ===========================================================================
 
 
 class TestOptimizeBatch:
-    def test_pre_step_convergence_keeps_exact_coords_and_max_steps_1(self) -> None:
+    def test_pre_step_convergence_keeps_exact_coords_and_step0_progress_event(self) -> None:
         # Row 0 already at equilibrium (fmax=0 <= force_tol); row 1 displaced.
         target = torch.zeros((1, 2, 3), dtype=torch.float64)
         pot = DummyPotential(spring_k=2.0, target_coords=target)
@@ -248,12 +266,12 @@ class TestOptimizeBatch:
             torch.ones((2, 2), dtype=torch.long),
             torch.zeros(2, dtype=torch.float32),
         )
-        snapshots: list[ProgressSnapshot] = []
+        events: list[ProgressEvent] = []
         res = optimize_batch(
             batch,
             BatchedEvaluator(pot),
             OptimizationConfig(max_steps=1, force_tol=0.01),
-            progress_cb=snapshots.append,
+            progress_cb=events.append,
         )
         assert res.steps_run == 1
         assert bool(res.converged[0].item()) is True
@@ -261,9 +279,27 @@ class TestOptimizeBatch:
         # Row 0 retained exact initial geometry without taking a FIRE step.
         assert torch.equal(res.coords[0], coords[0])
         assert bool(res.converged[1].item()) is False
-        assert len(snapshots) >= 1
 
-    def test_post_step_non_finite_retirement_and_disjoint_masks(self) -> None:
+        # Step-0 emit occurs before iteration 1; final emit carries active median_fmax.
+        assert len(events) >= 2
+        assert events[0].step == 0
+        assert events[0].total == 2
+        assert events[0].active == 2
+        assert events[0].converged == 0
+        assert events[0].non_finite == 0
+        assert events[0].median_fmax is None
+
+        final_ev = events[-1]
+        assert final_ev.step == 1
+        assert final_ev.converged == 1
+        assert final_ev.active == 1
+        assert final_ev.non_finite == 0
+        assert final_ev.max_steps == 1
+        assert final_ev.stage == StageId.OPTIMIZE.value
+        assert final_ev.median_fmax is not None and math.isfinite(final_ev.median_fmax)
+        assert final_ev.median_fmax > 0.0
+
+    def test_post_step_non_finite_retirement_disjoint_masks_and_progress_counts(self) -> None:
         # 3 molecules:
         #   row 0 (charge=0): harmonic -> converges cleanly.
         #   row 1 (charge=1): constant force 1.0 -> fmax never decreases -> hits patience=3 (oscillating).
@@ -305,10 +341,13 @@ class TestOptimizeBatch:
             torch.ones((3, 1), dtype=torch.long),
             torch.tensor([0.0, 1.0, 2.0], dtype=torch.float32),
         )
+        events: list[ProgressEvent] = []
         res = optimize_batch(
             batch,
             BatchedEvaluator(pot),
             OptimizationConfig(max_steps=20, force_tol=0.01, patience=3),
+            progress_cb=events.append,
+            progress_every=1,
         )
         assert res.converged.tolist() == [True, False, False]
         assert res.oscillating.tolist() == [False, True, False]
@@ -322,6 +361,13 @@ class TestOptimizeBatch:
         assert not bool((res.converged & res.non_finite).any())
         assert not bool((res.oscillating & res.non_finite).any())
 
+        # Fused ProgressEvent reports non_finite and clears median_fmax once active==0.
+        assert events[-1].converged == 1
+        assert events[-1].dropped == 1
+        assert events[-1].non_finite == 1
+        assert events[-1].active == 0
+        assert events[-1].median_fmax is None
+
 
 # ===========================================================================
 # 4. In-memory and SDF drivers: optimize_mols, single_point_mols, optimize_sdf
@@ -329,8 +375,9 @@ class TestOptimizeBatch:
 
 
 class TestDrivers:
-    def test_optimize_mols_buckets_input_order_and_non_finite_handling(self) -> None:
-        # Mix sizes so make_size_buckets splits them into >= 2 buckets, verifying input order.
+    def test_optimize_mols_buckets_input_order_non_finite_and_monotonic_progress(self) -> None:
+        # Mix sizes so make_size_buckets splits them into >= 2 buckets, verifying input order
+        # and monotonic multi-bucket progress accumulation.
         big = make_3d_mol("CCCCCCCC", name="octane")  # 26 atoms
         small = make_3d_mol("O", name="water")  # 3 atoms
         mid = make_3d_mol("CCO", name="ethanol")  # 9 atoms
@@ -341,7 +388,7 @@ class TestDrivers:
         # Potential that converges molecules cleanly toward their initial coordinates
         # (zero force everywhere -> immediate convergence with finite energies).
         def _zero_force_ef(sub: MolecularBatch) -> tuple[torch.Tensor, torch.Tensor]:
-            # Mark ethanol (9 real atoms) non-finite to test OPT_FAILED_PROP stamping!
+            # Mark ethanol (9 real atoms) non-finite to test PropertyKey.OPT_FAILED stamping!
             atom_counts = sub.atom_mask.sum(dim=1)
             if bool((atom_counts == 9).any()):
                 raise NumericalError("ethanol nan")
@@ -350,39 +397,71 @@ class TestDrivers:
             return e, f
 
         pot = DummyPotential(energy_and_forces_hook=_zero_force_ef)
+        cb_events: list[ProgressEvent] = []
+        bus_events: list[RunEvent] = []
         out = optimize_mols(
             [big, small, mid],
             pot,
             OptimizationConfig(max_steps=5, force_tol=0.01),
             copy=True,
+            progress_cb=cb_events.append,
+            on_event=bus_events.append,
         )
         assert [m.GetProp("_Name") for m in out] == ["octane", "water", "ethanol"]
-        assert out[0].GetProp(CONVERGED_PROP) == "True"
-        assert float(out[0].GetProp(E_TOT_PROP)) == pytest.approx(-26.0)
-        assert float(out[0].GetProp(FMAX_PROP)) == pytest.approx(0.0)
-        assert out[1].GetProp(CONVERGED_PROP) == "True"
-        assert float(out[1].GetProp(E_TOT_PROP)) == pytest.approx(-3.0)
+        assert out[0].GetProp(PropertyKey.CONVERGED) == "True"
+        assert float(out[0].GetProp(PropertyKey.E_HARTREE)) == pytest.approx(-26.0)
+        assert float(out[0].GetProp(PropertyKey.FMAX_EV_A)) == pytest.approx(0.0)
+        assert out[1].GetProp(PropertyKey.CONVERGED) == "True"
+        assert float(out[1].GetProp(PropertyKey.E_HARTREE)) == pytest.approx(-3.0)
 
-        # Non-finite molecule stamped Converged=False, Optimization_failed=non_finite_energy, no E_tot.
-        assert out[2].GetProp(CONVERGED_PROP) == "False"
-        assert out[2].GetProp(OPT_FAILED_PROP) == "non_finite_energy"
-        assert not out[2].HasProp(E_TOT_PROP)
-        assert not out[2].HasProp(FMAX_PROP)
+        # Non-finite molecule stamped converged=False, opt_failed=non_finite_energy, no e_hartree.
+        assert out[2].GetProp(PropertyKey.CONVERGED) == "False"
+        assert out[2].GetProp(PropertyKey.OPT_FAILED) == "non_finite_energy"
+        assert not out[2].HasProp(PropertyKey.E_HARTREE)
+        assert not out[2].HasProp(PropertyKey.FMAX_EV_A)
         # copy=True leaves original input untouched.
-        assert not big.HasProp(E_TOT_PROP)
+        assert not big.HasProp(PropertyKey.E_HARTREE)
 
-    def test_single_point_mols_uses_energy_only_and_preserves_order(self) -> None:
+        # Multi-bucket ProgressEvents stay monotonic across buckets and reach total=3.
+        assert len(cb_events) >= 4
+        assert cb_events == bus_events
+        assert all(ev.total == 3 for ev in cb_events)
+        assert cb_events[-1].n_buckets >= 2
+        assert cb_events[-1].bucket == cb_events[-1].n_buckets
+        completed_seq = [ev.converged + ev.dropped + ev.non_finite for ev in cb_events]
+        assert completed_seq == sorted(completed_seq)
+        assert cb_events[-1].converged == 2
+        assert cb_events[-1].non_finite == 1
+        assert cb_events[-1].active == 0
+
+    def test_single_point_mols_energy_only_order_and_item_progress_events(self) -> None:
         pot = DummyPotential(spring_k=0.0, base_energy_ev=-5.0 * HARTREE_TO_EV)
-        m1 = make_3d_mol("CCO", name="eth")
-        m2 = make_3d_mol("O", name="wat")
-        res = single_point_mols([m1, m2], pot, copy=True)
+        m1 = make_3d_mol("CCCCCCCC", name="oct")  # 26 atoms
+        m2 = make_3d_mol("O", name="wat")  # 3 atoms
+        events: list[RunEvent] = []
+        progress_evs: list[ProgressEvent] = []
+        res = single_point_mols(
+            [m1, m2],
+            pot,
+            copy=True,
+            on_event=events.append,
+            progress_cb=progress_evs.append,
+        )
 
-        assert pot.energy_calls >= 1
+        assert pot.energy_calls >= 2
         assert pot.energy_and_forces_calls == 0
-        assert [m.GetProp("_Name") for m in res] == ["eth", "wat"]
+        assert [m.GetProp("_Name") for m in res] == ["oct", "wat"]
         for m in res:
-            assert float(m.GetProp(E_HARTREE_PROP)) == pytest.approx(-5.0)
-            assert float(m.GetProp(E_TOT_PROP)) == pytest.approx(-5.0)
+            assert float(m.GetProp(PropertyKey.E_HARTREE)) == pytest.approx(-5.0)
+
+        item_evs = [ev for ev in events if isinstance(ev, ItemProgressEvent)]
+        assert len(item_evs) >= 2
+        assert all(ev.stage is StageId.ENERGY for ev in item_evs)
+        assert [ev.completed for ev in item_evs] == sorted(ev.completed for ev in item_evs)
+        assert item_evs[-1].completed == 2 and item_evs[-1].total == 2
+        assert item_evs[-1].succeeded == 2
+        assert len(progress_evs) == len(item_evs)
+        assert progress_evs[-1].stage == StageId.ENERGY.value
 
     def test_optimize_sdf_atomic_write_and_empty_missing_guards(self, tmp_path: Path) -> None:
         pot = DummyPotential(
@@ -416,8 +495,8 @@ class TestDrivers:
         written = read_sdf(out_sdf)
         assert len(written) == 1
         assert written[0].GetProp("_Name") == "ok"
-        assert written[0].GetProp(CONVERGED_PROP) == "True"
-        assert float(written[0].GetProp(E_TOT_PROP)) == pytest.approx(-2.0)
+        assert written[0].GetProp(PropertyKey.CONVERGED) == "True"
+        assert float(written[0].GetProp(PropertyKey.E_HARTREE)) == pytest.approx(-2.0)
         # Ensure coordinates are preserved accurately.
         np.testing.assert_allclose(
             written[0].GetConformer().GetPositions(),

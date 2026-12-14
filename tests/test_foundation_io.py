@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
+import math
 import multiprocessing as mp
 import os
 import pickle
@@ -10,6 +12,8 @@ import signal
 import stat
 import threading
 import time
+from dataclasses import FrozenInstanceError
+from dataclasses import fields as dataclass_fields
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
@@ -25,9 +29,22 @@ from Auto3D.foundation.config import (
     ComputeConfig,
     IsomerConfig,
     OptimizationConfig,
+    Preset,
     SelectionConfig,
     TautomerConfig,
     ThermoConfig,
+)
+from Auto3D.foundation.events import (
+    AdvisoryEvent,
+    EventBus,
+    ItemProgressEvent,
+    ProgressEvent,
+    RunEvent,
+    RunStartedEvent,
+    StageEvent,
+    StageId,
+    StageStatus,
+    WorkerStatusEvent,
 )
 from Auto3D.foundation.exceptions import (
     Auto3DError,
@@ -36,11 +53,11 @@ from Auto3D.foundation.exceptions import (
     FileFormatError,
     GPUError,
     InputValidationError,
-    ModelError,
-    ModelLoadError,
     NumericalError,
     OptimizationError,
     OutputExistsError,
+    PotentialError,
+    PotentialLoadError,
 )
 from Auto3D.foundation.fs import (
     atomic_write_path,
@@ -49,6 +66,7 @@ from Auto3D.foundation.fs import (
     derive_output_path,
 )
 from Auto3D.foundation.process import sigterm_raises, terminate_process
+from Auto3D.foundation.properties import EnergyBasis, PropertyKey
 from Auto3D.foundation.registry import Entry, Registry
 from Auto3D.io.records import (
     UNPARSEABLE_RECORD_ID,
@@ -122,8 +140,16 @@ class TestConstantsAndExceptions:
             == constants.HARTREE_TO_JOULE
         )
         assert (
+            pytest.approx(constants.HARTREE_TO_JOULE * constants.AVOGADRO / 1000.0, rel=1e-15)
+            == constants.HARTREE_TO_KJ_PER_MOL
+        )
+        assert (
             pytest.approx(constants.BOLTZMANN_K / constants.ELECTRON_CHARGE_C, rel=1e-15)
             == constants.GAS_CONSTANT_EV_PER_K
+        )
+        assert (
+            pytest.approx(constants.AVOGADRO * constants.BOLTZMANN_K / 4184.0, rel=1e-15)
+            == constants.R_KCAL_PER_MOL_K
         )
         assert constants.STANDARD_PRESSURE_PA == 101325.0
         assert constants.STANDARD_TEMPERATURE_K == 298.15
@@ -136,9 +162,9 @@ class TestConstantsAndExceptions:
         assert issubclass(FileFormatError, Auto3DError)
         assert issubclass(DependencyError, Auto3DError)
         assert issubclass(GPUError, Auto3DError)
-        assert issubclass(ModelError, Auto3DError)
-        assert issubclass(ModelLoadError, ModelError)
-        assert issubclass(NumericalError, ModelError)
+        assert issubclass(PotentialError, Auto3DError)
+        assert issubclass(PotentialLoadError, PotentialError)
+        assert issubclass(NumericalError, PotentialError)
         assert issubclass(OptimizationError, Auto3DError)
 
         cases: list[Auto3DError] = [
@@ -148,7 +174,7 @@ class TestConstantsAndExceptions:
             FileFormatError("bad ext"),
             DependencyError("missing pkg", package="torchani", install_hint="pip install"),
             GPUError("no gpu", reason="gpu_unavailable"),
-            ModelLoadError("corrupt weights", model_name="aimnet2", cache_dir="/cache"),
+            PotentialLoadError("corrupt weights", potential_name="aimnet2", cache_dir="/cache"),
             NumericalError("NaN energy"),
             OptimizationError("none converged"),
         ]
@@ -169,11 +195,11 @@ class TestConstantsAndExceptions:
         gpu_exc = pickle.loads(pickle.dumps(GPUError("msg", reason="oom")))
         assert gpu_exc.reason == "oom"
 
-        mdl_exc = pickle.loads(
-            pickle.dumps(ModelLoadError("msg", model_name="aimnet2", cache_dir="/tmp/c"))
+        pot_exc = pickle.loads(
+            pickle.dumps(PotentialLoadError("msg", potential_name="aimnet2", cache_dir="/tmp/c"))
         )
-        assert mdl_exc.model_name == "aimnet2"
-        assert mdl_exc.cache_dir == "/tmp/c"
+        assert pot_exc.potential_name == "aimnet2"
+        assert pot_exc.cache_dir == "/tmp/c"
 
 
 class _FakeProcess(BaseProcess):
@@ -442,7 +468,7 @@ class TestHostMemory:
 
 
 # ===========================================================================
-# 4. Generic Registry & lazy entry_points discovery
+# 4. Generic Registry (replace, unregister, lazy entry_points) & EventBus
 # ===========================================================================
 
 
@@ -455,11 +481,11 @@ class _FakeEntryPoint:
         return self._loader()
 
 
-class TestRegistry:
-    def test_register_aliases_duplicate_guard_and_case_folding(self) -> None:
+class TestRegistryAndEvents:
+    def test_register_aliases_replace_unregister_and_case_folding(self) -> None:
         reg: Registry[int, str] = Registry("backend", case_insensitive=True)
         reg.register("Alpha", 1, "first", aliases=("a1", "al"))
-        reg.register("Beta", 2, "second")
+        reg.register("Beta", 2, "second", aliases=("b1",))
 
         assert "alpha" in reg
         assert "A1" in reg
@@ -478,6 +504,24 @@ class TestRegistry:
             reg.register("Delta", 4, "self dup", aliases=("delta",))
         with pytest.raises(ConfigurationError):
             reg.resolve("nonexistent")
+
+        # replace=True cleanly swaps value & old aliases, while still rejecting collisions
+        # with distinct registered entries.
+        reg.register("Alpha", 10, "replaced", aliases=("a_new",), replace=True)
+        assert reg.resolve("alpha") == 10
+        assert reg.resolve("A_NEW") == 10
+        assert "a1" not in reg
+        assert "al" not in reg
+
+        with pytest.raises(ConfigurationError):
+            reg.register("Alpha", 11, "bad collision", aliases=("b1",), replace=True)
+
+        # unregister removes canonical entry and all its aliases.
+        assert reg.unregister("A_NEW") is True
+        assert "Alpha" not in reg
+        assert "a_new" not in reg
+        assert reg.unregister("Alpha") is False
+        assert reg.names() == ["Beta"]
 
         cs_reg: Registry[int, str] = Registry("cs", case_insensitive=False)
         cs_reg.register("Alpha", 1, "m")
@@ -512,17 +556,122 @@ class TestRegistry:
         assert len(reg) == 2
         assert calls == ["auto3d.test_group"]
 
+    def test_event_bus_and_pickleable_run_events(self) -> None:
+        events: list[RunEvent] = [
+            ProgressEvent(
+                job=0,
+                step=10,
+                total=12,
+                converged=5,
+                dropped=1,
+                active=5,
+                non_finite=1,
+                device="cpu",
+                bucket=1,
+                n_buckets=2,
+                max_steps=100,
+                median_fmax=0.042,
+            ),
+            RunStartedEvent(
+                command="run",
+                input_label="ligands.smi",
+                potential="aimnet2",
+                devices=("cpu",),
+                memory_gb=8,
+                n_inputs=4,
+                stages=(StageId.ISOMERS, StageId.OPTIMIZE, StageId.RANK),
+            ),
+            StageEvent(
+                stage=StageId.OPTIMIZE,
+                status=StageStatus.RUNNING,
+                job=0,
+                device="cpu",
+                completed=5,
+                total=12,
+                detail="bucket 1/2",
+                elapsed_seconds=1.25,
+            ),
+            WorkerStatusEvent(
+                worker_id="w0",
+                role="optimize",
+                device="cpu",
+                state="busy",
+                job=0,
+                detail="running",
+            ),
+            ItemProgressEvent(
+                stage=StageId.THERMO,
+                completed=2,
+                total=4,
+                succeeded=1,
+                failed=1,
+                skipped=0,
+                n_transition_states=1,
+                current_id="mol_2",
+                detail="hessian",
+            ),
+            AdvisoryEvent(level="WARNING", message="zwitterion detected", source="policy", job=0),
+        ]
+
+        for ev in events:
+            restored = pickle.loads(pickle.dumps(ev))
+            assert restored == ev
+            first_field = dataclass_fields(ev)[0].name
+            with pytest.raises((FrozenInstanceError, AttributeError)):
+                setattr(ev, first_field, "mutated")
+
+        bus = EventBus()
+        seen_a: list[RunEvent] = []
+        seen_b: list[RunEvent] = []
+
+        def _bad_sink(_ev: RunEvent) -> None:
+            raise RuntimeError("sink exploded")
+
+        bus.subscribe(seen_a.append)
+        bus.subscribe(seen_a.append)  # duplicate subscribe is a no-op
+        bus.subscribe(_bad_sink)
+        bus.subscribe(seen_b.append)
+
+        for ev in events:
+            bus.emit(ev)
+
+        assert seen_a == events
+        assert seen_b == events
+
+        bus.unsubscribe(seen_a.append)
+        bus.unsubscribe(seen_a.append)  # idempotent unsubscribe
+        bus.emit(events[0])
+        assert len(seen_a) == len(events)
+        assert len(seen_b) == len(events) + 1
+
 
 # ===========================================================================
 # 5. Auto3DConfig & sub-configs
 # ===========================================================================
 
 
+class _DuckDevice:
+    """Minimal torch.device-like object for zero-torch device coercion tests."""
+
+    def __init__(self, device_type: str, text: str) -> None:
+        self.type = device_type
+        self._text = text
+
+    def __str__(self) -> str:
+        return self._text
+
+
 class TestAuto3DConfig:
-    def test_frozen_extra_forbid_and_numeric_guards(self) -> None:
+    def test_valid_default_frozen_extra_forbid_and_numeric_guards(self) -> None:
         cfg = Auto3DConfig()
+        assert cfg.potential == "aimnet2"
+        assert cfg.selection.top_k == 1
+        assert cfg.selection.window_kcal_mol is None
+        assert cfg.thermo == ThermoConfig()
+        assert cfg.compute.offline is False
+
         with pytest.raises((ValidationError, TypeError, AttributeError)):
-            cfg.engine = "ANI2x"
+            cfg.potential = "ani2x"
 
         with pytest.raises(ConfigurationError):
             Auto3DConfig(unknown_option=1)  # type: ignore[call-arg]
@@ -531,12 +680,12 @@ class TestAuto3DConfig:
         bad_ks: tuple[Any, ...] = (True, False, 0, -1, 1.5)
         for bad_k in bad_ks:
             with pytest.raises(ConfigurationError):
-                SelectionConfig(k=bad_k)
+                SelectionConfig(top_k=bad_k)
 
         bad_wins: tuple[Any, ...] = (True, float("nan"), float("inf"), float("-inf"), -0.1)
         for bad_win in bad_wins:
             with pytest.raises(ConfigurationError):
-                SelectionConfig(window=bad_win)
+                SelectionConfig(window_kcal_mol=bad_win)
 
         bad_tols: tuple[Any, ...] = (True, 0.0, -1.0, float("nan"), float("inf"))
         for bad_tol in bad_tols:
@@ -546,65 +695,179 @@ class TestAuto3DConfig:
         bad_temps: tuple[Any, ...] = (True, 0.0, -5.0, float("nan"), float("inf"))
         for bad_temp in bad_temps:
             with pytest.raises(ConfigurationError):
-                ThermoConfig(temperature=bad_temp)
+                ThermoConfig(temperature_k=bad_temp)
+
+        # ThermoConfig allows max_steps=0 (--no-relax) and rejects negative/bool values.
+        t_norelax = ThermoConfig(
+            model="GRIMME",
+            temperature_k=300,
+            low_freq_cutoff_cm=0,
+            max_steps=0,
+            model_options={"alpha": 4.0},
+        )
+        assert t_norelax.model == "grimme"
+        assert t_norelax.temperature_k == 300.0
+        assert t_norelax.max_steps == 0
+        with pytest.raises(ConfigurationError):
+            ThermoConfig(max_steps=-1)
 
         # Plain ints are accepted for float fields.
-        assert SelectionConfig(window=5).window == 5.0
+        assert SelectionConfig(window_kcal_mol=5).window_kcal_mol == 5.0
+        assert SelectionConfig(window_kcal_mol=5).top_k is None
         assert OptimizationConfig(force_tol=1).force_tol == 1.0
-        assert ThermoConfig(temperature=300, low_freq_cutoff_cm=0).temperature == 300.0
 
-    def test_selection_exclusivity_and_smart_overrides(self) -> None:
+        # Plugin-open backend names on IsomerConfig and TautomerConfig.
+        iso_custom = IsomerConfig(
+            backend="Custom_Iso",
+            enumerate_stereo=False,
+            max_conformers=25,
+            options={"mode": "fast"},
+        )
+        assert iso_custom.backend == "custom_iso"
+        assert iso_custom.enumerate_stereo is False
+        assert iso_custom.max_conformers == 25
+        assert iso_custom.options == {"mode": "fast"}
+
+        taut_custom = TautomerConfig(
+            enabled=True,
+            backend="Custom_Taut",
+            options={"pka_norm": False},
+        )
+        assert taut_custom.enabled is True
+        assert taut_custom.backend == "custom_taut"
+        assert taut_custom.options == {"pka_norm": False}
+
+    def test_selection_exclusivity_presets_and_validated_overrides(self) -> None:
         with pytest.raises(ConfigurationError):
-            SelectionConfig(k=1, window=2.0)
+            SelectionConfig(top_k=1, window_kcal_mol=2.0)
 
         with pytest.raises(ConfigurationError):
-            SelectionConfig().require()
+            SelectionConfig(top_k=None, window_kcal_mol=None)
 
-        cfg = Auto3DConfig.preset("quick")
-        assert cfg.selection.k == 1
-        assert cfg.selection.window is None
-        assert cfg.optimization.max_steps == 500
-        assert cfg.optimization.patience == 100
+        quick = Auto3DConfig.preset(Preset.QUICK)
+        assert quick.selection.top_k == 1
+        assert quick.selection.window_kcal_mol is None
+        assert quick.optimization.max_steps == 1000
+        assert quick.optimization.force_tol == 0.02
 
-        # Smart k <-> window substitution via with_overrides.
-        cfg_win = cfg.with_overrides(selection={"window": 3.5})
-        assert cfg_win.selection.k is None
-        assert cfg_win.selection.window == 3.5
+        bal = Auto3DConfig.preset("balanced", potential="aimnet2-2025")
+        assert bal.potential == "aimnet2-2025"
+        assert bal.selection.top_k == 5
+        assert bal.optimization.max_steps == 2000
 
-        cfg_k = cfg_win.with_overrides(selection={"k": 4})
-        assert cfg_k.selection.k == 4
-        assert cfg_k.selection.window is None
-
-        # Presets balanced & thorough + unknown error.
-        bal = Auto3DConfig.preset("balanced")
-        assert bal.selection.k == 5 and bal.optimization.max_steps == 2000
         tho = Auto3DConfig.preset("thorough")
-        assert tho.selection.k == 10 and tho.optimization.max_steps == 5000
+        assert tho.selection.top_k is None
+        assert tho.selection.window_kcal_mol == 5.0
+        assert tho.optimization.max_steps == 5000
+        assert tho.optimization.force_tol == 0.005
 
         with pytest.raises(ConfigurationError):
             Auto3DConfig.preset("nonexistent")
 
-    def test_yaml_round_trip_and_security_refusals(self, tmp_path: Path) -> None:
+        # Smart top_k <-> window_kcal_mol substitution via with_overrides AND model_copy(update=...).
+        cfg_win = quick.with_overrides(selection={"window_kcal_mol": 3.5})
+        assert cfg_win.selection.top_k is None
+        assert cfg_win.selection.window_kcal_mol == 3.5
+
+        cfg_k = cfg_win.model_copy(update={"selection": {"top_k": 4}, "potential": "ani2xt"})
+        assert cfg_k.selection.top_k == 4
+        assert cfg_k.selection.window_kcal_mol is None
+        assert cfg_k.potential == "ani2xt"
+
+        # Validated model_copy rejects invalid updates with ConfigurationError.
+        with pytest.raises(ConfigurationError):
+            cfg_k.model_copy(update={"optimization": {"force_tol": -1.0}})
+        with pytest.raises(ConfigurationError):
+            cfg_k.model_copy(update={"bogus_field": 123})
+
+        # validate_partial and json_schema.
+        partial = Auto3DConfig.validate_partial({"potential": "ani2x", "selection": {"top_k": 3}})
+        assert partial.potential == "ani2x" and partial.selection.top_k == 3
+        schema = Auto3DConfig.json_schema()
+        assert "properties" in schema and "potential" in schema["properties"]
+
+    def test_yaml_json_toml_round_trip_and_security_refusals(self, tmp_path: Path) -> None:
         cfg = Auto3DConfig(
-            engine="aimnet2-nse",
-            selection=SelectionConfig(window=2.5, rmsd_tol=0.25),
-            isomers=IsomerConfig(engine="rdkit", enumerate=False, max_confs=20, parallel=False),
-            tautomers=TautomerConfig(enumerate=True, engine="rdkit", pka_norm=False),
-            optimization=OptimizationConfig(
-                max_steps=300, force_tol=0.005, fire_preset="bitzek2006"
+            potential="aimnet2-nse",
+            selection=SelectionConfig(window_kcal_mol=2.5, rmsd_tol=0.25),
+            isomers=IsomerConfig(
+                backend="rdkit",
+                enumerate_stereo=False,
+                max_conformers=20,
+                parallel=False,
+                random_seed=7,
             ),
-            compute=ComputeConfig(device=("cuda:0", "cuda:1"), memory_gb=8, execution="inprocess"),
+            tautomers=TautomerConfig(enabled=True, backend="oechem", options={"pka_norm": False}),
+            optimization=OptimizationConfig(
+                max_steps=300,
+                force_tol=0.005,
+                options={"preset": "bitzek2006"},
+            ),
+            thermo=ThermoConfig(model="grimme", temperature_k=310.0, max_steps=0),
+            compute=ComputeConfig(
+                device=("cuda:0", "cuda:1"),
+                memory_gb=8,
+                execution="inprocess",
+                offline=True,
+            ),
             job_name="run_01",
             keep_intermediates=True,
         )
+
+        # YAML round-trip via to_file / from_file and overwrite guard.
         yaml_file = tmp_path / "cfg.yaml"
-        yaml_file.write_text(cfg.to_yaml(), encoding="utf-8")
-        loaded = Auto3DConfig.from_yaml(yaml_file)
-        assert loaded == cfg
+        cfg.to_file(yaml_file)
+        assert Auto3DConfig.from_file(yaml_file) == cfg
+        with pytest.raises(OutputExistsError):
+            cfg.to_file(yaml_file, overwrite=False)
+        cfg.to_file(yaml_file, overwrite=True)
+
+        # JSON round-trip via to_file / from_file.
+        json_file = tmp_path / "cfg.json"
+        cfg.to_file(json_file)
+        assert Auto3DConfig.from_file(json_file) == cfg
+        assert json.loads(cfg.to_json())["potential"] == "aimnet2-nse"
+
+        # TOML load via from_file / from_toml.
+        toml_file = tmp_path / "cfg.toml"
+        toml_file.write_text(
+            'potential = "aimnet2-2025"\n'
+            'job_name = "toml_run"\n'
+            "\n"
+            "[selection]\n"
+            "window_kcal_mol = 3.0\n"
+            "rmsd_tol = 0.25\n"
+            "\n"
+            "[thermo]\n"
+            'model = "grimme"\n'
+            "temperature_k = 310.0\n"
+            "max_steps = 0\n"
+            "\n"
+            "[compute]\n"
+            'device = "cpu"\n'
+            "offline = true\n",
+            encoding="utf-8",
+        )
+        loaded_toml = Auto3DConfig.from_file(toml_file)
+        assert loaded_toml.potential == "aimnet2-2025"
+        assert loaded_toml.job_name == "toml_run"
+        assert loaded_toml.selection.top_k is None
+        assert loaded_toml.selection.window_kcal_mol == 3.0
+        assert loaded_toml.thermo.model == "grimme"
+        assert loaded_toml.thermo.max_steps == 0
+        assert loaded_toml.compute.offline is True
+
+        # Unsupported extensions rejected.
+        with pytest.raises(ConfigurationError):
+            Auto3DConfig.from_file(tmp_path / "cfg.ini")
+        with pytest.raises(ConfigurationError):
+            cfg.to_file(tmp_path / "cfg.toml")
 
         # Unsafe YAML tag refused.
         evil = tmp_path / "evil.yaml"
-        evil.write_text('engine: !!python/object/apply:os.system ["echo hi"]\n', encoding="utf-8")
+        evil.write_text(
+            'potential: !!python/object/apply:os.system ["echo hi"]\n', encoding="utf-8"
+        )
         with pytest.raises(ConfigurationError):
             Auto3DConfig.from_yaml(evil)
 
@@ -630,11 +893,13 @@ class TestAuto3DConfig:
         with pytest.raises(ConfigurationError):
             Auto3DConfig.from_yaml(seq)
 
-    def test_device_and_job_name_validation(self) -> None:
+    def test_device_offline_and_job_name_validation(self) -> None:
         assert ComputeConfig(device="AUTO").device == "auto"
-        assert ComputeConfig(device="cpu").device == "cpu"
+        assert ComputeConfig(device="cpu", offline=True).offline is True
         assert ComputeConfig(device="cuda").device == "cuda"
         assert ComputeConfig(device="CUDA:02").device == "cuda:2"
+        duck_dev: Any = _DuckDevice("cuda", "cuda:1")
+        assert ComputeConfig(device=duck_dev).device == "cuda:1"
         dev_list: Any = ["cuda:0", "CUDA:1"]
         assert ComputeConfig(device=dev_list).device == ("cuda:0", "cuda:1")
 
@@ -650,7 +915,7 @@ class TestAuto3DConfig:
 
 
 # ===========================================================================
-# 6. L1 I/O: records, smi, sdf, results
+# 6. L1 I/O: records, smi, sdf, and Pythonic result objects
 # ===========================================================================
 
 
@@ -688,15 +953,18 @@ class TestIORecordsSmiSdfResults:
         recs = list(iter_smi_records(encoded_smi))
         assert [(r.smiles, r.name) for r in recs] == [("O", "0"), ("CCO", "1")]
 
-        # Decode SDF preserving @tautN and isomer suffixes in ID.
-        m0 = make_3d_mol("O", name="0@taut1", props={"ID": "0@taut1_0_2"})
-        m1 = make_3d_mol("CCO", name="1", props={"ID": "1_0_0"})
+        # Decode SDF preserving @tautN and isomer suffixes in PropertyKey.ID.
+        m0 = make_3d_mol("O", name="0@taut1", props={PropertyKey.ID: "0@taut1_0_2"})
+        m1 = make_3d_mol("CCO", name="1", props={PropertyKey.ID: "1_0_0"})
         opt_sdf = write_sdf(tmp_path / "opt.sdf", [m0, m1])
         decoded_sdf = decode_ids(opt_sdf, tmp_path / "decoded.sdf", mapping)
 
         mols = read_sdf(decoded_sdf)
         assert [m.GetProp("_Name") for m in mols] == ["water_mol@taut1", "ethanol_mol"]
-        assert [m.GetProp("ID") for m in mols] == ["water_mol@taut1_0_2", "ethanol_mol_0_0"]
+        assert [m.GetProp(PropertyKey.ID) for m in mols] == [
+            "water_mol@taut1_0_2",
+            "ethanol_mol_0_0",
+        ]
 
         # SDF encoding rejects blank _Name and duplicate _Name.
         blank_sdf = write_sdf(tmp_path / "blank.sdf", [make_3d_mol("O", name="")])
@@ -766,7 +1034,7 @@ class TestIORecordsSmiSdfResults:
         assert len(missing) == 5000
         assert time.monotonic() - t0 < 1.0
 
-    def test_record_helpers_classification_smi_and_results(self, tmp_path: Path) -> None:
+    def test_record_helpers_classification_and_smi_utilities(self, tmp_path: Path) -> None:
         assert detect_input_format("a.SMI") == "smi"
         assert detect_input_format("a.sdf") == "sdf"
         with pytest.raises(FileFormatError):
@@ -827,28 +1095,143 @@ class TestIORecordsSmiSdfResults:
             "m2@taut1",
         ]
 
-        # Result dataclasses & serialization.
-        fail = FailedRecord(id="x", reason="boom")
+    def test_pythonic_result_methods_and_validation_result_contract(self, tmp_path: Path) -> None:
+        m_low = make_3d_mol(
+            "CCO",
+            name="eth",
+            props={
+                PropertyKey.ID: "eth_0_0",
+                PropertyKey.E_HARTREE: "-155.002",
+                PropertyKey.E_REL_KCAL_MOL: "0.0",
+                PropertyKey.CONVERGED: "True",
+                PropertyKey.FMAX_EV_A: "0.001",
+            },
+        )
+        m_high = make_3d_mol(
+            "CCO",
+            name="eth",
+            props={
+                PropertyKey.ID: "eth_0_1",
+                PropertyKey.E_HARTREE: "-155.000",
+                PropertyKey.E_REL_KCAL_MOL: str(0.002 * constants.HARTREE_TO_KCAL_PER_MOL),
+                PropertyKey.CONVERGED: "True",
+                PropertyKey.FMAX_EV_A: "0.002",
+            },
+        )
+        m_wat = make_3d_mol(
+            "O",
+            name="wat",
+            props={
+                PropertyKey.ID: "wat_0_0",
+                PropertyKey.E_HARTREE: "-76.000",
+                PropertyKey.E_REL_KCAL_MOL: "0.0",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+
+        fail = FailedRecord(id="bad_mol", reason="exploded", stage="optimize", source_index=3)
         conf_res = ConformerResult(
-            output_path=sdf,
-            molecules=None,
-            n_molecules=3,
+            output_path=None,
+            molecules=(m_high, m_low, m_wat),
+            n_molecules=2,
             n_conformers=3,
             failures=(fail,),
             elapsed_seconds=0.5,
+            potential="aimnet2",
         )
-        assert len(conf_res.to_mols()) == 3
-        assert conf_res.to_dict()["n_conformers"] == 3
 
-        assert EnergyResult(None, (valid_mol,), (-76.0,), (), 0.1).to_dict()["n_molecules"] == 1
-        assert OptimizeResult(None, (valid_mol,), 1, 0, (), 0.1).to_dict()["n_converged"] == 1
-        assert ThermoResult(None, (valid_mol,), 1, 0, (), 0.1).to_dict()["n_succeeded"] == 1
-        assert TautomerResult(None, (valid_mol,), 1, 1, (), 0.1).to_dict()["n_tautomers"] == 1
-        val = ValidationResult(
-            path=tmp_path / "x.smi",
-            file_format="smi",
+        # Sequence protocol & truthiness.
+        assert bool(conf_res) is True
+        assert len(conf_res) == 3
+        assert [m.GetProp(PropertyKey.ID) for m in conf_res] == ["eth_0_1", "eth_0_0", "wat_0_0"]
+        assert conf_res[0].GetProp(PropertyKey.ID) == "eth_0_1"
+        assert len(conf_res[:2]) == 2
+        assert conf_res.ok is False
+        with pytest.raises(OptimizationError, match="bad_mol"):
+            conf_res.raise_for_failures()
+
+        empty_res = ConformerResult(
+            output_path=None,
+            molecules=(),
+            n_molecules=0,
+            n_conformers=0,
+        )
+        assert bool(empty_res) is False
+        assert empty_res.ok is True
+        assert empty_res.raise_for_failures() is empty_res
+
+        # Grouping, lowest_energy, Boltzmann weights, records, JSON, and atomic SDF export.
+        grouped = conf_res.by_molecule()
+        assert list(grouped) == ["eth", "wat"]
+        assert len(grouped["eth"]) == 2
+
+        best_eth = conf_res.lowest_energy("eth")
+        assert best_eth.GetProp(PropertyKey.ID) == "eth_0_0"
+        assert conf_res.lowest_energy().GetProp(PropertyKey.ID) == "eth_0_0"
+        assert set(conf_res.lowest_by_molecule()) == {"eth", "wat"}
+
+        weights = conf_res.boltzmann_weights(temperature_k=298.15)
+        assert math.isclose(sum(weights["eth"]), 1.0, rel_tol=1e-12)
+        assert weights["eth"][1] > weights["eth"][0]  # m_low is index 1
+        assert weights["wat"] == (1.0,)
+
+        recs = conf_res.to_records()
+        assert len(recs) == 3
+        assert recs[1][PropertyKey.ID.value] == "eth_0_0"
+        assert recs[1][PropertyKey.E_HARTREE.value] == pytest.approx(-155.002)
+        assert recs[1][PropertyKey.CONVERGED.value] is True
+
+        parsed_json = json.loads(conf_res.to_json())
+        assert parsed_json["n_conformers"] == 3
+        assert parsed_json["failures"][0]["stage"] == "optimize"
+
+        exported = conf_res.to_sdf(tmp_path / "exported.sdf")
+        assert len(read_sdf(exported)) == 3
+        with pytest.raises(OutputExistsError):
+            conf_res.to_sdf(exported, overwrite=False)
+        conf_res.to_sdf(exported, overwrite=True)
+
+        # File-backed ConformerResult resolves molecules lazily from output_path.
+        disk_res = ConformerResult(
+            output_path=exported,
+            molecules=None,
+            n_molecules=2,
+            n_conformers=3,
+        )
+        assert len(disk_res) == 3
+        assert len(disk_res.to_mols()) == 3
+        assert "ConformerResult" in disk_res.summary()
+        assert "ConformerResult" in repr(disk_res)
+        assert "ConformerResult" in conf_res._repr_html_()
+
+        # Other workflow Result dataclasses.
+        e_res = EnergyResult(None, (m_wat,), (-76.0,), (), 0.1, potential="aimnet2")
+        assert e_res.to_dict()["n_molecules"] == 1
+        assert e_res.energies(basis=EnergyBasis.ELECTRONIC, unit="hartree") == (-76.0,)
+
+        opt_res = OptimizeResult(None, (m_low,), 1, 0, (), 0.1, potential="aimnet2")
+        assert len(opt_res.converged) == 1 and len(opt_res.unconverged) == 0
+        assert opt_res.to_dict()["n_converged"] == 1
+
+        th_res = ThermoResult(None, (m_wat,), (), 1, 0, 0, (), 0.1, potential="aimnet2")
+        assert th_res.to_dict()["n_succeeded"] == 1
+
+        taut_res = TautomerResult(None, (m_wat,), 1, 1, (), 0.1, potential="aimnet2")
+        assert taut_res.to_dict()["n_tautomers"] == 1
+
+        # ValidationResult __bool__ & raise_if_invalid.
+        val_ok = ValidationResult(source=tmp_path / "ok.smi", valid=True, n_records=2)
+        assert bool(val_ok) is True
+        assert val_ok.raise_if_invalid() is val_ok
+
+        val_bad = ValidationResult(
+            source=tmp_path / "bad.smi",
             valid=False,
             n_records=1,
-            issues=(ValidationIssue("line 1", "bad", "Invalid SMILES"),),
+            issues=(ValidationIssue(line=1, id="bad", reason="Invalid SMILES"),),
         )
-        assert val.to_dict()["issues"][0]["location"] == "line 1"
+        assert bool(val_bad) is False
+        assert val_bad.to_dict()["issues"][0]["line"] == 1
+        assert json.loads(val_bad.to_json())["valid"] is False
+        with pytest.raises(InputValidationError, match="Invalid SMILES"):
+            val_bad.raise_if_invalid()

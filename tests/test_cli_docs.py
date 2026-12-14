@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ast
+import csv
 import importlib
+import importlib.util
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +24,29 @@ import Auto3D.api.energy as energy_api
 import Auto3D.api.optimize as optimize_api
 import Auto3D.api.tautomers as tautomers_api
 import Auto3D.api.thermo as thermo_api
-import Auto3D.cli.commands.run as run_cmd_mod
 import Auto3D.engines.potentials.registry as pot_registry
+import Auto3D.plugins as auto3d_plugins
 from Auto3D.cli.app import app
-from Auto3D.cli.progress import OptimizationDisplay
-from Auto3D.engines.potentials.spec import BackendDisplay, BackendSpec, Capabilities
+from Auto3D.cli.errors import (
+    EXIT_CONFIG,
+    EXIT_DEPENDENCY,
+    EXIT_GPU,
+    EXIT_INTERRUPTED,
+    EXIT_MODEL,
+    EXIT_OPTIMIZATION,
+    EXIT_PARTIAL,
+)
+from Auto3D.domain.properties import (
+    set_converged,
+    set_energy,
+    set_fmax,
+    set_gibbs,
+    set_is_transition_state,
+    set_thermo_model,
+    set_zpe,
+)
+from Auto3D.engines.potentials.spec import Capabilities, PotentialDisplay, PotentialSpec
+from Auto3D.engines.thermo.relaxer import NoOpRelaxer
 from Auto3D.foundation.config import Auto3DConfig
 from Auto3D.foundation.exceptions import (
     ConfigurationError,
@@ -32,33 +54,91 @@ from Auto3D.foundation.exceptions import (
     FileFormatError,
     GPUError,
     InputValidationError,
-    ModelLoadError,
+    NumericalError,
     OptimizationError,
     OutputExistsError,
+    PotentialLoadError,
 )
+from Auto3D.foundation.properties import EnergyBasis, PropertyKey
 from Auto3D.io.results import (
     ConformerResult,
     EnergyResult,
     FailedRecord,
     OptimizeResult,
-    ProgressEvent,
     TautomerResult,
     ThermoResult,
 )
-from Auto3D.io.sdf import write_sdf_atomic
+from Auto3D.io.sdf import open_sdf, write_sdf_atomic
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCS_SOURCE = REPO_ROOT / "docs" / "source"
 EXAMPLES_DIR = REPO_ROOT / "example"
 
+EXPECTED_NOTEBOOKS: frozenset[str] = frozenset(
+    {
+        "boltzmann_populations.ipynb",
+        "custom_potentials_and_plugins.ipynb",
+        "drug_discovery_and_descriptors.ipynb",
+        "geometry_optimization.ipynb",
+        "open_shell_and_organometallics.ipynb",
+        "performance_and_integrations.ipynb",
+        "quickstart.ipynb",
+        "reaction_thermodynamics.ipynb",
+        "single_point_energy.ipynb",
+        "stereochemistry_and_strain.ipynb",
+        "tautomer_analysis.ipynb",
+        "thermodynamic_calculation.ipynb",
+    }
+)
+
+LEGACY_3X_TOKENS: tuple[str, ...] = (
+    "Auto3DOptions",
+    "smiles2mols",
+    "calc_thermo",
+    "opt_geometry",
+    "calc_spe",
+    "use_gpu",
+    "optimizing_engine",
+    "E_tot",
+    "E_rel(kcal/mol)",
+)
+
+ALL_CLI_HELP_PATHS: tuple[tuple[str, ...], ...] = (
+    ("--help",),
+    ("run", "--help"),
+    ("energy", "--help"),
+    ("optimize", "--help"),
+    ("thermo", "--help"),
+    ("tautomers", "--help"),
+    ("tautomers", "generate", "--help"),
+    ("tautomers", "select", "--help"),
+    ("tautomers", "enumerate", "--help"),
+    ("inspect", "--help"),
+    ("validate", "--help"),
+    ("tui", "--help"),
+    ("doctor", "--help"),
+    ("potentials", "--help"),
+    ("potentials", "list", "--help"),
+    ("potentials", "info", "--help"),
+    ("potentials", "fetch", "--help"),
+    ("potentials", "test", "--help"),
+    ("plugins", "--help"),
+    ("plugins", "list", "--help"),
+    ("config", "--help"),
+    ("config", "init", "--help"),
+    ("config", "show", "--help"),
+    ("config", "validate", "--help"),
+    ("config", "schema", "--help"),
+)
+
 runner = CliRunner()
 
 
-def _make_3d_mol(smiles: str, name: str) -> Chem.Mol:
+def _make_3d_mol(smiles: str, name: str, *, seed: int = 42) -> Chem.Mol:
     base = Chem.MolFromSmiles(smiles)
     assert base is not None
     mol = Chem.AddHs(base)
-    assert rdDistGeom.EmbedMolecule(mol, randomSeed=42) == 0
+    assert rdDistGeom.EmbedMolecule(mol, randomSeed=seed) == 0
     mol.SetProp("_Name", name)
     return mol
 
@@ -90,15 +170,52 @@ def _extract_parenthesized_call(text: str, open_paren_idx: int) -> str:
     return text[open_paren_idx:]
 
 
+def _build_inspect_sdf(path: Path) -> Path:
+    """Write a multi-molecule SDF with E/G/thermo/TS properties and a markup-bearing ID."""
+    m1a = _make_3d_mol("CCCC", "mol_[evil]", seed=11)
+    m1a.SetProp(PropertyKey.ID, "mol_[evil]_0_0")
+    set_energy(m1a, -158.500, basis=EnergyBasis.ELECTRONIC)
+    set_gibbs(m1a, -158.390)
+    set_zpe(m1a, 0.130)
+    set_thermo_model(m1a, "truhlar")
+    set_fmax(m1a, 0.004)
+    set_converged(m1a, True)
+
+    m1b = _make_3d_mol("CCCC", "mol_[evil]", seed=22)
+    m1b.SetProp(PropertyKey.ID, "mol_[evil]_0_1")
+    set_energy(m1b, -158.498, basis=EnergyBasis.ELECTRONIC)
+    set_gibbs(m1b, -158.405)  # lower Gibbs than m1a
+    set_zpe(m1b, 0.129)
+    set_thermo_model(m1b, "truhlar")
+    set_fmax(m1b, 0.001)
+    set_converged(m1b, True)
+    set_is_transition_state(m1b, True)
+
+    m2 = _make_3d_mol("CCO", "ethanol_ok", seed=33)
+    m2.SetProp(PropertyKey.ID, "ethanol_ok_0_0")
+    set_energy(m2, -154.900, basis=EnergyBasis.ELECTRONIC)
+    set_gibbs(m2, -154.820)
+    set_fmax(m2, 0.002)
+    set_converged(m2, True)
+
+    write_sdf_atomic(path, [m1a, m1b, m2])
+    return path
+
+
 # ---------------------------------------------------------------------------
-# 1. --help, --version, and validate
+# 1. --version, --help across all subcommands, zero-torch/zero-RDKit invariant
 # ---------------------------------------------------------------------------
 
 
-class TestCliRootAndValidate:
-    """Tests for top-level --help, --version, and `auto3d validate`."""
+class TestCliHelpAndZeroHeavyImports:
+    """Tests for --version, every subcommand --help, and zero-torch/zero-RDKit commands."""
 
-    def test_help_and_version(self) -> None:
+    def test_version_and_root_help(self) -> None:
+        res_ver = runner.invoke(app, ["--version"])
+        assert res_ver.exit_code == 0
+        assert res_ver.stdout.strip() == f"Auto3D {Auto3D.__version__}"
+        assert res_ver.stderr == ""
+
         res_help = runner.invoke(app, ["--help"])
         assert res_help.exit_code == 0
         for sub in (
@@ -107,18 +224,776 @@ class TestCliRootAndValidate:
             "optimize",
             "thermo",
             "tautomers",
+            "inspect",
             "validate",
-            "models",
+            "tui",
+            "doctor",
+            "potentials",
+            "plugins",
             "config",
         ):
             assert sub in res_help.stdout
 
-        res_ver = runner.invoke(app, ["--version"])
-        assert res_ver.exit_code == 0
-        assert res_ver.stdout.strip() == f"Auto3D {Auto3D.__version__}"
-        assert res_ver.stderr == ""
+    @pytest.mark.parametrize("args", ALL_CLI_HELP_PATHS)
+    def test_every_subcommand_help_exits_zero_with_no_rst_backticks(
+        self, args: tuple[str, ...]
+    ) -> None:
+        res = runner.invoke(app, list(args))
+        assert res.exit_code == 0, f"{args} failed: {res.stdout}\n{res.stderr}"
+        assert "``" not in res.stdout, f"Raw RST backticks in stdout for {args}"
+        assert "``" not in res.stderr, f"Raw RST backticks in stderr for {args}"
 
-    def test_validate_valid_and_invalid_smi_including_rich_markup_escaping(
+    def test_zero_torch_zero_rdkit_cli_commands_in_clean_subprocess(self, tmp_path: Path) -> None:
+        """Commands for discovery, config, and doctor must never import torch or rdkit."""
+        cfg_file = tmp_path / "zero_heavy.yaml"
+        script = (
+            "import sys\n"
+            "from typer.testing import CliRunner\n"
+            "from Auto3D.cli.app import app\n"
+            "r = CliRunner()\n"
+            "invocations = [\n"
+            "    ['potentials', 'list', '--json'],\n"
+            "    ['potentials', 'info', 'aimnet2', '--periodic-table'],\n"
+            "    ['plugins', '--kind', 'optimizers', '--json'],\n"
+            f"    ['config', 'init', {str(cfg_file)!r}, '--preset', 'quick'],\n"
+            f"    ['config', 'show', {str(cfg_file)!r}, '--resolved', '--json'],\n"
+            f"    ['config', 'validate', {str(cfg_file)!r}, '--json'],\n"
+            "    ['config', 'schema'],\n"
+            "    ['doctor', '--json'],\n"
+            "]\n"
+            "for args in invocations:\n"
+            "    res = r.invoke(app, args)\n"
+            "    assert res.exit_code == 0, (args, res.exit_code, res.stdout, res.stderr)\n"
+            "assert 'torch' not in sys.modules, 'torch was imported!'\n"
+            "assert 'rdkit' not in sys.modules, 'rdkit was imported!'\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Subprocess failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 2. potentials, plugins, config, and doctor commands
+# ---------------------------------------------------------------------------
+
+
+class TestCliDiscoveryConfigAndDoctor:
+    """Tests for potentials, plugins, config init/show/validate/schema, and doctor."""
+
+    def test_potentials_list_and_info_with_periodic_table(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        isolated = pot_registry.PotentialRegistry(load_builtins=True, load_plugins=False)
+        isolated.register(
+            PotentialSpec(
+                name="plugindemo",
+                loader=lambda _name, _dev, *, compile_model=False: None,
+                capabilities=Capabilities(
+                    elements=frozenset({1, 6, 7, 8}),
+                    supports_charge=True,
+                    supports_spin=True,
+                ),
+                display=PotentialDisplay(
+                    title="Plugin Demo",
+                    description="Dynamically registered test plugin.",
+                    networks_per_step="1",
+                ),
+            )
+        )
+        monkeypatch.setattr(pot_registry, "POTENTIALS", isolated)
+
+        res = runner.invoke(app, ["potentials", "list", "--json"])
+        assert res.exit_code == 0
+        payload = json.loads(res.stdout)
+        assert payload["command"] == "potentials list"
+        assert payload["success"] is True
+        names = {row["name"] for row in payload["potentials"]}
+        assert {"aimnet2", "aimnet2-nse", "ani2x", "ani2xt", "plugindemo"} <= names
+
+        res_human = runner.invoke(app, ["potentials", "list"])
+        assert res_human.exit_code == 0
+        assert "plugindemo" in res_human.stdout
+
+        # potentials info aimnet2 --periodic-table & --json
+        res_pt = runner.invoke(app, ["potentials", "info", "aimnet2", "--periodic-table"])
+        assert res_pt.exit_code == 0
+        assert "Element Coverage" in res_pt.stdout
+        assert "Supported" in res_pt.stdout
+
+        res_nse_json = runner.invoke(app, ["potentials", "info", "aimnet2-nse", "--json"])
+        assert res_nse_json.exit_code == 0
+        pot_info = json.loads(res_nse_json.stdout)["potential"]
+        assert pot_info["name"].startswith("aimnet2-nse")
+        assert pot_info["supports_spin"] is True
+        assert pot_info["supports_charge"] is True
+        assert pot_info["has_analytic_hessian"] is True
+
+    def test_potentials_test_missing_custom_file_and_offline_cache_miss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        res_missing = runner.invoke(app, ["potentials", "test", "./missing.pt", "--json"])
+        assert res_missing.exit_code == EXIT_CONFIG
+        err = json.loads(res_missing.stdout)
+        assert err["command"] == "potentials test"
+        assert err["success"] is False
+        assert err["exit_code"] == EXIT_CONFIG
+
+        pytest.importorskip("aimnet")
+        empty_cache = tmp_path / "empty_aimnet_cache"
+        empty_cache.mkdir()
+        monkeypatch.setenv("AIMNET_CACHE_DIR", str(empty_cache))
+
+        res_offline = runner.invoke(app, ["potentials", "test", "aimnet2", "--offline", "--json"])
+        assert res_offline.exit_code == EXIT_MODEL
+        err_payload = json.loads(res_offline.stdout)
+        assert err_payload["success"] is False
+        assert err_payload["error_type"] == "PotentialLoadError"
+        assert err_payload["exit_code"] == EXIT_MODEL
+
+    def test_plugins_command_all_and_filtered_by_kind(self) -> None:
+        res_all = runner.invoke(app, ["plugins", "--json"])
+        assert res_all.exit_code == 0
+        data = json.loads(res_all.stdout)
+        assert data["command"] == "plugins"
+        assert data["success"] is True
+        kinds = {row["kind"] for row in data["plugins"]}
+        assert kinds == {"potentials", "optimizers", "isomers", "tautomers", "thermo"}
+
+        res_opt = runner.invoke(app, ["plugins", "--kind", "optimizers", "--json"])
+        assert res_opt.exit_code == 0
+        opt_data = json.loads(res_opt.stdout)
+        assert opt_data["kind"] == "optimizers"
+        assert all(row["kind"] == "optimizers" for row in opt_data["plugins"])
+        assert any(row["name"] == "fire" for row in opt_data["plugins"])
+
+        res_human = runner.invoke(app, ["plugins", "list", "--kind", "thermo"])
+        assert res_human.exit_code == 0
+        assert "truhlar" in res_human.stdout
+        assert "grimme" in res_human.stdout
+
+    @pytest.mark.parametrize(
+        ("preset", "expected_top_k", "expected_window", "expected_steps"),
+        [
+            ("quick", 1, None, 1000),
+            ("balanced", 5, None, 2000),
+            ("thorough", None, 5.0, 5000),
+        ],
+    )
+    def test_config_init_presets_and_overwrite_guards(
+        self,
+        tmp_path: Path,
+        preset: str,
+        expected_top_k: int | None,
+        expected_window: float | None,
+        expected_steps: int,
+    ) -> None:
+        out_yaml = tmp_path / f"{preset}.yaml"
+        res = runner.invoke(app, ["config", "init", "-o", str(out_yaml), "--preset", preset])
+        assert res.exit_code == 0
+        assert out_yaml.is_file()
+        cfg = Auto3DConfig.from_yaml(out_yaml)
+        assert cfg.selection.top_k == expected_top_k
+        assert cfg.selection.window_kcal_mol == expected_window
+        assert cfg.optimization.max_steps == expected_steps
+
+        # Existing file refused without --force
+        assert runner.invoke(app, ["config", "init", "-o", str(out_yaml)]).exit_code == EXIT_CONFIG
+        # Overwrite succeeds with --force
+        assert runner.invoke(app, ["config", "init", "-o", str(out_yaml), "--force"]).exit_code == 0
+
+    def test_config_init_dangling_symlink_show_validate_and_schema(self, tmp_path: Path) -> None:
+        dangling = tmp_path / "dangling.yaml"
+        dangling.symlink_to(tmp_path / "nonexistent_target.yaml")
+        assert runner.invoke(app, ["config", "init", "-o", str(dangling)]).exit_code == EXIT_CONFIG
+        assert runner.invoke(app, ["config", "init", "-o", str(dangling), "--force"]).exit_code == 0
+        assert dangling.is_file()
+
+        # config show (file, --preset, --resolved --json)
+        res_show = runner.invoke(app, ["config", "show", str(dangling)])
+        assert res_show.exit_code == 0
+        assert "aimnet2" in res_show.stdout
+
+        res_preset_json = runner.invoke(app, ["config", "show", "--preset", "quick", "--json"])
+        assert res_preset_json.exit_code == 0
+        assert json.loads(res_preset_json.stdout)["config"]["selection"]["top_k"] == 1
+
+        # config validate (full, partial, unsafe YAML, non-string keys)
+        full_cfg = tmp_path / "full.yaml"
+        full_cfg.write_text("potential: ani2xt\nselection:\n  top_k: 2\n", encoding="utf-8")
+        res_full = runner.invoke(app, ["config", "validate", str(full_cfg), "--json"])
+        assert res_full.exit_code == 0
+        data = json.loads(res_full.stdout)
+        assert data["success"] is True
+        assert data["partial"] is False
+        assert data["potential"] == "ani2xt"
+
+        partial_cfg = tmp_path / "partial.yaml"
+        partial_cfg.write_text("optimization:\n  max_steps: 250\n", encoding="utf-8")
+        res_partial = runner.invoke(
+            app, ["config", "validate", str(partial_cfg), "--partial", "--json"]
+        )
+        assert res_partial.exit_code == 0
+        assert json.loads(res_partial.stdout)["partial"] is True
+
+        conflict_cfg = tmp_path / "conflict.yaml"
+        conflict_cfg.write_text(
+            "selection:\n  top_k: 1\n  window_kcal_mol: 2.0\n", encoding="utf-8"
+        )
+        assert runner.invoke(app, ["config", "validate", str(conflict_cfg)]).exit_code == 2
+
+        unsafe_yaml = tmp_path / "unsafe.yaml"
+        unsafe_yaml.write_text(
+            'potential: !!python/object/apply:os.system ["echo pwned"]\n',
+            encoding="utf-8",
+        )
+        assert runner.invoke(app, ["config", "validate", str(unsafe_yaml)]).exit_code == 2
+
+        non_str_yaml = tmp_path / "nonstr.yaml"
+        non_str_yaml.write_text("123: bad_key\n", encoding="utf-8")
+        assert runner.invoke(app, ["config", "validate", str(non_str_yaml)]).exit_code == 2
+
+        # config schema stdout & file
+        res_schema = runner.invoke(app, ["config", "schema"])
+        assert res_schema.exit_code == 0
+        schema_obj = json.loads(res_schema.stdout)
+        assert schema_obj["title"] == "Auto3DConfig"
+        assert "potential" in schema_obj["properties"]
+
+        schema_out = tmp_path / "schema.json"
+        res_schema_file = runner.invoke(app, ["config", "schema", "-o", str(schema_out)])
+        assert res_schema_file.exit_code == 0
+        assert json.loads(schema_out.read_text(encoding="utf-8"))["title"] == "Auto3DConfig"
+
+    def test_doctor_human_and_json(self) -> None:
+        res_json = runner.invoke(app, ["doctor", "--json"])
+        assert res_json.exit_code == 0
+        payload = json.loads(res_json.stdout)
+        assert payload["command"] == "doctor"
+        assert payload["success"] is True
+        assert payload["auto3d_version"] == Auto3D.__version__
+        assert isinstance(payload["memory_gb"], int) and payload["memory_gb"] >= 1
+        assert isinstance(payload["packages"], list) and len(payload["packages"]) >= 5
+        assert isinstance(payload["potentials"], list) and len(payload["potentials"]) >= 4
+        assert set(payload["plugin_counts"].keys()) == {
+            "potentials",
+            "optimizers",
+            "isomers",
+            "tautomers",
+            "thermo",
+        }
+
+        res_human = runner.invoke(app, ["doctor"])
+        assert res_human.exit_code == 0
+        assert "Auto3D Environment" in res_human.stdout
+
+
+# ---------------------------------------------------------------------------
+# 3. Missing file + --json envelope regression (NO Click exists=True)
+# ---------------------------------------------------------------------------
+
+
+class TestMissingFileJsonEnvelope:
+    """Regression tests ensuring missing input/config files return valid JSON envelopes."""
+
+    def test_missing_input_or_config_returns_rfc8259_json_envelope(self, tmp_path: Path) -> None:
+        valid_smi = tmp_path / "valid.smi"
+        valid_smi.write_text("CCO eth\n", encoding="utf-8")
+        missing_smi = str(tmp_path / "missing.smi")
+        missing_sdf = str(tmp_path / "missing.sdf")
+        missing_yaml = str(tmp_path / "missing.yaml")
+
+        cases: list[tuple[list[str], str]] = [
+            (["run", missing_smi, "--json"], "run"),
+            (["run", str(valid_smi), "-c", missing_yaml, "--json"], "run"),
+            (["energy", missing_sdf, "--json"], "energy"),
+            (["optimize", missing_sdf, "--json"], "optimize"),
+            (["thermo", missing_sdf, "--json"], "thermo"),
+            (["tautomers", "generate", missing_smi, "--json"], "tautomers generate"),
+            (["tautomers", "select", missing_sdf, "--json"], "tautomers select"),
+            (["tautomers", "enumerate", missing_smi, "--json"], "tautomers enumerate"),
+            (["validate", missing_smi, "--json"], "validate"),
+            (["inspect", missing_sdf, "--json"], "inspect"),
+            (["config", "show", missing_yaml, "--json"], "config show"),
+            (["config", "validate", missing_yaml, "--json"], "config validate"),
+        ]
+        for args, expected_cmd in cases:
+            res = runner.invoke(app, args)
+            assert res.exit_code == EXIT_CONFIG, f"{args}: exit={res.exit_code} out={res.stdout}"
+            payload = json.loads(res.stdout)
+            assert payload["command"] == expected_cmd
+            assert payload["success"] is False
+            assert payload["exit_code"] == EXIT_CONFIG
+            assert payload["error"]
+
+
+# ---------------------------------------------------------------------------
+# 4. run, energy, optimize, thermo, tautomers, validate, inspect, tui
+# ---------------------------------------------------------------------------
+
+
+class TestCliWorkflowCommands:
+    """Mocked and pure-RDKit CLI tests for all workflow and inspection commands."""
+
+    def test_run_inline_stdin_stdout_preset_set_patience_parallel_and_exit_codes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_calls: list[tuple[Any, Auto3DConfig, Any]] = []
+        sample_mol = _make_3d_mol("CCO", "eth")
+        set_energy(sample_mol, -154.9)
+
+        def _fake_generate(inputs: Any, **kwargs: Any) -> ConformerResult:
+            captured_calls.append((inputs, kwargs["config"], kwargs.get("output")))
+            return ConformerResult(
+                output_path=kwargs.get("output"),
+                molecules=(sample_mol,),
+                n_molecules=1,
+                n_conformers=1,
+                failures=(),
+                elapsed_seconds=0.1,
+                potential=kwargs["config"].potential,
+            )
+
+        monkeypatch.setattr(conformers_api, "generate_conformers", _fake_generate)
+
+        # Inline -s/--smiles + --preset + --set + --patience 0 + --parallel-embedding off
+        r1 = runner.invoke(
+            app,
+            [
+                "run",
+                "-s",
+                "CCO",
+                "-s",
+                "CCC",
+                "--preset",
+                "quick",
+                "--set",
+                "optimization.max_steps=123",
+                "--set",
+                "selection.rmsd_tol=0.45",
+                "--patience",
+                "0",
+                "--parallel-embedding",
+                "off",
+                "--json",
+            ],
+        )
+        assert r1.exit_code == 0, r1.stdout + r1.stderr
+        assert json.loads(r1.stdout)["success"] is True
+        inp1, cfg1, _ = captured_calls[-1]
+        assert inp1 == ["CCO", "CCC"]
+        assert cfg1.optimization.max_steps == 123
+        assert cfg1.selection.rmsd_tol == pytest.approx(0.45)
+        assert cfg1.optimization.patience is None
+        assert cfg1.isomers.parallel is False
+
+        # --patience none and --parallel-embedding on / auto
+        r2 = runner.invoke(
+            app,
+            [
+                "run",
+                "-s",
+                "CCO",
+                "--patience",
+                "none",
+                "--parallel-embedding",
+                "on",
+                "--json",
+            ],
+        )
+        assert r2.exit_code == 0
+        assert captured_calls[-1][1].optimization.patience is None
+        assert captured_calls[-1][1].isomers.parallel is True
+
+        r3 = runner.invoke(
+            app,
+            ["run", "-s", "CCO", "--parallel-embedding", "auto", "--json"],
+        )
+        assert r3.exit_code == 0
+        assert captured_calls[-1][1].isomers.parallel == "auto"
+
+        # Stdin '-' and stdout '-o -'
+        r_stdio = runner.invoke(
+            app,
+            ["run", "-", "-o", "-"],
+            input="CCO eth\n",
+        )
+        assert r_stdio.exit_code == 0, r_stdio.stderr
+        assert "M  END" in r_stdio.stdout
+        assert "$$$$" in r_stdio.stdout
+
+        # Cannot combine '-o -' with '--json'
+        r_conflict = runner.invoke(app, ["run", "-s", "CCO", "-o", "-", "--json"])
+        assert r_conflict.exit_code == EXIT_CONFIG
+        assert json.loads(r_conflict.stdout)["success"] is False
+
+        # Exit 6 (partial failure) and Exit 7 (total failure)
+        smi = tmp_path / "mols.smi"
+        smi.write_text("CCO eth\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            conformers_api,
+            "generate_conformers",
+            lambda *_a, **_kw: ConformerResult(
+                output_path=tmp_path / "out.sdf",
+                molecules=None,
+                n_molecules=1,
+                n_conformers=1,
+                failures=(FailedRecord(id="bad", reason="no_conformers_produced", stage="rank"),),
+                elapsed_seconds=0.2,
+            ),
+        )
+        r_partial = runner.invoke(app, ["run", str(smi), "--json"])
+        assert r_partial.exit_code == EXIT_PARTIAL
+        assert json.loads(r_partial.stdout)["exit_code"] == EXIT_PARTIAL
+
+        monkeypatch.setattr(
+            conformers_api,
+            "generate_conformers",
+            lambda *_a, **_kw: ConformerResult(
+                output_path=None,
+                molecules=(),
+                n_molecules=0,
+                n_conformers=0,
+                failures=(FailedRecord(id="eth", reason="embedding_failed", stage="isomers"),),
+                elapsed_seconds=0.2,
+            ),
+        )
+        r_total = runner.invoke(app, ["run", str(smi), "--json"])
+        assert r_total.exit_code == EXIT_OPTIMIZATION
+        assert json.loads(r_total.stdout)["exit_code"] == EXIT_OPTIMIZATION
+
+    def test_run_domain_exception_exit_codes_json_isolation_and_escaping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        smi = tmp_path / "mols.smi"
+        smi.write_text("CCO eth\n", encoding="utf-8")
+        out_sdf = tmp_path / "out.sdf"
+
+        error_cases: list[tuple[Exception, int]] = [
+            (ConfigurationError("bad config"), EXIT_CONFIG),
+            (InputValidationError("bad input"), EXIT_CONFIG),
+            (FileFormatError("bad format"), EXIT_CONFIG),
+            (OutputExistsError(out_sdf), EXIT_CONFIG),
+            (DependencyError("missing aimnet", package="aimnet"), EXIT_DEPENDENCY),
+            (GPUError("no cuda", reason="gpu_unavailable"), EXIT_GPU),
+            (PotentialLoadError("cache miss", potential_name="aimnet2"), EXIT_MODEL),
+            (NumericalError("NaN energy"), EXIT_MODEL),
+            (OptimizationError("no converged structures"), EXIT_OPTIMIZATION),
+        ]
+        for exc, expected_code in error_cases:
+
+            def _raise(*_a: Any, _exc: Exception = exc, **_kw: Any) -> Any:
+                raise _exc
+
+            monkeypatch.setattr(conformers_api, "generate_conformers", _raise)
+            res = runner.invoke(app, ["run", str(smi), "--json"])
+            assert res.exit_code == expected_code, f"Wrong exit code for {type(exc).__name__}"
+            payload = json.loads(res.stdout)
+            assert payload["success"] is False
+            assert payload["exit_code"] == expected_code
+
+        # KeyboardInterrupt -> exit 130
+        def _interrupt(*_a: Any, **_kw: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(conformers_api, "generate_conformers", _interrupt)
+        res130 = runner.invoke(app, ["run", str(smi), "--json"])
+        assert res130.exit_code == EXIT_INTERRUPTED
+        ctrlc_payload = json.loads(res130.stdout)
+        assert ctrlc_payload["interrupted"] is True
+        assert ctrlc_payload["exit_code"] == EXIT_INTERRUPTED
+
+        # Foreign stdout banner isolated from --json stdout
+        def _noisy(*_a: Any, **_kw: Any) -> ConformerResult:
+            print("FOREIGN STDOUT BANNER")
+            return ConformerResult(
+                output_path=out_sdf,
+                molecules=None,
+                n_molecules=1,
+                n_conformers=1,
+                failures=(),
+                elapsed_seconds=0.1,
+            )
+
+        monkeypatch.setattr(conformers_api, "generate_conformers", _noisy)
+        res_iso = runner.invoke(app, ["run", str(smi), "--json"])
+        assert res_iso.exit_code == 0
+        assert json.loads(res_iso.stdout)["success"] is True
+        assert "FOREIGN STDOUT BANNER" not in res_iso.stdout
+        assert "FOREIGN STDOUT BANNER" in res_iso.stderr
+
+        # Rich markup escaping on bracketed paths
+        bracket_dir = tmp_path / "[bar]"
+        bracket_dir.mkdir()
+        b_smi = bracket_dir / "mols.smi"
+        b_smi.write_text("CCO eth\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            conformers_api,
+            "generate_conformers",
+            lambda *_a, **_kw: ConformerResult(
+                output_path=Path("[bar]") / "out.sdf",
+                molecules=None,
+                n_molecules=1,
+                n_conformers=1,
+                failures=(),
+                elapsed_seconds=0.1,
+            ),
+        )
+        res_br = runner.invoke(app, ["run", "[bar]/mols.smi"])
+        assert res_br.exit_code == 0
+        assert "[bar]/out.sdf" in res_br.stdout
+
+    def test_energy_optimize_thermo_options_and_exit_6_vs_7(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdf = tmp_path / "in.sdf"
+        mol = _make_3d_mol("CCO", "eth")
+        write_sdf_atomic(sdf, [mol])
+
+        # --- energy: exit 0 and exit 6 on partial ---
+        monkeypatch.setattr(
+            energy_api,
+            "compute_energy",
+            lambda *_a, **_kw: EnergyResult(
+                output_path=tmp_path / "in_aimnet2_E.sdf",
+                molecules=(mol,),
+                energies_hartree=(-154.9,),
+                failures=(),
+                elapsed_seconds=0.1,
+                potential="aimnet2",
+            ),
+        )
+        r_e0 = runner.invoke(app, ["energy", str(sdf), "--json"])
+        assert r_e0.exit_code == 0
+        assert json.loads(r_e0.stdout)["command"] == "energy"
+
+        monkeypatch.setattr(
+            energy_api,
+            "compute_energy",
+            lambda *_a, **_kw: EnergyResult(
+                output_path=tmp_path / "in_aimnet2_E.sdf",
+                molecules=(mol,),
+                energies_hartree=(-154.9,),
+                failures=(FailedRecord(id="bad", reason="no_conformer", stage="preflight"),),
+                elapsed_seconds=0.1,
+            ),
+        )
+        assert runner.invoke(app, ["energy", str(sdf), "--json"]).exit_code == EXIT_PARTIAL
+
+        # --- optimize: exit 0, exit 6 (partial), exit 7 (total failure) ---
+        monkeypatch.setattr(
+            optimize_api,
+            "optimize_geometry",
+            lambda *_a, **_kw: OptimizeResult(
+                output_path=tmp_path / "in_aimnet2_opt.sdf",
+                molecules=(mol,),
+                n_converged=1,
+                n_failed=0,
+                failures=(),
+                elapsed_seconds=0.1,
+            ),
+        )
+        assert runner.invoke(app, ["optimize", str(sdf), "--json"]).exit_code == 0
+
+        monkeypatch.setattr(
+            optimize_api,
+            "optimize_geometry",
+            lambda *_a, **_kw: OptimizeResult(
+                output_path=tmp_path / "in_aimnet2_opt.sdf",
+                molecules=(mol,),
+                n_converged=1,
+                n_failed=1,
+                failures=(FailedRecord(id="bad", reason="not_converged", stage="optimize"),),
+                elapsed_seconds=0.1,
+            ),
+        )
+        assert runner.invoke(app, ["optimize", str(sdf), "--json"]).exit_code == EXIT_PARTIAL
+
+        monkeypatch.setattr(
+            optimize_api,
+            "optimize_geometry",
+            lambda *_a, **_kw: OptimizeResult(
+                output_path=tmp_path / "in_aimnet2_opt.sdf",
+                molecules=(mol,),
+                n_converged=0,
+                n_failed=1,
+                failures=(FailedRecord(id="eth", reason="not_converged", stage="optimize"),),
+                elapsed_seconds=0.1,
+            ),
+        )
+        r_opt_fail = runner.invoke(app, ["optimize", str(sdf), "--json"])
+        assert r_opt_fail.exit_code == EXIT_OPTIMIZATION
+        assert json.loads(r_opt_fail.stdout)["exit_code"] == EXIT_OPTIMIZATION
+
+        # --- thermo: --no-relax, --model grimme, --pressure, --imag-cutoff-cm, exit 6 & 7 ---
+        seen_thermo_kwargs: dict[str, Any] = {}
+
+        def _fake_thermo(*_a: Any, **kwargs: Any) -> ThermoResult:
+            seen_thermo_kwargs.clear()
+            seen_thermo_kwargs.update(kwargs)
+            return ThermoResult(
+                output_path=tmp_path / "in_aimnet2_G.sdf",
+                molecules=(mol,),
+                records=(),
+                n_succeeded=1,
+                n_failed=0,
+                failures=(),
+                elapsed_seconds=0.2,
+                model=kwargs["model"],
+            )
+
+        monkeypatch.setattr(thermo_api, "compute_thermo", _fake_thermo)
+        r_th0 = runner.invoke(
+            app,
+            [
+                "thermo",
+                str(sdf),
+                "--no-relax",
+                "--model",
+                "grimme",
+                "--pressure",
+                "50000",
+                "--imag-cutoff-cm",
+                "50",
+                "--json",
+            ],
+        )
+        assert r_th0.exit_code == 0, r_th0.stdout + r_th0.stderr
+        assert seen_thermo_kwargs["model"] == "grimme"
+        assert seen_thermo_kwargs["pressure_pa"] == pytest.approx(50000.0)
+        assert seen_thermo_kwargs["imag_cutoff_cm"] == pytest.approx(50.0)
+        assert seen_thermo_kwargs["max_steps"] == 0
+        assert isinstance(seen_thermo_kwargs["relaxer"], NoOpRelaxer)
+
+        # Partial thermo failure -> exit 6
+        monkeypatch.setattr(
+            thermo_api,
+            "compute_thermo",
+            lambda *_a, **_kw: ThermoResult(
+                output_path=tmp_path / "in_aimnet2_G.sdf",
+                molecules=(mol,),
+                records=(),
+                n_succeeded=1,
+                n_failed=1,
+                n_transition_states=1,
+                failures=(FailedRecord(id="ts1", reason="transition_state", stage="thermo"),),
+                elapsed_seconds=0.2,
+            ),
+        )
+        assert runner.invoke(app, ["thermo", str(sdf), "--json"]).exit_code == EXIT_PARTIAL
+
+        # Total thermo failure -> exit 7
+        monkeypatch.setattr(
+            thermo_api,
+            "compute_thermo",
+            lambda *_a, **_kw: ThermoResult(
+                output_path=tmp_path / "in_aimnet2_G.sdf",
+                molecules=(mol,),
+                records=(),
+                n_succeeded=0,
+                n_failed=1,
+                failures=(FailedRecord(id="eth", reason="hessian_failed", stage="thermo"),),
+                elapsed_seconds=0.2,
+            ),
+        )
+        r_th_fail = runner.invoke(app, ["thermo", str(sdf), "--json"])
+        assert r_th_fail.exit_code == EXIT_OPTIMIZATION
+        assert json.loads(r_th_fail.stdout)["exit_code"] == EXIT_OPTIMIZATION
+
+    def test_tautomers_generate_select_and_enumerate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        smi = tmp_path / "taut.smi"
+        smi.write_text("O=c1cccc[nH]1 pyr\n", encoding="utf-8")
+
+        # 1. tautomers enumerate (pure 2D RDKit, real execution)
+        r_enum_json = runner.invoke(
+            app, ["tautomers", "enumerate", "-s", "O=c1cccc[nH]1", "--json"]
+        )
+        assert r_enum_json.exit_code == 0
+        enum_payload = json.loads(r_enum_json.stdout)
+        assert enum_payload["command"] == "tautomers enumerate"
+        assert enum_payload["n_tautomers"] >= 2
+
+        enum_out = tmp_path / "tauts.smi"
+        r_enum_file = runner.invoke(app, ["tautomers", "enumerate", str(smi), "-o", str(enum_out)])
+        assert r_enum_file.exit_code == 0
+        assert enum_out.is_file()
+        assert "@taut1" in enum_out.read_text(encoding="utf-8")
+
+        # 2. tautomers select (real RDKit SDF selection with --basis gibbs)
+        t1 = _make_3d_mol("O=c1cccc[nH]1", "pyr@taut1")
+        set_energy(t1, -323.5)
+        set_gibbs(t1, -323.40)
+        t2 = _make_3d_mol("Oc1ccccn1", "pyr@taut2")
+        set_energy(t2, -323.4)
+        set_gibbs(t2, -323.45)
+        taut_sdf = tmp_path / "taut_3d.sdf"
+        write_sdf_atomic(taut_sdf, [t1, t2])
+        sel_out = tmp_path / "selected.sdf"
+
+        r_sel = runner.invoke(
+            app,
+            [
+                "tautomers",
+                "select",
+                str(taut_sdf),
+                "-k",
+                "1",
+                "--basis",
+                "gibbs",
+                "-o",
+                str(sel_out),
+                "--json",
+            ],
+        )
+        assert r_sel.exit_code == 0
+        sel_payload = json.loads(r_sel.stdout)
+        assert sel_payload["command"] == "tautomers select"
+        assert sel_payload["n_tautomers"] == 1
+        assert sel_out.is_file()
+
+        # 3. tautomers generate (mocked API: exit 0 & exit 6)
+        monkeypatch.setattr(
+            tautomers_api,
+            "generate_tautomers",
+            lambda *_a, **_kw: TautomerResult(
+                output_path=tmp_path / "taut_out.sdf",
+                molecules=(t1, t2),
+                n_molecules=1,
+                n_tautomers=2,
+                failures=(),
+                elapsed_seconds=0.3,
+            ),
+        )
+        r_gen0 = runner.invoke(app, ["tautomers", "generate", str(smi), "-k", "2", "--json"])
+        assert r_gen0.exit_code == 0
+        assert json.loads(r_gen0.stdout)["command"] == "tautomers generate"
+
+        monkeypatch.setattr(
+            tautomers_api,
+            "generate_tautomers",
+            lambda *_a, **_kw: TautomerResult(
+                output_path=tmp_path / "taut_out.sdf",
+                molecules=(t1,),
+                n_molecules=1,
+                n_tautomers=1,
+                failures=(FailedRecord(id="other", reason="no_valid_tautomers", stage="rank"),),
+                elapsed_seconds=0.3,
+            ),
+        )
+        assert (
+            runner.invoke(app, ["tautomers", "generate", str(smi), "-k", "2", "--json"]).exit_code
+            == EXIT_PARTIAL
+        )
+
+    def test_validate_single_panel_markup_escaping_and_potential_check(
         self, tmp_path: Path
     ) -> None:
         valid_smi = tmp_path / "valid.smi"
@@ -132,534 +1007,160 @@ class TestCliRootAndValidate:
         assert payload["n_records"] == 2
         assert payload["issues"] == []
 
-        # Invalid SMILES with Rich closing-tag brackets `C[/C]=C/C`, duplicate ID, missing ID
+        # Invalid SMILES with Rich markup brackets, duplicate ID, missing ID -> ONE clean panel
         invalid_smi = tmp_path / "invalid.smi"
-        invalid_smi.write_text(
-            "C[/C]=C/C mol1\nCCO mol1\nCCC\n",
-            encoding="utf-8",
-        )
+        invalid_smi.write_text("C[/C]=C/C mol1\nCCO mol1\nCCC\n", encoding="utf-8")
+
         res_bad_human = runner.invoke(app, ["validate", str(invalid_smi)])
-        assert res_bad_human.exit_code == 2
-        # Rich must not interpret [/C] as a closing markup tag or raise MarkupError
+        assert res_bad_human.exit_code == EXIT_CONFIG
         assert "C[/C]=C/C" in res_bad_human.stdout
+        assert res_bad_human.stdout.count("Validation Failed") == 1
+        assert "Input Validation Error" not in res_bad_human.stderr
 
         res_bad_json = runner.invoke(app, ["validate", str(invalid_smi), "--json"])
-        assert res_bad_json.exit_code == 2
-        bad_payload = json.loads(res_bad_json.stdout)
-        assert bad_payload["success"] is False
-        assert bad_payload["valid"] is False
-        assert any("C[/C]=C/C" in issue["content"] for issue in bad_payload["issues"])
-        assert any("Duplicate" in issue["message"] for issue in bad_payload["issues"])
+        assert res_bad_json.exit_code == EXIT_CONFIG
+        bad_data = json.loads(res_bad_json.stdout)
+        assert bad_data["success"] is False
+        assert bad_data["valid"] is False
+        assert any("C[/C]=C/C" in issue["reason"] for issue in bad_data["issues"])
+        assert any("Duplicate" in issue["reason"] for issue in bad_data["issues"])
 
-    def test_validate_sdf_blank_name_duplicate_and_empty_files(self, tmp_path: Path) -> None:
-        valid_sdf = tmp_path / "valid.sdf"
-        write_sdf_atomic(valid_sdf, [_make_3d_mol("CCO", "eth"), _make_3d_mol("CCC", "prop")])
-        res_ok = runner.invoke(app, ["validate", str(valid_sdf)])
-        assert res_ok.exit_code == 0
-
-        bad_sdf = tmp_path / "bad.sdf"
-        write_sdf_atomic(
-            bad_sdf,
-            [_make_3d_mol("CCO", ""), _make_3d_mol("CCC", "dup"), _make_3d_mol("O", "dup")],
+        # --potential compatibility check (ani2xt rejects charged species)
+        charged_smi = tmp_path / "charged.smi"
+        charged_smi.write_text("[NH4+] ammonium\n", encoding="utf-8")
+        res_pot = runner.invoke(
+            app, ["validate", str(charged_smi), "--potential", "ani2xt", "--json"]
         )
-        res_bad = runner.invoke(app, ["validate", str(bad_sdf), "--json"])
-        assert res_bad.exit_code == 2
-        data = json.loads(res_bad.stdout)
-        assert data["valid"] is False
-        assert any("blank" in issue["message"].lower() for issue in data["issues"])
-        assert any("duplicate" in issue["message"].lower() for issue in data["issues"])
+        assert res_pot.exit_code == EXIT_CONFIG
+        pot_data = json.loads(res_pot.stdout)
+        assert pot_data["valid"] is False
+        assert any("charge" in issue["reason"].lower() for issue in pot_data["issues"])
 
-        empty_smi = tmp_path / "empty.smi"
-        empty_smi.write_text("# comment\n\n", encoding="utf-8")
-        res_empty_smi = runner.invoke(app, ["validate", str(empty_smi), "--json"])
-        assert res_empty_smi.exit_code == 2
-        assert json.loads(res_empty_smi.stdout)["n_records"] == 0
+    def test_inspect_overview_mol_basis_sort_export_json_and_escaping(self, tmp_path: Path) -> None:
+        sdf = _build_inspect_sdf(tmp_path / "ensemble.sdf")
 
-        empty_sdf = tmp_path / "empty.sdf"
-        empty_sdf.write_text("", encoding="utf-8")
-        res_empty_sdf = runner.invoke(app, ["validate", str(empty_sdf), "--json"])
-        assert res_empty_sdf.exit_code == 2
-        assert json.loads(res_empty_sdf.stdout)["n_records"] == 0
+        # Multi-molecule overview with markup-bearing ID "[evil]"
+        r_over = runner.invoke(app, ["inspect", str(sdf)])
+        assert r_over.exit_code == 0, r_over.stderr
+        assert "SDF Ensemble Overview" in r_over.stdout
+        assert "mol_[evil]" in r_over.stdout
+        assert "ethanol_ok" in r_over.stdout
 
-
-# ---------------------------------------------------------------------------
-# 2. config init / show / validate
-# ---------------------------------------------------------------------------
-
-
-class TestCliConfig:
-    """Tests for `auto3d config init`, `config show`, and `config validate`."""
-
-    @pytest.mark.parametrize(
-        ("preset", "expected_k", "expected_steps"),
-        [("quick", 1, 500), ("balanced", 5, 2000), ("thorough", 10, 5000)],
-    )
-    def test_config_init_presets_and_atomic_write(
-        self, tmp_path: Path, preset: str, expected_k: int, expected_steps: int
-    ) -> None:
-        out_yaml = tmp_path / f"{preset}.yaml"
-        res = runner.invoke(app, ["config", "init", "-o", str(out_yaml), "--preset", preset])
-        assert res.exit_code == 0
-        assert out_yaml.is_file()
-        cfg = Auto3DConfig.from_yaml(out_yaml)
-        assert cfg.selection.k == expected_k
-        assert cfg.optimization.max_steps == expected_steps
-
-        # Existing file refused without --force
-        res_refuse = runner.invoke(app, ["config", "init", "-o", str(out_yaml)])
-        assert res_refuse.exit_code == 2
-
-        # Overwrite succeeds with --force
-        res_force = runner.invoke(app, ["config", "init", "-o", str(out_yaml), "--force"])
-        assert res_force.exit_code == 0
-
-    def test_config_init_refuses_dangling_symlink_without_force(self, tmp_path: Path) -> None:
-        dangling = tmp_path / "dangling.yaml"
-        dangling.symlink_to(tmp_path / "nonexistent_target.yaml")
-        assert dangling.is_symlink() and not dangling.exists()
-
-        res_refuse = runner.invoke(app, ["config", "init", "-o", str(dangling)])
-        assert res_refuse.exit_code == 2
-        assert dangling.is_symlink() and not dangling.exists()
-
-        res_force = runner.invoke(app, ["config", "init", "-o", str(dangling), "--force"])
-        assert res_force.exit_code == 0
-        assert dangling.is_file()
-
-    def test_config_show_existing_and_missing(self, tmp_path: Path) -> None:
-        cfg_file = tmp_path / "show.yaml"
-        cfg_file.write_text(Auto3DConfig.preset("quick").to_yaml(), encoding="utf-8")
-
-        res_ok = runner.invoke(app, ["config", "show", str(cfg_file)])
-        assert res_ok.exit_code == 0
-        assert "aimnet2" in res_ok.stdout
-
-        res_missing = runner.invoke(app, ["config", "show", str(tmp_path / "missing.yaml")])
-        assert res_missing.exit_code == 2
-
-    def test_config_validate_full_partial_unsafe_yaml_and_non_string_keys(
-        self, tmp_path: Path
-    ) -> None:
-        full_cfg = tmp_path / "full.yaml"
-        full_cfg.write_text("engine: ANI2xt\nselection:\n  k: 2\n", encoding="utf-8")
-        res_full = runner.invoke(app, ["config", "validate", str(full_cfg), "--json"])
-        assert res_full.exit_code == 0
-        data = json.loads(res_full.stdout)
-        assert data["success"] is True
-        assert data["partial"] is False
-        assert data["engine"] == "ANI2xt"
-
-        partial_cfg = tmp_path / "partial.yaml"
-        partial_cfg.write_text("optimization:\n  max_steps: 250\n", encoding="utf-8")
-        # Full mode rejects missing selection.k/window
-        res_full_fail = runner.invoke(app, ["config", "validate", str(partial_cfg)])
-        assert res_full_fail.exit_code == 2
-        # Partial mode accepts missing selection and skips default engine resolution
-        res_partial_ok = runner.invoke(
-            app, ["config", "validate", str(partial_cfg), "--partial", "--json"]
+        # Single-molecule view with --mol, --basis gibbs, --sort fmax
+        r_single = runner.invoke(
+            app,
+            ["inspect", str(sdf), "--mol", "mol_*", "--basis", "gibbs", "--sort", "fmax"],
         )
-        assert res_partial_ok.exit_code == 0
-        assert json.loads(res_partial_ok.stdout)["partial"] is True
+        assert r_single.exit_code == 0, r_single.stderr
+        assert "mol_[evil]" in r_single.stdout
+        assert "Gibbs (G)" in r_single.stdout
+        assert "Thermochemistry" in r_single.stdout
 
-        # Unsafe YAML tag must be rejected safely with exit 2
-        unsafe_yaml = tmp_path / "unsafe.yaml"
-        unsafe_yaml.write_text(
-            'engine: !!python/object/apply:os.system ["echo pwned"]\n',
-            encoding="utf-8",
+        # Export .sdf and .csv + --json
+        exp_sdf = tmp_path / "filtered.sdf"
+        exp_csv = tmp_path / "filtered.csv"
+
+        r_exp_sdf = runner.invoke(
+            app,
+            ["inspect", str(sdf), "--exclude-ts", "--export", str(exp_sdf), "--json"],
         )
-        res_unsafe = runner.invoke(app, ["config", "validate", str(unsafe_yaml)])
-        assert res_unsafe.exit_code == 2
+        assert r_exp_sdf.exit_code == 0, r_exp_sdf.stderr
+        sdf_json = json.loads(r_exp_sdf.stdout)
+        assert sdf_json["command"] == "inspect"
+        assert sdf_json["success"] is True
+        assert sdf_json["n_conformers"] == 2
+        assert exp_sdf.is_file()
+        with open_sdf(exp_sdf, remove_hs=False) as sup:
+            exported_mols = [m for m in sup if m is not None]
+        assert len(exported_mols) == 2
 
-        # Non-string YAML keys must be rejected with exit 2
-        non_str_yaml = tmp_path / "nonstr.yaml"
-        non_str_yaml.write_text("123: bad_key\n", encoding="utf-8")
-        res_nonstr = runner.invoke(app, ["config", "validate", str(non_str_yaml)])
-        assert res_nonstr.exit_code == 2
-
-
-# ---------------------------------------------------------------------------
-# 3. models list / info / test
-# ---------------------------------------------------------------------------
-
-
-class TestCliModels:
-    """Tests for `auto3d models list`, `models info`, and `models test`."""
-
-    def test_models_list_reflects_registry_dynamically(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        isolated = pot_registry.PotentialRegistry(load_builtins=True, load_plugins=False)
-        isolated.register(
-            BackendSpec(
-                name="plugindemo",
-                loader=lambda _name, _dev, *, compile_model=False: None,
-                capabilities=Capabilities(supports_charge=True, supports_spin=True),
-                display=BackendDisplay(
-                    title="Plugin Demo",
-                    description="Dynamically registered test plugin.",
-                    networks_per_step="1",
-                ),
-            )
+        r_exp_csv = runner.invoke(
+            app,
+            ["inspect", str(sdf), "--basis", "electronic", "--export", str(exp_csv)],
         )
-        monkeypatch.setattr(pot_registry, "_DEFAULT_REGISTRY", isolated)
+        assert r_exp_csv.exit_code == 0, r_exp_csv.stderr
+        assert exp_csv.is_file()
+        with exp_csv.open(encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 3
 
-        res = runner.invoke(app, ["models", "list", "--json"])
-        assert res.exit_code == 0
-        payload = json.loads(res.stdout)
-        names = {row["name"] for row in payload["models"]}
-        assert {"aimnet2", "aimnet2-nse", "ANI2x", "ANI2xt", "plugindemo"} <= names
-
-        res_human = runner.invoke(app, ["models", "list"])
-        assert res_human.exit_code == 0
-        assert "plugindemo" in res_human.stdout
-
-    def test_models_info_aimnet2_nse_reports_spin_support(self) -> None:
-        res_json = runner.invoke(app, ["models", "info", "aimnet2-nse", "--json"])
-        assert res_json.exit_code == 0
-        model_info = json.loads(res_json.stdout)["model"]
-        assert model_info["name"].startswith("aimnet2-nse")
-        assert model_info["supports_spin"] is True
-        assert model_info["supports_charge"] is True
-        assert model_info["has_analytic_hessian"] is True
-
-        res_human = runner.invoke(app, ["models", "info", "aimnet2-nse"])
-        assert res_human.exit_code == 0
-        assert "Spin: yes" in res_human.stdout
-
-    def test_models_test_missing_custom_file_and_offline_cache_miss(
+    def test_tui_and_inspect_interactive_missing_textual_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        res_missing = runner.invoke(app, ["models", "test", "./missing.pt", "--json"])
-        assert res_missing.exit_code == 2
-        assert json.loads(res_missing.stdout)["exit_code"] == 2
+        sdf = _build_inspect_sdf(tmp_path / "tui_fallback.sdf")
+        real_find_spec = importlib.util.find_spec
 
-        pytest.importorskip("aimnet")
-        empty_cache = tmp_path / "empty_aimnet_cache"
-        empty_cache.mkdir()
-        monkeypatch.setenv("AIMNET_CACHE_DIR", str(empty_cache))
+        def _fake_find_spec(name: str, package: str | None = None) -> Any:
+            if name == "textual":
+                return None
+            return real_find_spec(name, package)
 
-        res_offline = runner.invoke(app, ["models", "test", "aimnet2", "--offline", "--json"])
-        assert res_offline.exit_code == 5
-        err_payload = json.loads(res_offline.stdout)
-        assert err_payload["success"] is False
-        assert err_payload["error_type"] == "ModelLoadError"
-        assert err_payload["exit_code"] == 5
+        monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
 
+        r_tui = runner.invoke(app, ["tui"])
+        assert r_tui.exit_code == EXIT_DEPENDENCY
+        assert "Auto3D[tui]" in r_tui.stderr
 
-# ---------------------------------------------------------------------------
-# 4. run / energy / optimize / thermo / tautomers + exit codes + JSON + progress
-# ---------------------------------------------------------------------------
+        r_insp_i = runner.invoke(app, ["inspect", str(sdf), "-i"])
+        assert r_insp_i.exit_code == EXIT_DEPENDENCY
+        assert "Auto3D[tui]" in r_insp_i.stderr
 
-
-class TestCliWorkflowCommands:
-    """Mocked API CLI tests covering exit codes, JSON isolation, TTY gating, and escaping."""
-
-    def test_run_success_partial_and_all_error_exit_codes(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        smi = tmp_path / "mols.smi"
-        smi.write_text("CCO eth\n", encoding="utf-8")
-        out_sdf = tmp_path / "out.sdf"
-
-        # Exit 0
-        monkeypatch.setattr(
-            conformers_api,
-            "generate_conformers",
-            lambda *_a, **_kw: ConformerResult(
-                output_path=out_sdf,
-                molecules=None,
-                n_molecules=1,
-                n_conformers=2,
-                failures=(),
-                elapsed_seconds=0.5,
-                job_dir=tmp_path / "job",
-            ),
-        )
-        res0 = runner.invoke(app, ["run", str(smi), "--k", "1", "--json"])
-        assert res0.exit_code == 0
-        assert json.loads(res0.stdout)["success"] is True
-
-        # Exit 6 (partial failure)
-        monkeypatch.setattr(
-            conformers_api,
-            "generate_conformers",
-            lambda *_a, **_kw: ConformerResult(
-                output_path=out_sdf,
-                molecules=None,
-                n_molecules=1,
-                n_conformers=1,
-                failures=(FailedRecord(id="bad_mol", reason="no_conformers_produced"),),
-                elapsed_seconds=0.5,
-                job_dir=tmp_path / "job",
-            ),
-        )
-        res6 = runner.invoke(app, ["run", str(smi), "--k", "1", "--json"])
-        assert res6.exit_code == 6
-        assert json.loads(res6.stdout)["success"] is False
-
-        # Exit codes 2, 3, 4, 5, 7
-        error_cases: list[tuple[Exception, int]] = [
-            (ConfigurationError("bad config"), 2),
-            (InputValidationError("bad input"), 2),
-            (FileFormatError("bad format"), 2),
-            (OutputExistsError(out_sdf), 2),
-            (DependencyError("missing aimnet", package="aimnet"), 3),
-            (GPUError("no cuda", reason="gpu_unavailable"), 4),
-            (ModelLoadError("cache miss", model_name="aimnet2"), 5),
-            (OptimizationError("no converged structures"), 7),
-        ]
-        for exc, expected_code in error_cases:
-
-            def _raise(*_a: Any, _exc: Exception = exc, **_kw: Any) -> Any:
-                raise _exc
-
-            monkeypatch.setattr(conformers_api, "generate_conformers", _raise)
-            res = runner.invoke(app, ["run", str(smi), "--k", "1", "--json"])
-            assert res.exit_code == expected_code, f"Wrong exit code for {type(exc).__name__}"
-            payload = json.loads(res.stdout)
-            assert payload["success"] is False
-            assert payload["exit_code"] == expected_code
-
-        # Exit 130 (KeyboardInterrupt) with JSON Ctrl-C payload
-        def _interrupt(*_a: Any, **_kw: Any) -> Any:
-            raise KeyboardInterrupt
-
-        monkeypatch.setattr(conformers_api, "generate_conformers", _interrupt)
-        res130 = runner.invoke(app, ["run", str(smi), "--k", "1", "--json"])
-        assert res130.exit_code == 130
-        ctrlc_payload = json.loads(res130.stdout)
-        assert ctrlc_payload["success"] is False
-        assert ctrlc_payload["interrupted"] is True
-        assert ctrlc_payload["exit_code"] == 130
-
-    def test_property_commands_energy_optimize_thermo_grimme_and_tautomers(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        sdf = tmp_path / "in.sdf"
-        write_sdf_atomic(sdf, [_make_3d_mol("CCO", "eth")])
-        smi = tmp_path / "taut.smi"
-        smi.write_text("O=c1cccc[nH]1 pyr\n", encoding="utf-8")
-
-        # energy
-        monkeypatch.setattr(
-            energy_api,
-            "compute_energy",
-            lambda *_a, **_kw: EnergyResult(
-                output_path=tmp_path / "in_aimnet2_E.sdf",
-                molecules=(),
-                energies_hartree=(-154.9,),
-                skipped=(),
-                elapsed_seconds=0.1,
-            ),
-        )
-        r_energy = runner.invoke(app, ["energy", str(sdf), "--json"])
-        assert r_energy.exit_code == 0
-        assert json.loads(r_energy.stdout)["command"] == "energy"
-
-        # optimize
-        monkeypatch.setattr(
-            optimize_api,
-            "optimize_geometry",
-            lambda *_a, **_kw: OptimizeResult(
-                output_path=tmp_path / "in_aimnet2_opt.sdf",
-                molecules=(),
-                n_converged=1,
-                n_failed=0,
-                skipped=(),
-                elapsed_seconds=0.2,
-            ),
-        )
-        r_opt = runner.invoke(app, ["optimize", str(sdf), "--json"])
-        assert r_opt.exit_code == 0
-        assert json.loads(r_opt.stdout)["command"] == "optimize"
-
-        # thermo --thermo-model grimme
-        seen_thermo_kwargs: dict[str, Any] = {}
-
-        def _fake_thermo(*_a: Any, **kwargs: Any) -> ThermoResult:
-            seen_thermo_kwargs.update(kwargs)
-            return ThermoResult(
-                output_path=tmp_path / "in_aimnet2_G.sdf",
-                molecules=(),
-                n_succeeded=1,
-                n_failed=0,
-                skipped=(),
-                elapsed_seconds=0.3,
-            )
-
-        monkeypatch.setattr(thermo_api, "compute_thermo", _fake_thermo)
-        r_thermo = runner.invoke(app, ["thermo", str(sdf), "--thermo-model", "grimme", "--json"])
-        assert r_thermo.exit_code == 0
-        assert seen_thermo_kwargs["thermo_model"] == "grimme"
-        assert json.loads(r_thermo.stdout)["command"] == "thermo"
-
-        # tautomers (exit 0 and exit 6 on partial failure)
-        monkeypatch.setattr(
-            tautomers_api,
-            "generate_tautomers",
-            lambda *_a, **_kw: TautomerResult(
-                output_path=tmp_path / "taut_out.sdf",
-                molecules=(),
-                n_molecules=1,
-                n_tautomers=2,
-                failures=(),
-                elapsed_seconds=0.4,
-            ),
-        )
-        r_taut_ok = runner.invoke(app, ["tautomers", str(smi), "--k", "2", "--json"])
-        assert r_taut_ok.exit_code == 0
-        assert json.loads(r_taut_ok.stdout)["command"] == "tautomers"
-
-        monkeypatch.setattr(
-            tautomers_api,
-            "generate_tautomers",
-            lambda *_a, **_kw: TautomerResult(
-                output_path=tmp_path / "taut_out.sdf",
-                molecules=(),
-                n_molecules=0,
-                n_tautomers=0,
-                failures=(FailedRecord(id="pyr", reason="no_valid_tautomers"),),
-                elapsed_seconds=0.4,
-            ),
-        )
-        r_taut_partial = runner.invoke(app, ["tautomers", str(smi), "--k", "2", "--json"])
-        assert r_taut_partial.exit_code == 6
-
-    def test_json_stdout_isolated_against_foreign_stdout_chatter(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        smi = tmp_path / "chatter.smi"
-        smi.write_text("CCO eth\n", encoding="utf-8")
-
-        def _noisy_generate(*_a: Any, **_kw: Any) -> ConformerResult:
-            print("Warp 1.6.0 initialized — FOREIGN STDOUT BANNER")
-            return ConformerResult(
-                output_path=tmp_path / "out.sdf",
-                molecules=None,
-                n_molecules=1,
-                n_conformers=1,
-                failures=(),
-                elapsed_seconds=0.1,
-            )
-
-        monkeypatch.setattr(conformers_api, "generate_conformers", _noisy_generate)
-        res = runner.invoke(app, ["run", str(smi), "--k", "1", "--json"])
-        assert res.exit_code == 0
-        parsed = json.loads(res.stdout)
-        assert parsed["success"] is True
-        assert "FOREIGN STDOUT BANNER" not in res.stdout
-        assert "FOREIGN STDOUT BANNER" in res.stderr
-
-    def test_non_tty_progress_gating_and_optimization_display_chunk_eviction(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        smi = tmp_path / "prog.smi"
-        smi.write_text("CCO eth\n", encoding="utf-8")
-        observed_progress_args: list[Any] = []
-
-        def _capture_progress(*_a: Any, **kwargs: Any) -> ConformerResult:
-            observed_progress_args.append(kwargs.get("progress"))
-            return ConformerResult(
-                output_path=tmp_path / "out.sdf",
-                molecules=None,
-                n_molecules=1,
-                n_conformers=1,
-                failures=(),
-                elapsed_seconds=0.1,
-            )
-
-        monkeypatch.setattr(conformers_api, "generate_conformers", _capture_progress)
-
-        # Under CliRunner, error_console.is_terminal is False -> progress callback MUST be None
-        assert run_cmd_mod.error_console.is_terminal is False
-        res = runner.invoke(app, ["run", str(smi), "--k", "1"])
-        assert res.exit_code == 0
-        assert observed_progress_args == [None]
-
-        # OptimizationDisplay chunk eviction: finished chunk's high step must not pin new chunk
-        display = OptimizationDisplay()
-        display.update(ProgressEvent(job=1, step=250, total=10, converged=10, dropped=0, active=0))
-        assert display.step == 250
-        assert display.active == 0
-
-        display.update(ProgressEvent(job=2, step=4, total=8, converged=2, dropped=0, active=6))
-        assert display.step == 4
-        assert display.total == 8
-        assert display.active == 6
-        assert display.converged == 2
-        assert display.as_stats() == {
-            "total": 8,
-            "converged": 2,
-            "active": 6,
-            "dropped": 0,
-            "step": 4,
-        }
-        panel = display.make_panel()
-        assert panel.title is not None
-
-    def test_rich_markup_escaping_on_bracketed_paths(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        bracket_dir = tmp_path / "[bar]"
-        bracket_dir.mkdir()
-        smi = bracket_dir / "mols.smi"
-        smi.write_text("CCO eth\n", encoding="utf-8")
-        rel_smi = Path("[bar]") / "mols.smi"
-        rel_out = Path("[bar]") / "out.sdf"
-        monkeypatch.chdir(tmp_path)
-
-        monkeypatch.setattr(
-            conformers_api,
-            "generate_conformers",
-            lambda *_a, **_kw: ConformerResult(
-                output_path=rel_out,
-                molecules=None,
-                n_molecules=1,
-                n_conformers=1,
-                failures=(),
-                elapsed_seconds=0.2,
-                job_dir=Path("[bar]") / "mols_job",
-            ),
-        )
-        res_ok = runner.invoke(app, ["run", str(rel_smi), "--k", "1"])
-        assert res_ok.exit_code == 0
-        assert "[bar]/mols.smi" in res_ok.stdout
-        assert "[bar]/out.sdf" in res_ok.stdout
-
-        def _fail_with_brackets(*_a: Any, **_kw: Any) -> Any:
-            raise ConfigurationError(f"Failed reading {rel_smi} with [/red] tag")
-
-        monkeypatch.setattr(conformers_api, "generate_conformers", _fail_with_brackets)
-        res_err = runner.invoke(app, ["run", str(rel_smi), "--k", "1"])
-        assert res_err.exit_code == 2
-        assert "[bar]/mols.smi" in res_err.stderr
-        assert "[/red]" in res_err.stderr
+        r_insp_json = runner.invoke(app, ["inspect", str(sdf), "-i", "--json"])
+        assert r_insp_json.exit_code == EXIT_DEPENDENCY
+        payload = json.loads(r_insp_json.stdout)
+        assert payload["exit_code"] == EXIT_DEPENDENCY
+        assert "Auto3D[tui]" in (payload["hint"] or "")
 
 
 # ---------------------------------------------------------------------------
-# 5. Docs & notebook hygiene
+# 5. Documentation & example hygiene guardrails
 # ---------------------------------------------------------------------------
 
 
 class TestDocsAndNotebookHygiene:
-    """Guardrails for example notebooks, Sphinx RST docs, and API reference completeness."""
+    """Guardrails for the 12 example notebooks, Sphinx docs, and API reference completeness."""
 
-    def test_all_example_notebooks_compile_and_auto3d_imports_resolve(self) -> None:
-        notebooks = sorted(EXAMPLES_DIR.glob("*.ipynb"))
-        assert notebooks, f"No example notebooks found under {EXAMPLES_DIR}"
+    def test_exact_12_notebooks_valid_json_empty_outputs_zero_pandas_zero_legacy(self) -> None:
+        found = {p.name for p in EXAMPLES_DIR.glob("*.ipynb")}
+        assert found == EXPECTED_NOTEBOOKS, (
+            f"Expected exact 12 notebooks.\n"
+            f"Missing: {sorted(EXPECTED_NOTEBOOKS - found)}\n"
+            f"Unexpected: {sorted(found - EXPECTED_NOTEBOOKS)}"
+        )
 
         syntax_errors: list[str] = []
         import_errors: list[str] = []
+        non_empty_outputs: list[str] = []
+        pandas_violations: list[str] = []
+        legacy_violations: list[str] = []
+        missing_remove_hs: list[str] = []
 
-        for nb_path in notebooks:
+        for nb_name in sorted(EXPECTED_NOTEBOOKS):
+            nb_path = EXAMPLES_DIR / nb_name
             nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            assert nb.get("nbformat") == 4, f"{nb_name}: expected nbformat == 4"
+
             for idx, cell in enumerate(nb.get("cells", [])):
+                src = "".join(cell.get("source", []))
+                label = f"{nb_name}:cell[{idx}]"
+
+                for tok in LEGACY_3X_TOKENS:
+                    if tok in src:
+                        legacy_violations.append(f"{label}: legacy token {tok!r}")
+
                 if cell.get("cell_type") != "code":
                     continue
-                src = "".join(cell.get("source", []))
+
+                if cell.get("outputs"):
+                    non_empty_outputs.append(label)
+
+                for match in re.finditer(r"SDMolSupplier\(", src):
+                    call_args = _extract_parenthesized_call(src, match.end() - 1)
+                    if not re.search(r"removeHs\s*=\s*False", call_args):
+                        missing_remove_hs.append(f"{label}: SDMolSupplier{call_args}")
+
                 if not src.strip():
                     continue
-                label = f"{nb_path.name}:cell[{idx}]"
                 try:
                     compile(src, label, "exec")
                     tree = ast.parse(src, filename=label)
@@ -670,12 +1171,16 @@ class TestDocsAndNotebookHygiene:
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):
                         for alias in node.names:
+                            if alias.name == "pandas" or alias.name.startswith("pandas."):
+                                pandas_violations.append(f"{label}: import {alias.name}")
                             if alias.name == "Auto3D" or alias.name.startswith("Auto3D."):
                                 try:
                                     importlib.import_module(alias.name)
                                 except Exception as exc:
                                     import_errors.append(f"{label}: import {alias.name} -> {exc}")
                     elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                        if node.module == "pandas" or node.module.startswith("pandas."):
+                            pandas_violations.append(f"{label}: from {node.module} import ...")
                         if node.module == "Auto3D" or node.module.startswith("Auto3D."):
                             try:
                                 mod = importlib.import_module(node.module)
@@ -688,7 +1193,6 @@ class TestDocsAndNotebookHygiene:
                                 try:
                                     getattr(mod, alias.name)
                                 except AttributeError:
-                                    # Could be a submodule import (`from Auto3D.api import conformers`)
                                     try:
                                         importlib.import_module(f"{node.module}.{alias.name}")
                                     except Exception as exc:
@@ -697,94 +1201,127 @@ class TestDocsAndNotebookHygiene:
                                         )
 
         assert not syntax_errors, "Notebook SyntaxErrors:\n" + "\n".join(syntax_errors)
-        assert not import_errors, "Unresolved Auto3D imports in notebooks:\n" + "\n".join(
-            import_errors
+        assert not import_errors, "Unresolved Auto3D imports:\n" + "\n".join(import_errors)
+        assert not non_empty_outputs, "Notebooks have non-empty outputs:\n" + "\n".join(
+            non_empty_outputs
+        )
+        assert not pandas_violations, "Notebooks must not import pandas:\n" + "\n".join(
+            pandas_violations
+        )
+        assert not legacy_violations, "Legacy 3.x tokens in notebooks:\n" + "\n".join(
+            legacy_violations
+        )
+        assert not missing_remove_hs, "SDMolSupplier without removeHs=False:\n" + "\n".join(
+            missing_remove_hs
         )
 
-    def test_every_sdmolsupplier_in_docs_passes_removehs_false(self) -> None:
-        rst_files = sorted(DOCS_SOURCE.rglob("*.rst"))
-        assert rst_files, f"No .rst files found under {DOCS_SOURCE}"
+    def test_docs_and_repo_files_have_zero_legacy_3x_apis_and_safe_sdmolsupplier(self) -> None:
+        targets: list[Path] = [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "CONTRIBUTING.md",
+            REPO_ROOT / "SECURITY.md",
+            EXAMPLES_DIR / "README.md",
+            EXAMPLES_DIR / "userNNP.py",
+        ]
+        for doc_file in sorted(DOCS_SOURCE.rglob("*")):
+            if not doc_file.is_file():
+                continue
+            if "generated" in doc_file.parts:
+                continue
+            if doc_file.suffix.lower() in {".rst", ".md", ".py", ".txt"}:
+                targets.append(doc_file)
 
+        legacy_hits: list[str] = []
+        stale_hits: list[str] = []
         missing_remove_hs: list[str] = []
-        pattern = re.compile(r"SDMolSupplier\(")
-        for rst in rst_files:
-            text = rst.read_text(encoding="utf-8")
-            for match in pattern.finditer(text):
-                call_args = _extract_parenthesized_call(text, match.end() - 1)
-                if not re.search(r"removeHs\s*=\s*False", call_args):
-                    line_no = text.count("\n", 0, match.start()) + 1
-                    missing_remove_hs.append(
-                        f"{rst.relative_to(REPO_ROOT)}:{line_no}: SDMolSupplier{call_args}"
-                    )
-
-        assert not missing_remove_hs, (
-            "SDMolSupplier calls in docs/source must pass removeHs=False:\n"
-            + "\n".join(missing_remove_hs)
-        )
-
-    def test_no_stale_cuda118_or_unmeasured_speedup_claims_in_docs(self) -> None:
-        forbidden_patterns = (
+        stale_patterns = (
             re.compile(r"cu118", re.IGNORECASE),
             re.compile(r"cuda/11\.8", re.IGNORECASE),
             re.compile(r"~1\.5x\s+faster", re.IGNORECASE),
         )
-        violations: list[str] = []
 
-        for doc_file in sorted(DOCS_SOURCE.rglob("*")):
-            if not doc_file.is_file():
-                continue
-            if doc_file.suffix.lower() not in {".rst", ".md", ".py", ".txt"}:
-                continue
-            text = doc_file.read_text(encoding="utf-8", errors="replace")
+        for path in targets:
+            assert path.is_file(), f"Expected documentation file missing: {path}"
+            text = path.read_text(encoding="utf-8", errors="replace")
+            rel = path.relative_to(REPO_ROOT)
+
             for line_no, line in enumerate(text.splitlines(), start=1):
-                for pat in forbidden_patterns:
+                for tok in LEGACY_3X_TOKENS:
+                    if tok in line:
+                        legacy_hits.append(f"{rel}:{line_no} [{tok}]: {line.strip()}")
+                for pat in stale_patterns:
                     if pat.search(line):
-                        violations.append(
-                            f"{doc_file.relative_to(REPO_ROOT)}:{line_no}: {line.strip()}"
-                        )
+                        stale_hits.append(f"{rel}:{line_no}: {line.strip()}")
 
-        assert not violations, (
-            "Stale CUDA 11.8 or unmeasured speedup claims in docs/source:\n" + "\n".join(violations)
+            if path != REPO_ROOT / "CONTRIBUTING.md":
+                for match in re.finditer(r"SDMolSupplier\(", text):
+                    call_args = _extract_parenthesized_call(text, match.end() - 1)
+                    if not re.search(r"removeHs\s*=\s*False", call_args):
+                        line_no = text.count("\n", 0, match.start()) + 1
+                        missing_remove_hs.append(f"{rel}:{line_no}: SDMolSupplier{call_args}")
+
+        assert not legacy_hits, "Legacy 3.x API references found:\n" + "\n".join(legacy_hits)
+        assert not stale_hits, "Stale CUDA 11.8 / unmeasured claims found:\n" + "\n".join(
+            stale_hits
+        )
+        assert not missing_remove_hs, "SDMolSupplier without removeHs=False:\n" + "\n".join(
+            missing_remove_hs
         )
 
-    def test_api_rst_documents_every_public_export_and_resolves(self) -> None:
-        api_rst = DOCS_SOURCE / "api.rst"
+    def test_api_rst_references_every_public_export_in_auto3d_and_plugins(self) -> None:
+        api_rst = DOCS_SOURCE / "reference" / "api.rst"
         assert api_rst.is_file()
         text = api_rst.read_text(encoding="utf-8")
 
-        documented_paths: list[str] = []
+        cur_mod: str | None = None
         in_autosummary = False
+        by_module: dict[str, set[str]] = {}
+
         for line in text.splitlines():
             stripped = line.strip()
+            if stripped.startswith(".. currentmodule::"):
+                cur_mod = stripped.split("::", 1)[1].strip()
+                in_autosummary = False
+                continue
             if stripped.startswith(".. autosummary::"):
                 in_autosummary = True
                 continue
+            py_dir = re.match(r"^\.\.\s+py:(?:data|function|class|attribute)::\s+(\w+)", stripped)
+            if py_dir and cur_mod is not None:
+                by_module.setdefault(cur_mod, set()).add(py_dir.group(1))
+                in_autosummary = False
+                continue
             if in_autosummary:
-                if not stripped:
+                if not stripped or stripped.startswith(":"):
                     continue
-                if stripped.startswith(":"):
-                    continue
-                if line.startswith((" ", "\t")) and stripped.startswith("Auto3D."):
-                    documented_paths.append(stripped)
+                if line.startswith((" ", "\t")) and cur_mod is not None:
+                    by_module.setdefault(cur_mod, set()).add(stripped.rsplit(".", 1)[-1])
                 else:
                     in_autosummary = False
 
-        assert documented_paths, "No autosummary entries parsed from docs/source/api.rst"
+        assert "Auto3D" in by_module
+        assert "Auto3D.plugins" in by_module
+        assert "__version__" in text
 
-        documented_names = {path.rsplit(".", 1)[-1] for path in documented_paths}
-        expected_exports = {name for name in Auto3D.__all__ if name != "__version__"}
-        missing = sorted(expected_exports - documented_names)
-        assert not missing, f"Names in Auto3D.__all__ missing from docs/source/api.rst: {missing}"
+        expected_top = set(Auto3D.__all__) - {"__version__"}
+        missing_top = sorted(expected_top - by_module["Auto3D"])
+        assert not missing_top, f"Auto3D.__all__ symbols missing from api.rst: {missing_top}"
 
+        expected_plugins = set(auto3d_plugins.__all__)
+        missing_plugins = sorted(expected_plugins - by_module["Auto3D.plugins"])
+        assert not missing_plugins, (
+            f"Auto3D.plugins.__all__ symbols missing from api.rst: {missing_plugins}"
+        )
+
+        # Verify every documented symbol resolves cleanly
         unresolved: list[str] = []
-        for dotted in documented_paths:
-            mod_name, attr_name = dotted.rsplit(".", 1)
+        for mod_name, names in by_module.items():
             try:
                 mod = importlib.import_module(mod_name)
-                getattr(mod, attr_name)
             except Exception as exc:
-                unresolved.append(f"{dotted} -> {exc}")
-
-        assert not unresolved, "Unresolved symbols in docs/source/api.rst:\n" + "\n".join(
-            unresolved
-        )
+                unresolved.append(f"{mod_name} -> {exc}")
+                continue
+            for attr_name in sorted(names):
+                if not hasattr(mod, attr_name):
+                    unresolved.append(f"{mod_name}.{attr_name}")
+        assert not unresolved, "Unresolved symbols in reference/api.rst:\n" + "\n".join(unresolved)

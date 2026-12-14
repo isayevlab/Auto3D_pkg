@@ -1,5 +1,7 @@
 """Shared test doubles, custom PyTorch modules, and RDKit molecule/file builders."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,13 @@ from rdkit.Chem import rdDistGeom
 from rdkit.Geometry import Point3D
 
 from Auto3D.engines.potentials.batch import MolecularBatch
-from Auto3D.engines.potentials.spec import BackendDisplay, BackendSpec, Capabilities
+from Auto3D.engines.potentials.spec import (
+    CacheStatus,
+    Capabilities,
+    DependencySpec,
+    PotentialDisplay,
+    PotentialSpec,
+)
 
 # ---------------------------------------------------------------------------
 # Custom PyTorch modules (top-level so torch.save and torch.jit.script work)
@@ -139,19 +147,23 @@ def make_dummy_spec(
     has_analytic_hessian: bool = False,
     coord_pad: float = 0.0,
     species_pad: int = -1,
-) -> BackendSpec:
-    """Construct a :class:`BackendSpec` for :class:`DummyPotential`."""
+    aliases: tuple[str, ...] = (),
+    dependency: DependencySpec | None = None,
+    preflight: Callable[[str, bool], None] | None = None,
+    cache_checker: Callable[[str], CacheStatus] | None = None,
+) -> PotentialSpec:
+    """Construct a :class:`PotentialSpec` for :class:`DummyPotential`."""
 
     def _loader(
         name: str,
         device: torch.device,
         *,
         compile_model: bool = False,
-    ) -> "DummyPotential":
+    ) -> DummyPotential:
         del compile_model
         return DummyPotential(device=device, name=name)
 
-    return BackendSpec(
+    return PotentialSpec(
         name=name,
         loader=_loader,
         capabilities=Capabilities(
@@ -164,11 +176,15 @@ def make_dummy_spec(
             coord_pad=coord_pad,
             species_pad=species_pad,
         ),
-        display=BackendDisplay(
+        display=PotentialDisplay(
             title=name,
             description="Deterministic harmonic test double potential.",
             networks_per_step="1",
         ),
+        aliases=aliases,
+        dependency=dependency,
+        preflight=preflight,
+        cache_checker=cache_checker,
     )
 
 
@@ -202,7 +218,7 @@ class DummyPotential:
             Callable[[MolecularBatch], tuple[torch.Tensor, torch.Tensor]] | None
         ) = None,
         energy_hook: Callable[[MolecularBatch], torch.Tensor] | None = None,
-        spec: BackendSpec | None = None,
+        spec: PotentialSpec | None = None,
     ) -> None:
         self._device = torch.device(device)
         self._dtype = dtype
@@ -228,7 +244,7 @@ class DummyPotential:
         self.hessian_calls: int = 0
 
     @property
-    def spec(self) -> BackendSpec:
+    def spec(self) -> PotentialSpec:
         return self._spec
 
     @property
@@ -385,5 +401,4 @@ def write_smi(path: Path, rows: Sequence[tuple[str, str] | str]) -> Path:
         else:
             lines.append(f"{row[0]} {row[1]}\n")
     path.write_text("".join(lines), encoding="utf-8")
-    return path
     return path
