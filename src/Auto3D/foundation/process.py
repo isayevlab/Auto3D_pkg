@@ -1,7 +1,8 @@
 """Stdlib-only process lifecycle primitives and queue protocol.
 
-Kept free of any Auto3D imports so ``SyncManager`` server processes unpickling
-:func:`exit_when_parent_dies` never drag in heavier package modules.
+Imports only pure-stdlib :mod:`Auto3D.foundation.constants` so ``SyncManager``
+server processes unpickling :func:`exit_when_parent_dies` never drag in heavier
+package modules.
 """
 
 from __future__ import annotations
@@ -18,9 +19,10 @@ from collections.abc import Iterator
 from multiprocessing.process import BaseProcess
 from typing import Protocol, TypeVar
 
+from Auto3D.foundation.constants import EXIT_TERMINATED
+
 T = TypeVar("T")
 
-_EXIT_TERMINATED = 143
 _PR_SET_PDEATHSIG = 1
 
 _logger = logging.getLogger("Auto3D.foundation.process")
@@ -76,7 +78,7 @@ def exit_when_parent_dies() -> None:
 
     def _watch() -> None:
         parent.join()
-        os._exit(_EXIT_TERMINATED)
+        os._exit(EXIT_TERMINATED)
 
     threading.Thread(target=_watch, name="auto3d-parent-watchdog", daemon=True).start()
 
@@ -98,7 +100,7 @@ def terminate_process(
 
 
 def _raise_on_sigterm(_signum: int, _frame: object) -> None:
-    sys.exit(_EXIT_TERMINATED)
+    sys.exit(EXIT_TERMINATED)
 
 
 @contextlib.contextmanager

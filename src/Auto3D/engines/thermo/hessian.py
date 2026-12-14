@@ -23,13 +23,14 @@ def load_hessian_potential(
     engine: str,
     device: torch.device | str,
     *,
+    offline: bool = False,
     use_cache: bool = True,
 ) -> Potential:
     """Load a potential configured for accurate Hessian evaluation on ``device``.
 
-    Uses backend capabilities rather than name checks: requests float64 weights
-    whenever the backend supports fp64 and does not provide a native analytic
-    Hessian, with ``compile_model=False``.
+    Uses :class:`PotentialSpec` capabilities rather than name checks: requests
+    float64 weights whenever the potential supports fp64 and does not provide
+    a native analytic Hessian, with ``compile_model=False``.
     """
     resolved = resolve_potential(engine)
     caps = resolved.spec.capabilities
@@ -37,6 +38,7 @@ def load_hessian_potential(
     return create_potential(
         engine,
         device=device,
+        offline=offline,
         compile_model=False,
         use_cache=use_cache,
         double=use_double,

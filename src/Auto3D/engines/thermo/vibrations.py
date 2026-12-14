@@ -19,6 +19,7 @@ from Auto3D.foundation.constants import (
     AMU_KG,
     ANGSTROM_M,
     BOLTZMANN_K,
+    DEFAULT_IMAG_CUTOFF_CM,
     ELECTRON_CHARGE_C,
     PLANCK_H,
     SPEED_OF_LIGHT_CM,
@@ -30,7 +31,7 @@ from Auto3D.foundation.logging import get_logger
 logger = get_logger(__name__)
 
 # Vibrational classification and projection thresholds.
-IMAGINARY_MODE_CUTOFF_CM: Final[float] = 50.0
+IMAGINARY_MODE_CUTOFF_CM: Final[float] = DEFAULT_IMAG_CUTOFF_CM
 LINEAR_AXIS_ROTATION_GATE: Final[float] = 1e-8
 PROJECTION_RESIDUAL_FRACTION: Final[float] = 0.05
 LINEARITY_MARGINAL_RATIO: Final[float] = 0.5
@@ -60,6 +61,7 @@ __all__ = [
     "BENT_QUASILINEAR",
     "BENT_RECLASSIFIED",
     "CLASSICAL_ROTOR_FLOOR_AMU_A2_K",
+    "DEFAULT_IMAG_CUTOFF_CM",
     "IMAGINARY_MODE_CUTOFF_CM",
     "LINEARITY_MARGINAL_RATIO",
     "LINEARITY_MAX_PERP_ANGSTROM",
@@ -341,7 +343,7 @@ def project_hessian(
 def analyze_spectrum(
     projection: Projection,
     *,
-    imag_cutoff_cm: float = IMAGINARY_MODE_CUTOFF_CM,
+    imag_cutoff_cm: float = DEFAULT_IMAG_CUTOFF_CM,
 ) -> VibrationSpectrum:
     """Classify untouched projected modes, invert soft imaginary artifacts, and drop saddles.
 

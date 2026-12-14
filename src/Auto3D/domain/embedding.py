@@ -15,15 +15,20 @@ from rdkit import Chem
 from rdkit.Chem import rdDistGeom, rdMolDescriptors
 
 from Auto3D.domain.geometry import relieve_clash
-from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
+from Auto3D.foundation.constants import (
+    DEFAULT_EMBED_TIMEOUT_S,
+    DEFAULT_RANDOM_SEED,
+    DEFAULT_RMSD_TOL,
+)
+from Auto3D.foundation.events import EventSink, ItemProgressEvent, StageId
 from Auto3D.foundation.logging import get_logger
 from Auto3D.foundation.process import exit_when_parent_dies
 from Auto3D.io.records import has_dummy_atoms
 
 logger = get_logger(__name__)
 
-CONFORMER_RANDOM_SEED: Final[int] = 42
-EMBED_TIMEOUT_S: Final[int] = 60
+CONFORMER_RANDOM_SEED: Final[int] = DEFAULT_RANDOM_SEED
+EMBED_TIMEOUT_S: Final[int] = DEFAULT_EMBED_TIMEOUT_S
 EMBED_BATCH_SIZE: Final[int] = 100
 MAX_CONFORMERS_CAP: Final[int] = 1000
 PARALLEL_EMBED_MAX_WORKERS: Final[int] = 32
@@ -92,12 +97,42 @@ def _mol_from_binary(mol_bytes: bytes) -> Chem.Mol:
     return Chem.Mol(cast(str, mol_bytes))
 
 
+def _emit_item_progress(
+    on_event: EventSink | None,
+    *,
+    completed: int,
+    total: int,
+    succeeded: int,
+    failed: int,
+    skipped: int,
+    current_id: str,
+    detail: str = "",
+) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(
+            ItemProgressEvent(
+                stage=StageId.ISOMERS,
+                completed=completed,
+                total=total,
+                succeeded=succeeded,
+                failed=failed,
+                skipped=skipped,
+                current_id=current_id,
+                detail=detail,
+            )
+        )
+    except Exception:
+        logger.debug("Embedding event sink raised; ignoring.", exc_info=True)
+
+
 def embed_params(
     *,
     n_threads: int,
     prune_rms_thresh: float,
-    timeout_s: int = EMBED_TIMEOUT_S,
-    random_seed: int = CONFORMER_RANDOM_SEED,
+    timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
+    random_seed: int = DEFAULT_RANDOM_SEED,
     clear_confs: bool = True,
     use_random_coords: bool = False,
 ) -> rdDistGeom.EmbedParameters:
@@ -132,6 +167,7 @@ def _embed_attempt(
     timeout_s: int,
     started: float,
     use_random_coords: bool,
+    random_seed: int = DEFAULT_RANDOM_SEED,
 ) -> None:
     """Run one ETKDG attempt in deterministic chunks within a shared ``timeout_s`` budget."""
     remaining_confs = n_conformers
@@ -153,11 +189,12 @@ def _embed_attempt(
                 break
             batch_timeout = min(timeout_s, math.ceil(remaining_s))
 
+        batch_seed = random_seed + batch_idx if random_seed >= 0 else random_seed
         params = embed_params(
             n_threads=n_threads,
             prune_rms_thresh=prune_rms_thresh,
             timeout_s=batch_timeout,
-            random_seed=CONFORMER_RANDOM_SEED + batch_idx,
+            random_seed=batch_seed,
             clear_confs=batch_idx == 0,
             use_random_coords=use_random_coords,
         )
@@ -187,7 +224,8 @@ def embed_with_retry(
     n_conformers: int,
     n_threads: int,
     prune_rms_thresh: float,
-    timeout_s: int = EMBED_TIMEOUT_S,
+    timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
+    random_seed: int = DEFAULT_RANDOM_SEED,
 ) -> int:
     """Embed up to ``n_conformers`` conformers, retrying once with random coordinates on failure.
 
@@ -203,6 +241,7 @@ def embed_with_retry(
         timeout_s=timeout_s,
         started=started,
         use_random_coords=False,
+        random_seed=random_seed,
     )
     if mol.GetNumConformers() == 0:
         remaining = timeout_s - (time.monotonic() - started)
@@ -225,6 +264,7 @@ def embed_with_retry(
             timeout_s=retry_timeout,
             started=time.monotonic(),
             use_random_coords=True,
+            random_seed=random_seed,
         )
     return int(mol.GetNumConformers())
 
@@ -243,6 +283,8 @@ def _embed_single_mol(
     max_confs: int | None,
     rmsd_tol: float,
     n_threads: int,
+    random_seed: int = DEFAULT_RANDOM_SEED,
+    embed_timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
 ) -> tuple[Chem.Mol, list[tuple[int, str]], int]:
     """Embed and clash-relieve conformers for one ``Chem.Mol``."""
     if has_dummy_atoms(mol):
@@ -255,6 +297,8 @@ def _embed_single_mol(
         n_conformers=n_conformers,
         n_threads=n_threads,
         prune_rms_thresh=rmsd_tol,
+        timeout_s=embed_timeout_s,
+        random_seed=random_seed,
     )
 
     clean_name = name.strip()
@@ -272,10 +316,20 @@ def _embed_worker(
     max_confs: int | None,
     rmsd_tol: float,
     n_threads: int,
+    random_seed: int = DEFAULT_RANDOM_SEED,
+    embed_timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
 ) -> tuple[bytes, list[tuple[int, str]], int]:
     """Process-pool worker entrypoint preserving full properties and float64 coordinates."""
     mol = _mol_from_binary(mol_bytes)
-    mol_h, surviving, n_embedded = _embed_single_mol(mol, name, max_confs, rmsd_tol, n_threads)
+    mol_h, surviving, n_embedded = _embed_single_mol(
+        mol,
+        name,
+        max_confs,
+        rmsd_tol,
+        n_threads,
+        random_seed,
+        embed_timeout_s,
+    )
     return bytes(mol_h.ToBinary(_PICKLE_OPTIONS)), surviving, n_embedded
 
 
@@ -297,49 +351,118 @@ def embed_molecules(
     *,
     max_confs: int | None = None,
     rmsd_tol: float = DEFAULT_RMSD_TOL,
-    n_threads: int = 1,
+    threads: int = 4,
     parallel: bool = False,
     parallel_threshold: int = 10,
     parallel_workers: int | None = None,
+    random_seed: int = DEFAULT_RANDOM_SEED,
+    embed_timeout_s: int = DEFAULT_EMBED_TIMEOUT_S,
+    on_event: EventSink | None = None,
 ) -> Iterator[tuple[Chem.Mol, int, str]]:
     """Embed and clash-relieve conformers for ``(mol, name)`` pairs in submission order.
 
     Operates directly on ``Chem.Mol`` objects so both SMILES and SDF pipelines share
     the same serial and ``spawn``-parallel embedding implementation. Yields
-    ``(mol_with_confs, conf_id, f"{name}_{conf_idx}")`` for every surviving conformer.
+    ``(mol_with_confs, conf_id, f"{name}_{conf_idx}")`` for every surviving conformer
+    and emits :class:`ItemProgressEvent` updates when ``on_event`` is provided.
     """
     if not items:
         return
 
-    use_parallel = parallel and len(items) >= parallel_threshold
+    total = len(items)
+    completed = 0
+    succeeded = 0
+    failed = 0
+    skipped = 0
+
+    use_parallel = parallel and total >= parallel_threshold
     if not use_parallel:
         for mol, name in items:
             try:
                 mol_h, surviving, n_embedded = _embed_single_mol(
-                    mol, name, max_confs, rmsd_tol, n_threads
+                    mol,
+                    name,
+                    max_confs,
+                    rmsd_tol,
+                    threads,
+                    random_seed,
+                    embed_timeout_s,
                 )
-            except SpeciesSkipped as skipped:
-                logger.warning("Skipping molecule %r: %s", name, skipped)
+            except SpeciesSkipped as skipped_exc:
+                logger.warning("Skipping molecule %r: %s", name, skipped_exc)
+                completed += 1
+                skipped += 1
+                _emit_item_progress(
+                    on_event,
+                    completed=completed,
+                    total=total,
+                    succeeded=succeeded,
+                    failed=failed,
+                    skipped=skipped,
+                    current_id=name,
+                    detail=str(skipped_exc),
+                )
                 continue
             except Exception as exc:
                 logger.warning("Failed to embed %r: %s: %s", name, type(exc).__name__, exc)
+                completed += 1
+                failed += 1
+                _emit_item_progress(
+                    on_event,
+                    completed=completed,
+                    total=total,
+                    succeeded=succeeded,
+                    failed=failed,
+                    skipped=skipped,
+                    current_id=name,
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
                 continue
             if not surviving:
                 _warn_empty_embedding(name, n_embedded)
+                completed += 1
+                failed += 1
+                detail = (
+                    "no conformers embedded"
+                    if n_embedded == 0
+                    else "no conformers survived clash relief"
+                )
+                _emit_item_progress(
+                    on_event,
+                    completed=completed,
+                    total=total,
+                    succeeded=succeeded,
+                    failed=failed,
+                    skipped=skipped,
+                    current_id=name,
+                    detail=detail,
+                )
                 continue
+            completed += 1
+            succeeded += 1
+            _emit_item_progress(
+                on_event,
+                completed=completed,
+                total=total,
+                succeeded=succeeded,
+                failed=failed,
+                skipped=skipped,
+                current_id=name,
+                detail=f"{len(surviving)} conformer(s)",
+            )
             for cid, conf_name in surviving:
                 yield mol_h, cid, conf_name
         return
 
     n_workers = resolve_embedding_workers(
         parallel_workers,
-        len(items),
-        threads_per_worker=n_threads,
+        total,
+        threads_per_worker=threads,
     )
     logger.info(
         "Using parallel embedding with %d worker processes for %d species.",
         n_workers,
-        len(items),
+        total,
     )
 
     with ProcessPoolExecutor(
@@ -355,7 +478,9 @@ def embed_molecules(
                     name,
                     max_confs,
                     rmsd_tol,
-                    n_threads,
+                    threads,
+                    random_seed,
+                    embed_timeout_s,
                 ),
                 name,
             )
@@ -372,15 +497,68 @@ def embed_molecules(
                         "or run with parallel=False."
                     )
                     raise
-                except SpeciesSkipped as skipped:
-                    logger.warning("Skipping molecule %r: %s", name, skipped)
+                except SpeciesSkipped as skipped_exc:
+                    logger.warning("Skipping molecule %r: %s", name, skipped_exc)
+                    completed += 1
+                    skipped += 1
+                    _emit_item_progress(
+                        on_event,
+                        completed=completed,
+                        total=total,
+                        succeeded=succeeded,
+                        failed=failed,
+                        skipped=skipped,
+                        current_id=name,
+                        detail=str(skipped_exc),
+                    )
                     continue
                 except Exception as exc:
                     logger.warning("Failed to embed %r: %s: %s", name, type(exc).__name__, exc)
+                    completed += 1
+                    failed += 1
+                    _emit_item_progress(
+                        on_event,
+                        completed=completed,
+                        total=total,
+                        succeeded=succeeded,
+                        failed=failed,
+                        skipped=skipped,
+                        current_id=name,
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
                     continue
                 if not surviving:
                     _warn_empty_embedding(name, n_embedded)
+                    completed += 1
+                    failed += 1
+                    detail = (
+                        "no conformers embedded"
+                        if n_embedded == 0
+                        else "no conformers survived clash relief"
+                    )
+                    _emit_item_progress(
+                        on_event,
+                        completed=completed,
+                        total=total,
+                        succeeded=succeeded,
+                        failed=failed,
+                        skipped=skipped,
+                        current_id=name,
+                        detail=detail,
+                    )
                     continue
+                completed += 1
+                succeeded += 1
+                _emit_item_progress(
+                    on_event,
+                    completed=completed,
+                    total=total,
+                    succeeded=succeeded,
+                    failed=failed,
+                    skipped=skipped,
+                    current_id=name,
+                    detail=f"{len(surviving)} conformer(s)",
+                )
                 mol_h = _mol_from_binary(mol_bytes)
                 for cid, conf_name in surviving:
                     yield mol_h, cid, conf_name

@@ -1,9 +1,10 @@
-"""Lightweight stdlib-only multiprocess logging runtime (zero torch/rdkit/numpy imports)."""
+"""Lightweight stdlib-only multiprocess logging runtime (zero torch/rdkit/numpy/pydantic/rich)."""
 
 from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import queue as stdlib_queue
 import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as dist_version
@@ -14,6 +15,7 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from Auto3D.foundation.events import AdvisoryEvent, RunEvent
 from Auto3D.foundation.logging import LOGGER_ROOT, get_logger
 from Auto3D.foundation.process import QueueLike, exit_when_parent_dies, terminate_process
 
@@ -24,6 +26,13 @@ logger = get_logger(__name__)
 
 _FILE_ONLY_ATTR: Final[str] = "_auto3d_file_only"
 _LOG_QUEUE_MAXSIZE: Final[int] = 999
+
+__all__ = [
+    "DropOnFullQueueHandler",
+    "RunLogger",
+    "attach_worker_log_handler",
+    "logger_process",
+]
 
 
 def _package_version() -> str:
@@ -38,6 +47,27 @@ class _SkipFileOnlyFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         return not bool(getattr(record, _FILE_ONLY_ATTR, False))
+
+
+class _AdvisoryEventHandler(logging.Handler):
+    """Best-effort handler emitting ``>= WARNING`` records as :class:`AdvisoryEvent`s."""
+
+    def __init__(self, event_queue: QueueLike[RunEvent]) -> None:
+        super().__init__(level=logging.WARNING)
+        self._event_queue = event_queue
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            event = AdvisoryEvent(
+                level=record.levelname,
+                message=record.getMessage(),
+                source=record.name,
+            )
+            self._event_queue.put_nowait(event)
+        except (stdlib_queue.Full, OSError, EOFError, BrokenPipeError, ValueError, RuntimeError):
+            pass
+        except Exception:
+            pass
 
 
 class DropOnFullQueueHandler(QueueHandler):
@@ -86,8 +116,16 @@ def logger_process(
     log_queue: QueueLike[logging.LogRecord | None],
     log_path: str,
     log_level: int = logging.INFO,
+    mirror_stderr: bool = True,
+    event_queue: QueueLike[RunEvent] | None = None,
 ) -> None:
-    """Child process consuming log records into ``log_path`` (plus worker warnings to stderr)."""
+    """Child process writing log records to ``log_path`` and either stderr or ``event_queue``.
+
+    When ``mirror_stderr=True`` (headless / plain / JSON / quiet runs), worker warnings
+    and errors are mirrored to ``sys.stderr``. When ``mirror_stderr=False`` (live Rich
+    dashboard / Textual TUI), raw stderr output is suppressed and records at
+    ``>= logging.WARNING`` are forwarded onto ``event_queue`` as :class:`AdvisoryEvent`s.
+    """
     exit_when_parent_dies()
 
     sink = logging.getLogger(f"{LOGGER_ROOT}._log_sink")
@@ -96,12 +134,20 @@ def logger_process(
 
     file_handler = logging.FileHandler(log_path, encoding="utf-8")
     file_handler.setLevel(log_level)
-    stderr_handler = logging.StreamHandler(sys.stderr)
-    stderr_handler.setLevel(logging.WARNING)
-    stderr_handler.addFilter(_SkipFileOnlyFilter())
-
     sink.addHandler(file_handler)
-    sink.addHandler(stderr_handler)
+
+    extra_handler: logging.Handler | None = None
+    if mirror_stderr:
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        stderr_handler.setLevel(logging.WARNING)
+        stderr_handler.addFilter(_SkipFileOnlyFilter())
+        sink.addHandler(stderr_handler)
+        extra_handler = stderr_handler
+    elif event_queue is not None:
+        advisory_handler = _AdvisoryEventHandler(event_queue)
+        sink.addHandler(advisory_handler)
+        extra_handler = advisory_handler
+
     try:
         while True:
             record = log_queue.get()
@@ -113,8 +159,9 @@ def logger_process(
     finally:
         sink.removeHandler(file_handler)
         file_handler.close()
-        sink.removeHandler(stderr_handler)
-        stderr_handler.close()
+        if extra_handler is not None:
+            sink.removeHandler(extra_handler)
+            extra_handler.close()
 
 
 class RunLogger:
@@ -126,6 +173,8 @@ class RunLogger:
         *,
         log_level: int = logging.INFO,
         log_queue: QueueLike[logging.LogRecord | None] | None = None,
+        mirror_stderr: bool = True,
+        event_queue: QueueLike[RunEvent] | None = None,
         mp_context: SpawnContext | None = None,
         sentinel_timeout: float = 5.0,
         join_timeout: float = 10.0,
@@ -133,6 +182,8 @@ class RunLogger:
         self._log_path = Path(log_path)
         self._log_level = log_level
         self._external_queue = log_queue
+        self._mirror_stderr = mirror_stderr
+        self._event_queue = event_queue
         self._mp_context: SpawnContext = (
             mp.get_context("spawn") if mp_context is None else mp_context
         )
@@ -165,6 +216,10 @@ class RunLogger:
             proc = self._mp_context.Process(
                 target=logger_process,
                 args=(self._queue, str(self._log_path), self._log_level),
+                kwargs={
+                    "mirror_stderr": self._mirror_stderr,
+                    "event_queue": self._event_queue,
+                },
                 daemon=True,
             )
             proc.start()

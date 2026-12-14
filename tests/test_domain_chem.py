@@ -1,7 +1,8 @@
-"""Tests for L2 domain cheminformatics primitives (properties, geometry, stereo, spin, embedding, validation)."""
+"""Tests for L2 domain cheminformatics primitives (properties, geometry, stereo, spin, embedding, analysis, validation)."""
 
 from __future__ import annotations
 
+import csv
 import logging
 import math
 from pathlib import Path
@@ -9,13 +10,22 @@ from typing import Any
 
 import numpy as np
 import pytest
-from helpers import make_3d_mol, make_mol, make_mol_with_coords, write_sdf, write_smi
+from helpers import make_3d_mol, make_mol, make_mol_with_coords, read_sdf, write_sdf, write_smi
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
 from rdkit.Chem.MolStandardize import rdMolStandardize
 from rdkit.Geometry import Point3D
 
 from Auto3D.domain import embedding as embedding_mod
+from Auto3D.domain.analysis import (
+    boltzmann_weights_from_energies,
+    compute_group_rmsds,
+    effective_conformer_count,
+    export_dataset_csv,
+    export_dataset_sdf,
+    filter_dataset,
+    load_sdf_dataset,
+)
 from Auto3D.domain.embedding import (
     CONFORMER_RANDOM_SEED,
     EMBED_BATCH_SIZE,
@@ -41,19 +51,33 @@ from Auto3D.domain.multiplicity import (
     resolve_multiplicity,
 )
 from Auto3D.domain.properties import (
-    E_HARTREE_PROP,
-    E_REL_PROP,
-    E_TOT_PROP,
-    G_HARTREE_PROP,
-    G_REL_PROP,
-    STEREO_CHANGED_PROP,
-    T_K_PROP,
     EnergyBasis,
+    PropertyKey,
     converged_or_unfiltered,
+    convert_energy,
+    get_energy,
+    get_enthalpy,
+    get_entropy,
+    get_fmax,
+    get_gibbs,
+    get_symmetry_number,
+    get_temperature_k,
+    get_zpe,
+    is_converged,
+    is_opt_failed,
+    opt_succeeded_or_unfiltered,
     read_energy_hartree,
     set_converged,
-    set_e_hartree_from_ev,
-    set_e_tot_from_ev,
+    set_energy_from_ev,
+    set_enthalpy,
+    set_entropy,
+    set_fmax,
+    set_gibbs,
+    set_opt_failed,
+    set_symmetry_number,
+    set_temperature_k,
+    set_thermo_failed,
+    set_zpe,
     thermo_succeeded_or_unfiltered,
     try_energy_ev,
     try_energy_hartree,
@@ -75,8 +99,14 @@ from Auto3D.domain.tautomer_stereo import (
     apply_tautomer_stereo_policy,
 )
 from Auto3D.domain.validation import validate_input, validate_sdf_file, validate_smiles_file
-from Auto3D.foundation.constants import HARTREE_TO_EV, HARTREE_TO_KCAL_PER_MOL
-from Auto3D.foundation.exceptions import FileFormatError, InputValidationError
+from Auto3D.foundation.constants import (
+    HARTREE_TO_EV,
+    HARTREE_TO_KCAL_PER_MOL,
+    HARTREE_TO_KJ_PER_MOL,
+    R_KCAL_PER_MOL_K,
+)
+from Auto3D.foundation.events import ItemProgressEvent, RunEvent, StageId
+from Auto3D.foundation.exceptions import FileFormatError, InputValidationError, OutputExistsError
 
 # ===========================================================================
 # 1. Properties & relative energy annotation
@@ -84,35 +114,64 @@ from Auto3D.foundation.exceptions import FileFormatError, InputValidationError
 
 
 class TestPropertiesAndEnergy:
-    def test_energy_read_isfinite_guard_and_setters(self) -> None:
+    def test_property_key_helpers_unit_conversions_and_isfinite_guards(self) -> None:
         mol = make_3d_mol("O", name="w")
-        set_e_tot_from_ev(mol, -10.0 * HARTREE_TO_EV)
-        set_e_hartree_from_ev(mol, -10.0 * HARTREE_TO_EV)
+        set_energy_from_ev(mol, -10.0 * HARTREE_TO_EV)
         assert math.isclose(read_energy_hartree(mol), -10.0, rel_tol=1e-12)
-        assert math.isclose(float(mol.GetProp(E_HARTREE_PROP)), -10.0, rel_tol=1e-12)
+        assert math.isclose(float(mol.GetProp(PropertyKey.E_HARTREE)), -10.0, rel_tol=1e-12)
         assert try_energy_ev(mol) == pytest.approx(-10.0 * HARTREE_TO_EV)
+        assert get_energy(mol, unit="hartree") == pytest.approx(-10.0)
+        assert get_energy(mol, unit="ev") == pytest.approx(-10.0 * HARTREE_TO_EV)
+        assert get_energy(mol, unit="kcal/mol") == pytest.approx(-10.0 * HARTREE_TO_KCAL_PER_MOL)
+        assert get_energy(mol, unit="kj/mol") == pytest.approx(-10.0 * HARTREE_TO_KJ_PER_MOL)
+        assert convert_energy(1.0, "ev") == pytest.approx(HARTREE_TO_EV)
+        with pytest.raises(ValueError, match="Unsupported energy unit"):
+            convert_energy(1.0, "joules")  # type: ignore[arg-type]
+
+        # Thermo & metadata typed helpers.
+        set_gibbs(mol, -10.05)
+        set_enthalpy(mol, -10.02)
+        set_entropy(mol, 0.0001)
+        set_zpe(mol, 0.021)
+        set_fmax(mol, 0.003)
+        set_symmetry_number(mol, 2)
+        set_temperature_k(mol, 298.15)
+        assert get_gibbs(mol) == pytest.approx(-10.05)
+        assert get_enthalpy(mol) == pytest.approx(-10.02)
+        assert get_entropy(mol) == pytest.approx(0.0001)
+        assert get_zpe(mol) == pytest.approx(0.021)
+        assert get_fmax(mol) == pytest.approx(0.003)
+        assert get_symmetry_number(mol) == 2
+        assert get_temperature_k(mol) == pytest.approx(298.15)
 
         for bad in ("nan", "NaN", "inf", "-inf", "not_a_number"):
-            mol.SetProp(E_TOT_PROP, bad)
+            mol.SetProp(PropertyKey.E_HARTREE, bad)
             with pytest.raises(ValueError):
                 read_energy_hartree(mol)
             assert try_energy_hartree(mol) is None
             assert try_energy_ev(mol) is None
 
-        mol.ClearProp(E_TOT_PROP)
+        mol.ClearProp(PropertyKey.E_HARTREE)
         with pytest.raises(KeyError):
             read_energy_hartree(mol)
 
         assert converged_or_unfiltered(mol) is True
+        assert is_converged(mol) is False
         set_converged(mol, False)
         assert converged_or_unfiltered(mol) is False
         set_converged(mol, True)
         assert converged_or_unfiltered(mol) is True
+        assert is_converged(mol) is True
+
+        assert opt_succeeded_or_unfiltered(mol) is True
+        set_opt_failed(mol, "non_finite_energy")
+        assert is_opt_failed(mol) is True
+        assert opt_succeeded_or_unfiltered(mol) is False
 
         assert thermo_succeeded_or_unfiltered(mol) is True
-        mol.SetProp("Thermo_failed", "")
+        set_thermo_failed(mol, "")
         assert thermo_succeeded_or_unfiltered(mol) is True
-        mol.SetProp("Thermo_failed", "transition_state")
+        set_thermo_failed(mol, "transition_state")
         assert thermo_succeeded_or_unfiltered(mol) is False
 
     def test_exact_hartree_subtraction_avoids_cancellation(self) -> None:
@@ -120,49 +179,65 @@ class TestPropertiesAndEnergy:
         # scaling avoids catastrophic cancellation vs scaling then subtracting.
         base_ha = -1_000_000.0
         delta_ha = 1e-6
-        m1 = make_3d_mol("O", name="big", props={E_TOT_PROP: repr(base_ha)})
-        m2 = make_3d_mol("O", name="big", props={E_TOT_PROP: repr(base_ha + delta_ha)})
+        m1 = make_3d_mol("O", name="big", props={PropertyKey.E_HARTREE: repr(base_ha)})
+        m2 = make_3d_mol("O", name="big", props={PropertyKey.E_HARTREE: repr(base_ha + delta_ha)})
         annotate_relative_energies([m1, m2], basis=EnergyBasis.ELECTRONIC)
 
         expected_kcal = ((base_ha + delta_ha) - base_ha) * HARTREE_TO_KCAL_PER_MOL
-        assert float(m1.GetProp(E_REL_PROP)) == 0.0
-        assert math.isclose(float(m2.GetProp(E_REL_PROP)), expected_kcal, rel_tol=1e-12)
+        assert float(m1.GetProp(PropertyKey.E_REL_KCAL_MOL)) == 0.0
+        assert math.isclose(
+            float(m2.GetProp(PropertyKey.E_REL_KCAL_MOL)), expected_kcal, rel_tol=1e-12
+        )
 
     def test_gibbs_temperature_uniformity_and_identity_grouping(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        # Numerically equivalent T_K labels ("298.15" vs "298.150") agree.
-        a1 = make_3d_mol("O", name="w", props={G_HARTREE_PROP: "-76.0", T_K_PROP: "298.15"})
-        a2 = make_3d_mol("O", name="w", props={G_HARTREE_PROP: "-75.99", T_K_PROP: "298.150"})
+        # Numerically equivalent temperature_k labels ("298.15" vs "298.150") agree.
+        a1 = make_3d_mol(
+            "O",
+            name="w",
+            props={PropertyKey.G_HARTREE: "-76.0", PropertyKey.TEMPERATURE_K: "298.15"},
+        )
+        a2 = make_3d_mol(
+            "O",
+            name="w",
+            props={PropertyKey.G_HARTREE: "-75.99", PropertyKey.TEMPERATURE_K: "298.150"},
+        )
         assert distinct_temperatures([a1, a2])[0] == 1
         annotate_relative_energies([a1, a2], basis=EnergyBasis.GIBBS)
-        assert float(a1.GetProp(G_REL_PROP)) == 0.0
+        assert float(a1.GetProp(PropertyKey.G_REL_KCAL_MOL)) == 0.0
         assert math.isclose(
-            float(a2.GetProp(G_REL_PROP)), 0.01 * HARTREE_TO_KCAL_PER_MOL, rel_tol=1e-12
+            float(a2.GetProp(PropertyKey.G_REL_KCAL_MOL)),
+            0.01 * HARTREE_TO_KCAL_PER_MOL,
+            rel_tol=1e-12,
         )
 
-        # Mismatched T_K withholds and clears stale G_rel.
-        a2.SetProp(T_K_PROP, "310.0")
+        # Mismatched temperature_k withholds and clears stale g_rel_kcal_mol.
+        a2.SetProp(PropertyKey.TEMPERATURE_K, "310.0")
         with caplog.at_level(logging.WARNING, logger="Auto3D.domain.energy"):
             annotate_relative_energies([a1, a2], basis=EnergyBasis.GIBBS)
-        assert not a1.HasProp(G_REL_PROP)
-        assert not a2.HasProp(G_REL_PROP)
+        assert not a1.HasProp(PropertyKey.G_REL_KCAL_MOL)
+        assert not a2.HasProp(PropertyKey.G_REL_KCAL_MOL)
         assert any("temperatures" in rec.message for rec in caplog.records)
 
         # Untitled records have relative energy withheld & cleared.
-        untitled = make_3d_mol("O", name="", props={E_TOT_PROP: "-76.0", E_REL_PROP: "1.0"})
+        untitled = make_3d_mol(
+            "O",
+            name="",
+            props={PropertyKey.E_HARTREE: "-76.0", PropertyKey.E_REL_KCAL_MOL: "1.0"},
+        )
         annotate_relative_energies([untitled], basis=EnergyBasis.ELECTRONIC)
-        assert not untitled.HasProp(E_REL_PROP)
+        assert not untitled.HasProp(PropertyKey.E_REL_KCAL_MOL)
 
         # Distinct compounds with the same name are referenced separately.
-        c1 = make_3d_mol("O", name="same", props={E_TOT_PROP: "-76.0"})
-        c2 = make_3d_mol("C", name="same", props={E_TOT_PROP: "-40.0"})
+        c1 = make_3d_mol("O", name="same", props={PropertyKey.E_HARTREE: "-76.0"})
+        c2 = make_3d_mol("C", name="same", props={PropertyKey.E_HARTREE: "-40.0"})
         annotate_relative_energies([c1, c2], basis=EnergyBasis.ELECTRONIC)
-        assert float(c1.GetProp(E_REL_PROP)) == 0.0
-        assert float(c2.GetProp(E_REL_PROP)) == 0.0
+        assert float(c1.GetProp(PropertyKey.E_REL_KCAL_MOL)) == 0.0
+        assert float(c2.GetProp(PropertyKey.E_REL_KCAL_MOL)) == 0.0
 
         clear_relative_energies([c1, c2])
-        assert not c1.HasProp(E_REL_PROP)
+        assert not c1.HasProp(PropertyKey.E_REL_KCAL_MOL)
 
 
 # ===========================================================================
@@ -243,7 +318,6 @@ class TestGeometry:
         # 1. MMFF relieves an artificial non-bonded clash in butane.
         butane = make_3d_mol("CCCC", name="butane")
         conf = butane.GetConformer()
-        # Move terminal carbon close to atom 0 to induce a non-bonded clash.
         p0 = conf.GetAtomPosition(0)
         conf.SetAtomPosition(3, Point3D(p0.x + 0.5, p0.y, p0.z))
         assert relieve_clash(butane, 0) is True
@@ -271,7 +345,6 @@ class TestGeometry:
         # 3. 3D stereo guard rejects a conformer whose chiral center inverts during relaxation.
         chiral = make_3d_mol("C[C@H](F)Cl", name="chiral")
         c_chiral = chiral.GetConformer()
-        # Trigger clash on a bonded H (collapsed C-H bond) so relaxation runs.
         c_pos = c_chiral.GetAtomPosition(1)
         h_idx = next(
             a.GetIdx()
@@ -281,7 +354,6 @@ class TestGeometry:
         c_chiral.SetAtomPosition(h_idx, Point3D(c_pos.x + 0.2, c_pos.y, c_pos.z))
 
         def _invert_on_opt(mol: Chem.Mol, confId: int = -1) -> int:
-            # Mirror all x-coordinates -> inverts chiral center while keeping bond lengths fine.
             cf = mol.GetConformer(confId)
             for idx in range(mol.GetNumAtoms()):
                 pt = cf.GetAtomPosition(idx)
@@ -351,15 +423,15 @@ class TestStereochemistry:
         # Slight perturbation preserves stereochemistry.
         preserved = apply_optimized_coords(mol, (orig_coords + 0.001).tolist())
         assert preserved is True
-        assert mol.GetProp(STEREO_CHANGED_PROP) == "False"
+        assert mol.GetProp(PropertyKey.STEREO_CHANGED) == "False"
         assert stereo_preserved(mol) is True
 
-        # Reflection inverts chiral center -> flagged Stereo_changed=True.
+        # Reflection inverts chiral center -> flagged stereo_changed=True.
         mirrored = orig_coords.copy()
         mirrored[:, 0] *= -1.0
         preserved_mirror = apply_optimized_coords(mol, mirrored.tolist())
         assert preserved_mirror is False
-        assert mol.GetProp(STEREO_CHANGED_PROP) == "True"
+        assert mol.GetProp(PropertyKey.STEREO_CHANGED) == "True"
         assert stereo_preserved(mol) is False
         assert stereo_descriptors_from_3d(mol)[0] != ()
 
@@ -400,20 +472,20 @@ class TestMultiplicity:
         assert electron_count(ch4) == 10
 
         for bad_val in ("0", "-3", "13", "2", "not_int"):
-            ch4.SetProp("multiplicity", bad_val)
+            ch4.SetProp(PropertyKey.MULTIPLICITY, bad_val)
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger="Auto3D.domain.multiplicity"):
                 mult = resolve_multiplicity(ch4)
             assert mult == 1
-            assert not ch4.HasProp("multiplicity")
+            assert not ch4.HasProp(PropertyKey.MULTIPLICITY)
             assert len(caplog.records) >= 1
 
         # Valid explicit multiplicity=3 on O=O is honored without clearing.
-        o2 = make_mol("O=O", name="o2", props={"multiplicity": "3"})
+        o2 = make_mol("O=O", name="o2", props={PropertyKey.MULTIPLICITY: "3"})
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="Auto3D.domain.multiplicity"):
             assert resolve_multiplicity(o2) == 3
-        assert o2.GetProp("multiplicity") == "3"
+        assert o2.GetProp(PropertyKey.MULTIPLICITY) == "3"
         assert caplog.records == []
 
     def test_clo2_unconditional_parity_warning_and_closed_shell_triplets(
@@ -444,7 +516,7 @@ class TestMultiplicity:
 
 
 # ===========================================================================
-# 5. Embedding: conformer budget, retry/chunking, serial vs spawn parity
+# 5. Embedding: conformer budget, retry/chunking, random_seed, events, parity
 # ===========================================================================
 
 
@@ -534,29 +606,39 @@ class TestEmbedding:
         assert chunk_calls[1]["randomSeed"] == CONFORMER_RANDOM_SEED + 1
         assert chunk_calls[1]["clearConfs"] is False
 
-    def test_serial_vs_spawn_parallel_bit_exact_parity(self) -> None:
+    def test_serial_vs_spawn_parallel_parity_random_seed_and_item_progress_events(self) -> None:
         items = [
             (make_mol("CCO", name="eth"), "eth_0"),
             (make_mol("CCC", name="prop"), "prop_0"),
             (make_mol("CC(=O)O", name="acooh"), "acooh_0"),
             (make_mol("C1CCC1", name="cbu"), "cbu_0"),
         ]
+        serial_events: list[RunEvent] = []
         serial = [
             (name, np.asarray(mol_h.GetConformer(cid).GetPositions(), dtype=np.float64))
             for mol_h, cid, name in embed_molecules(
-                items, max_confs=3, rmsd_tol=0.3, n_threads=1, parallel=False
+                items,
+                max_confs=3,
+                rmsd_tol=0.3,
+                threads=1,
+                parallel=False,
+                random_seed=42,
+                on_event=serial_events.append,
             )
         ]
+        parallel_events: list[RunEvent] = []
         parallel = [
             (name, np.asarray(mol_h.GetConformer(cid).GetPositions(), dtype=np.float64))
             for mol_h, cid, name in embed_molecules(
                 items,
                 max_confs=3,
                 rmsd_tol=0.3,
-                n_threads=1,
+                threads=1,
                 parallel=True,
                 parallel_threshold=2,
                 parallel_workers=2,
+                random_seed=42,
+                on_event=parallel_events.append,
             )
         ]
         assert len(serial) == len(parallel) and len(serial) >= 4
@@ -565,6 +647,67 @@ class TestEmbedding:
             np.testing.assert_array_equal(xyz_s, xyz_p)
         # Ensure module uses explicit spawn context without mutating global start method.
         assert embedding_mod.EMBEDDING_MP_CONTEXT.get_start_method() == "spawn"
+
+        # ItemProgressEvent delivery for both serial and parallel paths.
+        for events in (serial_events, parallel_events):
+            item_evs = [ev for ev in events if isinstance(ev, ItemProgressEvent)]
+            assert len(item_evs) == 4
+            assert all(ev.stage is StageId.ISOMERS for ev in item_evs)
+            assert [ev.completed for ev in item_evs] == [1, 2, 3, 4]
+            assert item_evs[-1].succeeded == 4 and item_evs[-1].total == 4
+
+        # Changing random_seed changes generated 3D coordinates deterministically.
+        alt_seed_a = [
+            np.asarray(mol_h.GetConformer(cid).GetPositions(), dtype=np.float64)
+            for mol_h, cid, _ in embed_molecules(
+                [(make_mol("CCCCCC", name="hex"), "hex_0")],
+                max_confs=2,
+                rmsd_tol=0.3,
+                threads=1,
+                parallel=False,
+                random_seed=1234,
+            )
+        ]
+        alt_seed_b = [
+            np.asarray(mol_h.GetConformer(cid).GetPositions(), dtype=np.float64)
+            for mol_h, cid, _ in embed_molecules(
+                [(make_mol("CCCCCC", name="hex"), "hex_0")],
+                max_confs=2,
+                rmsd_tol=0.3,
+                threads=1,
+                parallel=False,
+                random_seed=1234,
+            )
+        ]
+        alt_seed_c = [
+            np.asarray(mol_h.GetConformer(cid).GetPositions(), dtype=np.float64)
+            for mol_h, cid, _ in embed_molecules(
+                [(make_mol("CCCCCC", name="hex"), "hex_0")],
+                max_confs=2,
+                rmsd_tol=0.3,
+                threads=1,
+                parallel=False,
+                random_seed=9999,
+            )
+        ]
+        np.testing.assert_array_equal(alt_seed_a[0], alt_seed_b[0])
+        assert not np.allclose(alt_seed_a[0], alt_seed_c[0])
+
+        # Dummy-atom skip increments skipped counter in ItemProgressEvent.
+        skip_events: list[RunEvent] = []
+        list(
+            embed_molecules(
+                [(make_mol("*C", name="dum"), "dum_0"), (make_mol("O", name="wat"), "wat_0")],
+                max_confs=1,
+                threads=1,
+                parallel=False,
+                on_event=skip_events.append,
+            )
+        )
+        skip_items = [ev for ev in skip_events if isinstance(ev, ItemProgressEvent)]
+        assert len(skip_items) == 2
+        assert skip_items[0].skipped == 1 and skip_items[0].succeeded == 0
+        assert skip_items[1].skipped == 1 and skip_items[1].succeeded == 1
 
 
 # ===========================================================================
@@ -652,7 +795,7 @@ class TestTautomerStereo:
 
 
 # ===========================================================================
-# 7. Input validation (SMILES & SDF)
+# 7. Input validation (Path files, bare str SMILES + file-path hint, in-memory)
 # ===========================================================================
 
 
@@ -661,7 +804,8 @@ class TestInputValidation:
         good = write_smi(tmp_path / "good.smi", ["# comment\n", "\n", ("CCO", "m1"), ("O", "m2")])
         res_ok = validate_input(good)
         assert res_ok.valid is True
-        assert res_ok.file_format == "smi"
+        assert bool(res_ok) is True
+        assert res_ok.source == good
         assert res_ok.n_records == 2
         assert res_ok.issues == ()
 
@@ -676,17 +820,17 @@ class TestInputValidation:
         res_bad = validate_smiles_file(bad)
         assert res_bad.valid is False
         assert res_bad.n_records == 3
-        messages = [issue.message for issue in res_bad.issues]
-        assert any("Missing molecule ID" in m for m in messages)
-        assert any("Invalid SMILES" in m for m in messages)
-        assert any("Duplicate molecule ID" in m for m in messages)
+        reasons = [issue.reason for issue in res_bad.issues]
+        assert any("Missing molecule ID" in m for m in reasons)
+        assert any("Invalid SMILES" in m for m in reasons)
+        assert any("Duplicate molecule ID" in m for m in reasons)
 
         # Empty / comment-only 0-molecule rejection.
         comments_only = write_smi(tmp_path / "empty.smi", ["# just a comment\n", "   \n"])
         res_empty = validate_smiles_file(comments_only)
         assert res_empty.valid is False
         assert res_empty.n_records == 0
-        assert res_empty.issues[0].message == "File contains no molecules"
+        assert res_empty.issues[0].reason == "File contains no molecules"
 
     def test_validate_sdf_errors_and_edge_cases(self, tmp_path: Path) -> None:
         good_sdf = write_sdf(
@@ -712,10 +856,10 @@ class TestInputValidation:
         res_bad = validate_sdf_file(bad_sdf)
         assert res_bad.valid is False
         assert res_bad.n_records == 4
-        msgs = [i.message for i in res_bad.issues]
-        assert any("Duplicate molecule name" in m for m in msgs)
-        assert any("Missing or blank" in m for m in msgs)
-        assert any("Failed to parse" in m for m in msgs)
+        reasons = [i.reason for i in res_bad.issues]
+        assert any("Duplicate molecule name" in m for m in reasons)
+        assert any("Missing or blank" in m for m in reasons)
+        assert any("Failed to parse" in m for m in reasons)
 
         # Zero-byte SDF rejected.
         empty_sdf = tmp_path / "empty.sdf"
@@ -733,3 +877,213 @@ class TestInputValidation:
         bad_ext.write_text("x", encoding="utf-8")
         with pytest.raises(FileFormatError):
             validate_input(bad_ext)
+
+    def test_validate_input_in_memory_bare_smiles_and_file_path_hint(self) -> None:
+        # Bare str is treated as SMILES, NOT a file path.
+        ok_smi = validate_input("CCO")
+        assert ok_smi.valid is True and ok_smi.n_records == 1
+
+        # Bare str resembling a .smi/.sdf file path gives an actionable Path(...) hint.
+        path_like = validate_input("ligands.smi")
+        assert path_like.valid is False
+        assert "Path(" in path_like.issues[0].reason
+        assert "looks like a file path" in path_like.issues[0].reason
+
+        sdf_like = validate_input("conformers.sdf")
+        assert sdf_like.valid is False
+        assert "Path(" in sdf_like.issues[0].reason
+
+        assert validate_input("   ").valid is False
+
+        # In-memory Chem.Mol and capability checks (3D, elements, charge, open-shell).
+        mol_3d = make_3d_mol("CCO", name="eth")
+        mol_2d = make_mol("CCO", name="eth2d")
+        mol_br = make_3d_mol("CBr", name="bromo")
+        mol_cat = make_3d_mol("[NH4+]", name="amm")
+        mol_rad = make_3d_mol("[CH3]", name="rad")
+
+        assert validate_input(mol_3d, require_3d=True).valid is True
+        res_2d = validate_input(mol_2d, require_3d=True)
+        assert res_2d.valid is False
+        assert any("Missing 3D" in i.reason for i in res_2d.issues)
+
+        res_seq = validate_input(
+            [mol_3d, mol_br, mol_cat, mol_rad, None],
+            supported_elements=frozenset({1, 6, 7, 8}),
+            supports_charge=False,
+            supports_open_shell=False,
+        )
+        assert res_seq.valid is False
+        assert res_seq.n_records == 5
+        joined = " | ".join(i.reason for i in res_seq.issues)
+        assert "Br" in joined
+        assert "formal charge" in joined
+        assert "Open-shell" in joined
+        assert "None molecule" in joined
+
+        # Sequence[str] and Mapping[str, str].
+        assert validate_input(["CCO", "O"]).valid is True
+        assert validate_input({"eth": "CCO", "wat": "O"}).valid is True
+        bad_map = validate_input({" ": "CCO", "dup": "O", "dup ": "C", "bad": "not_smiles"})
+        assert bad_map.valid is False
+        assert any("Duplicate" in i.reason for i in bad_map.issues)
+        assert any("Invalid SMILES" in i.reason for i in bad_map.issues)
+
+
+# ===========================================================================
+# 8. L2 chemical analysis engine (domain/analysis.py)
+# ===========================================================================
+
+
+class TestSdfAnalysis:
+    def test_boltzmann_weights_stability_and_effective_conformer_count(self) -> None:
+        # 1. Sum-to-1 and exact analytical ratio at 298.15 K.
+        temp = 298.15
+        delta_kcal = R_KCAL_PER_MOL_K * temp * math.log(2.0)  # exp(-dE/RT) = 0.5
+        e0 = -100.0
+        e1 = e0 + delta_kcal / HARTREE_TO_KCAL_PER_MOL
+        weights = boltzmann_weights_from_energies([e0, e1], temperature_k=temp)
+        assert math.isclose(sum(weights), 1.0, rel_tol=1e-12)
+        assert weights[0] == pytest.approx(2.0 / 3.0, rel=1e-11)
+        assert weights[1] == pytest.approx(1.0 / 3.0, rel=1e-11)
+
+        # 2. Overflow / cancellation stability on massive negative baselines and huge gaps.
+        huge_base = -1_000_000.0
+        w_stable = boltzmann_weights_from_energies(
+            [huge_base, huge_base + 1e-6, huge_base + 500.0], temperature_k=temp
+        )
+        assert all(math.isfinite(w) and w >= 0.0 for w in w_stable)
+        assert math.isclose(sum(w_stable), 1.0, rel_tol=1e-12)
+        assert w_stable[2] == 0.0
+
+        assert boltzmann_weights_from_energies([]) == ()
+        with pytest.raises(ValueError):
+            boltzmann_weights_from_energies([float("nan")])
+        with pytest.raises(ValueError):
+            boltzmann_weights_from_energies([-1.0], temperature_k=0.0)
+
+        # 3. Effective conformer count N_eff = exp(-sum p ln p).
+        assert effective_conformer_count([]) == 0.0
+        assert effective_conformer_count([1.0, 0.0, 0.0]) == pytest.approx(1.0, rel=1e-12)
+        assert effective_conformer_count([0.25, 0.25, 0.25, 0.25]) == pytest.approx(4.0, rel=1e-12)
+        n_eff_two = effective_conformer_count(weights)
+        assert 1.0 < n_eff_two < 2.0
+
+    def test_load_sdf_dataset_gibbs_auto_basis_temp_warning_rmsd_filter_and_export(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Build a two-molecule dataset with Gibbs free energies at 298.15 K.
+        but_a = make_3d_mol(
+            "CCCC",
+            name="butane",
+            seed=1,
+            props={
+                PropertyKey.ID: "butane_0_0",
+                PropertyKey.E_HARTREE: "-158.010",
+                PropertyKey.G_HARTREE: "-157.900",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        but_b = make_3d_mol(
+            "CCCC",
+            name="butane",
+            seed=99,
+            props={
+                PropertyKey.ID: "butane_0_1",
+                PropertyKey.E_HARTREE: "-158.008",
+                PropertyKey.G_HARTREE: "-157.899",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        but_ts = make_3d_mol(
+            "CCCC",
+            name="butane",
+            seed=7,
+            props={
+                PropertyKey.ID: "butane_0_2",
+                PropertyKey.E_HARTREE: "-158.005",
+                PropertyKey.G_HARTREE: "-157.895",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+                PropertyKey.IS_TRANSITION_STATE: "True",
+                PropertyKey.THERMO_FAILED: "transition_state",
+            },
+        )
+        wat = make_3d_mol(
+            "O",
+            name="water",
+            seed=42,
+            props={
+                PropertyKey.ID: "water_0_0",
+                PropertyKey.E_HARTREE: "-76.000",
+                PropertyKey.G_HARTREE: "-75.980",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+
+        sdf_path = write_sdf(tmp_path / "dataset.sdf", [but_b, but_a, but_ts, wat])
+
+        # Auto-basis selects GIBBS when all valid records have uniform g_hartree.
+        ds = load_sdf_dataset(sdf_path, basis="auto", compute_rmsd=True)
+        assert ds.basis is EnergyBasis.GIBBS
+        assert ds.temperature_k == pytest.approx(298.15)
+        assert ds.n_molecules == 2
+        assert ds.n_conformers == 4
+
+        but_group = ds.group_by_id("butane")
+        assert but_group is not None
+        assert but_group.basis is EnergyBasis.GIBBS
+        assert but_group.records[0].name == "butane_0_0"
+        assert but_group.records[0].rmsd_to_best == 0.0
+        assert but_group.records[1].rmsd_to_best is not None
+        assert but_group.records[1].rmsd_to_best >= 0.0
+        assert but_group.n_eff is not None and 1.0 <= but_group.n_eff <= 2.0
+
+        # Explicit compute_group_rmsds agrees and handles conformerless mol cleanly.
+        rmsds = compute_group_rmsds(but_group)
+        assert rmsds[0] == 0.0
+        assert rmsds[1] == pytest.approx(but_group.records[1].rmsd_to_best)
+
+        # Requesting a mismatched temperature_k against a Gibbs dataset emits a warning!
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="Auto3D.domain.analysis"):
+            ds_mismatch = load_sdf_dataset(sdf_path, basis="gibbs", temperature_k=350.0)
+        assert ds_mismatch.temperature_k == pytest.approx(350.0)
+        assert any("differs from Gibbs dataset temperature" in w for w in ds_mismatch.warnings)
+        assert any("differs from Gibbs dataset temperature" in r.message for r in caplog.records)
+
+        # filter_dataset: pattern, exclude_ts, top_k, and boltzmann_cutoff.
+        filtered = filter_dataset(ds, mol_pattern="but*", exclude_ts=True, top_k=1)
+        assert filtered.n_molecules == 1
+        assert filtered.n_conformers == 1
+        f_group = filtered.group_by_id("butane")
+        assert f_group is not None
+        assert f_group.records[0].name == "butane_0_0"
+        assert f_group.records[0].boltzmann_weight == pytest.approx(1.0)
+        assert f_group.n_eff == pytest.approx(1.0)
+
+        only_failed = filter_dataset(ds, failed_only=True)
+        assert only_failed.n_conformers == 1
+        assert only_failed.all_records()[0].name == "butane_0_2"
+
+        # export_dataset_sdf & export_dataset_csv with overwrite & source==target guards.
+        with pytest.raises(InputValidationError):
+            export_dataset_sdf(ds, sdf_path, overwrite=True)
+
+        out_sdf = export_dataset_sdf(filtered, tmp_path / "filtered.sdf")
+        assert len(read_sdf(out_sdf)) == 1
+        with pytest.raises(OutputExistsError):
+            export_dataset_sdf(filtered, out_sdf, overwrite=False)
+
+        out_csv = export_dataset_csv(ds, tmp_path / "summary.csv")
+        with out_csv.open(encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 4
+        assert PropertyKey.G_HARTREE.value in rows[0]
+        assert "boltzmann_weight" in rows[0]
+        assert "rmsd_to_best" in rows[0]
+        with pytest.raises(OutputExistsError):
+            export_dataset_csv(ds, out_csv, overwrite=False)

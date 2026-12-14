@@ -1,4 +1,7 @@
 graft src/Auto3D
+recursive-include src/Auto3D/engines/potentials/backends *.pt
+recursive-include src/Auto3D/cli/tui *.tcss
+include src/Auto3D/py.typed
 
 # Exclude Python bytecode and cache directories from source and wheel builds.
 global-exclude *.py[cod]

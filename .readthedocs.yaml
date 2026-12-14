@@ -7,11 +7,9 @@ build:
 
 python:
   install:
-    # One resolution, from pyproject.toml's extras. The `docs/requirements.txt`
-    # that used to be installed first re-declared torch, rdkit, pandas, ase and
-    # torchani with floors that contradicted pyproject.toml, so Read the Docs
-    # and CI could build against different versions of the package they
-    # document.
+    # Single dependency resolution from pyproject.toml's extras (including
+    # furo, sphinx-copybutton, sphinx-design, sphinx-autodoc-typehints, and
+    # nbsphinx via `docs`, plus `ase` and `ani` for full autodoc import coverage).
     - method: pip
       path: .
       extra_requirements:
@@ -19,12 +17,9 @@ python:
         - ani
         - docs
 
-# conda:
-#   environment: installation.yml
-
 sphinx:
   configuration: docs/source/conf.py
-  fail_on_warning: false
+  fail_on_warning: true
 
 formats:
   - pdf

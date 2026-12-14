@@ -6,8 +6,8 @@ We provide security updates for the following versions:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 3.0.x   | :white_check_mark: |
-| < 3.0   | :x:                |
+| 4.0.x   | :white_check_mark: |
+| < 4.0   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -15,8 +15,8 @@ If you discover a security vulnerability in Auto3D, please report it responsibly
 
 ### How to Report
 
-1. **Do NOT open a public issue** for security vulnerabilities
-2. Email the maintainers directly at: isayev@andrew.cmu.edu
+1. **Do NOT open a public issue** for security vulnerabilities.
+2. Email the maintainers directly at: `isayev@andrew.cmu.edu`.
 3. Include:
    - Description of the vulnerability
    - Steps to reproduce
@@ -32,8 +32,8 @@ If you discover a security vulnerability in Auto3D, please report it responsibly
 ### Severity Levels
 
 | Level | Description | Response Time |
-|-------|-------------|---------------|
-| Critical | Remote code execution, data loss | 24-48 hours |
+|---|---|---|
+| Critical | Remote code execution, data loss | 24–48 hours |
 | High | Privilege escalation, DoS | 1 week |
 | Medium | Information disclosure | 2 weeks |
 | Low | Minor issues | Next release |
@@ -42,20 +42,57 @@ If you discover a security vulnerability in Auto3D, please report it responsibly
 
 When using Auto3D:
 
-1. **Keep updated**: Use the latest version
-2. **Validate inputs**: Sanitize SMILES strings from untrusted sources
-3. **Secure custom models**: Only load models from trusted sources
-4. **Environment**: Run in isolated environments for untrusted data
+1. **Keep updated**: Use the latest `4.0.x` release.
+2. **Validate untrusted inputs**: Run `auto3d validate` / `validate_input` before processing untrusted SMILES/SDF files.
+3. **Only load trusted custom potentials**: Prefer TorchScript archives and never load untrusted `.pt` files.
+4. **Isolate untrusted workloads**: Run in sandboxed or containerized environments with least-privilege filesystem permissions.
+5. **Use offline mode on air-gapped hosts**: Pre-populate `~/.cache/aimnet` (or `AIMNET_CACHE_DIR`) via `auto3d potentials fetch` and run with `--offline` / `AUTO3D_OFFLINE=1`.
 
-## Known Security Considerations
+## Security Model & Known Considerations
 
-### Custom Neural Network Models
+### Custom Potential Loader (`potential="/path/to/model.pt"`)
 
-Loading custom PyTorch models via `optimizing_engine="/path/to/model.pt"` uses `torch.load()`, which can execute arbitrary code. Only load models from trusted sources.
+When loading a user-supplied PyTorch model file via `potential="/path/to/model.pt"`
+(or `--potential /path/to/model.pt` / `load_potential(str(Path(...)))`),
+`Auto3D.engines.potentials.backends.custom.load_custom_module` follows a strict
+two-step loading sequence:
 
-### File Paths
+1. **TorchScript first**: Attempts `torch.jit.load(path, map_location=device)`.
+2. **Eager fallback with warning**: If the file is not a TorchScript archive
+   (`RuntimeError`), Auto3D emits a `UserWarning` explicitly noting that pickle
+   deserialization can execute arbitrary code, then loads the file via
+   `torch.load(path, map_location=device, weights_only=False)` and verifies that
+   the result is an `nn.Module` satisfying the `CustomModule` contract
+   (`coord_pad`, `species_pad`, and `forward(self, coords, species, charges) -> energies`).
 
-Auto3D reads and writes files based on user-provided paths. Ensure proper access controls in multi-user environments.
+Only load custom `.pt` model files from trusted sources.
+
+### CWD-Hijack-Safe Potential Resolution
+
+`PotentialRegistry.resolve` enforces a fixed resolution precedence designed to
+prevent current-working-directory hijacking:
+
+1. **Explicit local filesystem paths** (absolute paths or strings containing
+   path separators such as `./model.pt` or `/path/to/model.pt`) resolve strictly
+   as existing regular files; directories are rejected.
+2. **Registered single potentials and aliases** (built-ins such as `ani2x`,
+   `ani2xt`, and installed `auto3d.potentials` plugins) are matched next.
+3. **Registered potential families** (such as `aimnet2`, `aimnet2-2025`,
+   `aimnet2-nse`, `aimnet2-pd`) are matched **before** checking the current
+   working directory — so a hostile file named `aimnet2` or `ani2x` in the CWD
+   cannot shadow a built-in potential.
+4. **Bare CWD filenames** are checked only when no registered potential or
+   family matches, and only regular files are accepted (directories are rejected).
+
+### Downloaded Model Weights & Filesystem Safety
+
+- **Checksum verification**: AIMNet2 weight artifacts cached in `~/.cache/aimnet`
+  (or `AIMNET_CACHE_DIR`) are verified against their registry SHA-256 digests
+  using stdlib `hashlib` before loading.
+- **Atomic writes & path guards**: Output files are written atomically via
+  temporary siblings, existing targets are refused unless `overwrite=True` /
+  `--force`, and `job_name` rejects path separators, control characters, and
+  `..` traversal components.
 
 ## Acknowledgments
 

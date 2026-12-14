@@ -11,7 +11,7 @@ from typing import TypeAlias
 
 from rdkit import Chem
 
-from Auto3D.domain.energy import distinct_temperatures
+from Auto3D.domain.energy import clear_relative_energies, distinct_temperatures
 from Auto3D.domain.filtering import (
     ConformerFilter,
     DropReason,
@@ -21,19 +21,20 @@ from Auto3D.domain.filtering import (
 )
 from Auto3D.domain.multiplicity import resolve_multiplicity
 from Auto3D.domain.properties import (
-    E_REL_PROP,
-    E_TAUTOMER_REL_PROP,
-    E_TOT_PROP,
     ENERGY_BASIS_SPECS,
-    G_HARTREE_PROP,
-    G_REL_PROP,
     EnergyBasis,
+    PropertyKey,
+    clear_prop,
     converged_or_unfiltered,
     has_convergence_flag,
+    opt_succeeded_or_unfiltered,
     read_energy_hartree,
+    set_relative_energy,
+    set_tautomer_rel,
     thermo_succeeded_or_unfiltered,
 )
 from Auto3D.domain.stereo import formula_key
+from Auto3D.foundation.config import SelectionConfig
 from Auto3D.foundation.constants import (
     DEFAULT_DUPLICATE_ENERGY_TOL_EV,
     DEFAULT_ENERGY_CLUSTER_WINDOW_EV,
@@ -88,6 +89,15 @@ class EnergyWindow:
 Selector: TypeAlias = TopK | EnergyWindow
 
 
+def selector_from_config(selection: SelectionConfig) -> Selector:
+    """Convert a validated :class:`SelectionConfig` into :class:`TopK` or :class:`EnergyWindow`."""
+    if selection.top_k is not None:
+        return TopK(selection.top_k)
+    if selection.window_kcal_mol is not None:
+        return EnergyWindow(selection.window_kcal_mol)
+    raise ConfigurationError("SelectionConfig must specify either top_k or window_kcal_mol.")
+
+
 @dataclass(frozen=True, slots=True)
 class RankingResult:
     """Result of conformer ranking with selected molecules and aggregate drop counts."""
@@ -109,6 +119,21 @@ def _log_empty_group(name: str, local_dropped: dict[DropReason, int]) -> None:
     else:
         summary = FilterResult(kept=[], dropped=local_dropped).summary()
         logger.info("No structure selected for %s: %s.", name, summary)
+
+
+def _resolve_selector_and_rmsd(
+    selector: Selector | SelectionConfig,
+    rmsd_tol: float | None,
+) -> tuple[Selector, float]:
+    if isinstance(selector, SelectionConfig):
+        resolved_selector = selector_from_config(selector)
+        resolved_rmsd = selector.rmsd_tol if rmsd_tol is None else rmsd_tol
+        return resolved_selector, resolved_rmsd
+    if not isinstance(selector, (TopK, EnergyWindow)):
+        raise ConfigurationError(
+            f"selector must be TopK, EnergyWindow, or SelectionConfig, got {type(selector).__name__}"
+        )
+    return selector, DEFAULT_RMSD_TOL if rmsd_tol is None else rmsd_tol
 
 
 def _validate_ranking_args(
@@ -139,43 +164,47 @@ def _stamp_selected_group(
 ) -> None:
     """Stamp exact Hartree-derived relative energy and clear the opposite basis's relative prop."""
     spec = ENERGY_BASIS_SPECS[basis]
-    other_rel_prop = E_REL_PROP if spec.rel_prop == G_REL_PROP else G_REL_PROP
+    other_rel_prop = (
+        PropertyKey.E_REL_KCAL_MOL
+        if spec.rel_prop == PropertyKey.G_REL_KCAL_MOL
+        else PropertyKey.G_REL_KCAL_MOL
+    )
     ref_ha = read_energy_hartree(group[0], basis=basis)
 
     for mol in group:
         rel_kcal = (read_energy_hartree(mol, basis=basis) - ref_ha) * HARTREE_TO_KCAL_PER_MOL
-        mol.SetProp(spec.rel_prop, str(rel_kcal))
-        if mol.HasProp(other_rel_prop):
-            mol.ClearProp(other_rel_prop)
+        set_relative_energy(mol, rel_kcal, basis=basis)
+        clear_prop(mol, other_rel_prop)
         if strip_suffixes and mol.HasProp("_Name"):
             mol.SetProp("_Name", species_id(mol.GetProp("_Name")))
 
 
 def rank_conformers(
     mols: Iterable[Chem.Mol | None],
-    selector: Selector,
+    selector: Selector | SelectionConfig,
     *,
     basis: EnergyBasis = EnergyBasis.ELECTRONIC,
     conformer_filter: ConformerFilter | None = None,
-    rmsd_tol: float = DEFAULT_RMSD_TOL,
+    rmsd_tol: float | None = None,
     duplicate_energy_tol: float = DEFAULT_DUPLICATE_ENERGY_TOL_EV,
     energy_cluster_window: float = DEFAULT_ENERGY_CLUSTER_WINDOW_EV,
     strip_suffixes: bool = True,
 ) -> RankingResult:
     """Rank and select conformers per species group in pure Python (preserving group order).
 
-    Pre-skips ``Converged=False`` and failed-thermo records before reading the
-    ranking-basis energy, enforces uniform ``T_K`` per group under ``GIBBS``,
-    uses exact Hartree differences with a 2-ULP inclusive window tolerance, and
-    stamps ``E_rel(kcal/mol)`` or ``G_rel(kcal/mol)`` directly.
+    Pre-skips ``converged=false``, ``opt_failed``, and ``thermo_failed`` records before
+    reading the ranking-basis energy, enforces uniform ``temperature_k`` per group under
+    ``GIBBS``, uses exact Hartree differences with a 2-ULP inclusive window tolerance,
+    and stamps ``e_rel_kcal_mol`` or ``g_rel_kcal_mol`` directly.
     """
-    _validate_ranking_args(selector, basis, conformer_filter, rmsd_tol)
+    resolved_selector, resolved_rmsd = _resolve_selector_and_rmsd(selector, rmsd_tol)
+    _validate_ranking_args(resolved_selector, basis, conformer_filter, resolved_rmsd)
     spec = ENERGY_BASIS_SPECS[basis]
     active_filter: ConformerFilter = (
         conformer_filter
         if conformer_filter is not None
         else RMSDConformerFilter(
-            rmsd_tol=rmsd_tol,
+            rmsd_tol=resolved_rmsd,
             energy_tol=duplicate_energy_tol,
             energy_cluster_window=energy_cluster_window,
         )
@@ -196,7 +225,7 @@ def rank_conformers(
             continue
         n_input_records += 1
 
-        if not converged_or_unfiltered(mol):
+        if not converged_or_unfiltered(mol) or not opt_succeeded_or_unfiltered(mol):
             n_unconverged += 1
             continue
         if not thermo_succeeded_or_unfiltered(mol):
@@ -211,14 +240,14 @@ def rank_conformers(
         except KeyError as exc:
             label = f" ({raw_name})" if raw_name else ""
             raise InputValidationError(
-                f"Record {position}{label} has no {spec.prop!r} property; "
+                f"Record {position}{label} has no {spec.prop.value!r} property; "
                 f"ranking by {basis.value!r} requires a finite energy on every record."
             ) from exc
         except ValueError as exc:
             raw_val = mol.GetProp(spec.prop) if mol.HasProp(spec.prop) else None
             label = f" ({raw_name})" if raw_name else ""
             raise InputValidationError(
-                f"Record {position}{label} has unreadable {spec.prop!r} value {raw_val!r}; "
+                f"Record {position}{label} has unreadable {spec.prop.value!r} value {raw_val!r}; "
                 "every record requires a finite numeric energy."
             ) from exc
 
@@ -227,9 +256,10 @@ def rank_conformers(
 
     if n_unflagged:
         logger.info(
-            "%d of %d record(s) carry no 'Converged' property; not filtered on convergence.",
+            "%d of %d record(s) carry no %r property; not filtered on convergence.",
             n_unflagged,
             n_input_records,
+            PropertyKey.CONVERGED.value,
         )
 
     for reason, count in (
@@ -250,14 +280,14 @@ def rank_conformers(
             if n_temps > 1:
                 raise InputValidationError(
                     f"Records for {group_name!r} span multiple temperatures "
-                    f"({', '.join(temp_labels)}); ranking by {G_HARTREE_PROP!r} requires "
-                    "a uniform temperature per group because G(T) carries a -T*S term."
+                    f"({', '.join(temp_labels)}); ranking by {PropertyKey.G_HARTREE.value!r} "
+                    "requires a uniform temperature per group because G(T) carries a -T*S term."
                 )
 
         local_dropped: dict[DropReason, int] = {}
         group_selected: list[Chem.Mol] = []
 
-        if isinstance(selector, TopK) and selector.k == 1:
+        if isinstance(resolved_selector, TopK) and resolved_selector.k == 1:
             for mol in ordered_mols:
                 drop_reason = validity_drop_reason(mol)
                 if drop_reason is None:
@@ -268,8 +298,8 @@ def rank_conformers(
             filter_result = active_filter.filter(ordered_mols, basis=basis)
             _merge_drops(local_dropped, filter_result.dropped)
             ranked = sorted(filter_result.kept, key=lambda m: read_energy_hartree(m, basis=basis))
-            if isinstance(selector, TopK):
-                group_selected = ranked[: selector.k]
+            if isinstance(resolved_selector, TopK):
+                group_selected = ranked[: resolved_selector.k]
             else:
                 if ranked:
                     ref_ha = read_energy_hartree(ranked[0], basis=basis)
@@ -278,7 +308,7 @@ def rank_conformers(
                         rel_kcal = (
                             read_energy_hartree(mol, basis=basis) - ref_ha
                         ) * HARTREE_TO_KCAL_PER_MOL
-                        if rel_kcal <= selector.kcal_per_mol + boundary_tol:
+                        if rel_kcal <= resolved_selector.kcal_per_mol + boundary_tol:
                             group_selected.append(mol)
                         else:
                             break
@@ -308,12 +338,12 @@ def rank_conformers(
 def rank_sdf(
     input_path: str | Path,
     out_path: str | Path,
-    selector: Selector,
+    selector: Selector | SelectionConfig,
     *,
     basis: EnergyBasis = EnergyBasis.ELECTRONIC,
     overwrite: bool = False,
     conformer_filter: ConformerFilter | None = None,
-    rmsd_tol: float = DEFAULT_RMSD_TOL,
+    rmsd_tol: float | None = None,
     duplicate_energy_tol: float = DEFAULT_DUPLICATE_ENERGY_TOL_EV,
     energy_cluster_window: float = DEFAULT_ENERGY_CLUSTER_WINDOW_EV,
     strip_suffixes: bool = True,
@@ -321,15 +351,16 @@ def rank_sdf(
     """Rank conformers from ``input_path`` SDF and write survivors atomically to ``out_path``."""
     check_output_not_input(input_path, out_path)
     check_output_overwrite(out_path, overwrite=overwrite)
-    _validate_ranking_args(selector, basis, conformer_filter, rmsd_tol)
+    resolved_selector, resolved_rmsd = _resolve_selector_and_rmsd(selector, rmsd_tol)
+    _validate_ranking_args(resolved_selector, basis, conformer_filter, resolved_rmsd)
 
     with open_sdf(input_path, remove_hs=False) as supplier:
         result = rank_conformers(
             supplier,
-            selector,
+            resolved_selector,
             basis=basis,
             conformer_filter=conformer_filter,
-            rmsd_tol=rmsd_tol,
+            rmsd_tol=resolved_rmsd,
             duplicate_energy_tol=duplicate_energy_tol,
             energy_cluster_window=energy_cluster_window,
             strip_suffixes=strip_suffixes,
@@ -353,18 +384,23 @@ def _tautomer_identity(mol: Chem.Mol, raw_title: str) -> tuple[str, str]:
 
 def select_tautomers_mols(
     mols: Iterable[Chem.Mol | None],
-    selector: Selector,
+    selector: Selector | SelectionConfig,
+    *,
+    basis: EnergyBasis = EnergyBasis.ELECTRONIC,
 ) -> list[Chem.Mol]:
     """Select the lowest-energy distinct tautomers per ``(base_id, formula, charge, mult)``.
 
     Collapses conformers of each distinct tautomer to its lowest-energy representative
-    before applying ``TopK`` or ``EnergyWindow`` slicing (exact Hartree differences with
-    a 2-ULP inclusive window tolerance), preserving input group order.
+    under ``basis`` (electronic ``e_hartree`` or Gibbs ``g_hartree``) before applying
+    ``TopK`` or ``EnergyWindow`` slicing (exact Hartree differences with a 2-ULP
+    inclusive window tolerance), enforcing uniform ``temperature_k`` under ``GIBBS``,
+    stamping :attr:`PropertyKey.TAUTOMER_REL_KCAL_MOL`, and preserving input group order.
     """
-    if not isinstance(selector, (TopK, EnergyWindow)):
-        raise ConfigurationError(
-            f"selector must be TopK or EnergyWindow, got {type(selector).__name__}"
-        )
+    resolved_selector, _ = _resolve_selector_and_rmsd(selector, None)
+    if basis not in ENERGY_BASIS_SPECS:
+        valid = ", ".join(b.value for b in EnergyBasis)
+        raise ConfigurationError(f"basis must be one of ({valid}), got {basis!r}")
+    spec = ENERGY_BASIS_SPECS[basis]
 
     # base_id -> (formula, charge, mult) -> list[(energy_ha, mol, taut_key)]
     by_base_id: dict[
@@ -376,17 +412,20 @@ def select_tautomers_mols(
     for mol in mols:
         if mol is None or has_dummy_atoms(mol):
             continue
-        if not converged_or_unfiltered(mol) or not thermo_succeeded_or_unfiltered(mol):
+        if (
+            not converged_or_unfiltered(mol)
+            or not opt_succeeded_or_unfiltered(mol)
+            or not thermo_succeeded_or_unfiltered(mol)
+        ):
             n_unconverged += 1
             continue
         try:
-            energy_ha = read_energy_hartree(mol, basis=EnergyBasis.ELECTRONIC)
+            energy_ha = read_energy_hartree(mol, basis=basis)
         except (KeyError, ValueError):
             n_bad_energy += 1
             continue
 
-        if mol.HasProp(E_REL_PROP):
-            mol.ClearProp(E_REL_PROP)
+        clear_relative_energies((mol,))
 
         raw_title = record_name(mol)
         base_id = strip_taut_suffix(raw_title)
@@ -409,7 +448,7 @@ def select_tautomers_mols(
         logger.warning(
             "Skipped %d record(s) with missing or non-finite %r during tautomer selection.",
             n_bad_energy,
-            E_TOT_PROP,
+            spec.prop.value,
         )
 
     selected: list[Chem.Mol] = []
@@ -423,6 +462,16 @@ def select_tautomers_mols(
             )
 
         for records in partitions.values():
+            if basis == EnergyBasis.GIBBS:
+                n_temps, temp_labels = distinct_temperatures([mol for _, mol, _ in records])
+                if n_temps > 1:
+                    raise InputValidationError(
+                        f"Tautomer records for {base_id!r} span multiple temperatures "
+                        f"({', '.join(temp_labels)}); selecting by "
+                        f"{PropertyKey.G_HARTREE.value!r} requires a uniform temperature per "
+                        "group because G(T) carries a -T*S term."
+                    )
+
             records.sort(key=lambda item: item[0])
 
             best_by_tautomer: list[tuple[float, Chem.Mol]] = []
@@ -434,22 +483,34 @@ def select_tautomers_mols(
                 best_by_tautomer.append((energy_ha, mol))
 
             ref_ha = best_by_tautomer[0][0]
-            if isinstance(selector, TopK):
-                chosen = best_by_tautomer[: selector.k]
+            if isinstance(resolved_selector, TopK):
+                chosen = best_by_tautomer[: resolved_selector.k]
             else:
                 boundary_tol = 2.0 * math.ulp(abs(ref_ha)) * HARTREE_TO_KCAL_PER_MOL
                 chosen = []
                 for energy_ha, mol in best_by_tautomer:
                     rel_kcal = (energy_ha - ref_ha) * HARTREE_TO_KCAL_PER_MOL
-                    if rel_kcal <= selector.kcal_per_mol + boundary_tol:
+                    if rel_kcal <= resolved_selector.kcal_per_mol + boundary_tol:
                         chosen.append((energy_ha, mol))
                     else:
                         break
 
             for energy_ha, mol in chosen:
                 rel_kcal = (energy_ha - ref_ha) * HARTREE_TO_KCAL_PER_MOL
-                mol.SetProp(E_TAUTOMER_REL_PROP, str(rel_kcal))
+                set_tautomer_rel(mol, rel_kcal)
                 mol.SetProp("_Name", base_id)
                 selected.append(mol)
 
     return selected
+
+
+__all__ = [
+    "EnergyWindow",
+    "RankingResult",
+    "Selector",
+    "TopK",
+    "rank_conformers",
+    "rank_sdf",
+    "select_tautomers_mols",
+    "selector_from_config",
+]

@@ -55,9 +55,12 @@ ani = [
     "torchani>=2.8",
 ]
 ase = [
-    # Optional ASE interop only (Auto3DCalculator / ASEBFGSRelaxer in
-    # Auto3D.engines.thermo.ase_bridge); native thermochemistry is ASE-free.
+    # Optional ASE interop only (Auto3D.ase / Auto3D.engines.thermo.ase_bridge);
+    # native thermochemistry is ASE-free.
     "ase>=3.23.0",
+]
+tui = [
+    "textual>=3.0.0",
 ]
 dev = [
     "pytest>=7.0",
@@ -72,11 +75,14 @@ dev = [
 ]
 docs = [
     "sphinx>=7.1.0",
-    "sphinx-rtd-theme>=2.0.0",
+    "furo>=2024.8",
+    "sphinx-copybutton>=0.5",
+    "sphinx-design>=0.6",
+    "sphinx-autodoc-typehints>=2.0",
     "nbsphinx>=0.9.0",
 ]
 all = [
-    "Auto3D[ani,ase,dev,docs]",
+    "Auto3D[ani,ase,tui,dev,docs]",
 ]
 
 [project.scripts]
@@ -93,7 +99,7 @@ Changelog = "https://github.com/isayevlab/Auto3D_pkg/releases"
 where = ["src"]
 
 [tool.setuptools.package-data]
-Auto3D = ["engines/potentials/backends/*.pt", "py.typed"]
+Auto3D = ["engines/potentials/backends/*.pt", "cli/tui/*.tcss", "py.typed"]
 
 [tool.ruff]
 line-length = 100
@@ -134,8 +140,6 @@ ignore = [
     "C417",   # map usage (sometimes clearer than list comprehension)
     "UP031",  # format specifiers (% format is fine for simple cases)
 ]
-
-[tool.ruff.lint.per-file-ignores]
 
 [tool.ruff.lint.isort]
 known-first-party = ["Auto3D"]

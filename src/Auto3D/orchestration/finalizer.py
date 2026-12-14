@@ -1,23 +1,25 @@
-"""Standalone streaming output combination, reordering, ID decoding, and reconciliation."""
+"""Standalone streaming output combination, reordering, ID decoding, and single-pass reconciliation."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
+from Auto3D.foundation.events import StageId
 from Auto3D.foundation.exceptions import OptimizationError
 from Auto3D.foundation.fs import is_same_path
 from Auto3D.foundation.logging import get_logger
-from Auto3D.io.records import decode_ids
+from Auto3D.foundation.properties import PropertyKey
+from Auto3D.io.records import decode_ids, record_name, species_id, strip_taut_suffix
 from Auto3D.io.results import ConformerResult, FailedRecord
-from Auto3D.io.sdf import (
-    SdfBoundaryTracker,
-    count_sdf_output,
-    reconcile_ids,
-    reorder_sdf,
-)
+from Auto3D.io.sdf import SdfBoundaryTracker, open_sdf, reorder_sdf
 from Auto3D.orchestration.workspace import ChunkPlan
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "OutputFinalizer",
+]
 
 
 def _format_duration(elapsed_seconds: float) -> str:
@@ -29,6 +31,39 @@ def _format_duration(elapsed_seconds: float) -> str:
     return f"{minutes} minute(s) {seconds} second(s)"
 
 
+def _count_and_reconcile(
+    sdf_path: Path,
+    expected_ids: Sequence[str],
+    *,
+    strip_tautomers: bool,
+) -> tuple[int, int, list[str]]:
+    """Count unique molecules/conformers and find missing expected IDs in one SDF pass."""
+    present: set[str] = set()
+    n_conformers = 0
+    if sdf_path.exists():
+        with open_sdf(sdf_path, remove_hs=False) as supplier:
+            for idx, mol in enumerate(supplier):
+                if mol is None:
+                    logger.warning("Skipping output SDF record at index %d: failed to parse", idx)
+                    continue
+                n_conformers += 1
+                name = record_name(mol)
+                if not name and mol.HasProp(PropertyKey.ID):
+                    raw_id = str(mol.GetProp(PropertyKey.ID)).strip()
+                    name = species_id(raw_id) if raw_id else ""
+                if strip_tautomers:
+                    name = strip_taut_suffix(name)
+                present.add(name)
+
+    missing: list[str] = []
+    seen: set[str] = set()
+    for mol_id in expected_ids:
+        if mol_id not in present and mol_id not in seen:
+            missing.append(mol_id)
+            seen.add(mol_id)
+    return len(present), n_conformers, missing
+
+
 class OutputFinalizer:
     """Streams chunk outputs into one ordered, decoded SDF and reconciles missing inputs."""
 
@@ -38,9 +73,10 @@ class OutputFinalizer:
         *,
         elapsed_seconds: float,
         strip_tautomers: bool,
+        potential: str | None = None,
         overwrite: bool = False,
     ) -> ConformerResult:
-        """Combine chunk outputs, reorder, decode IDs atomically, count, and reconcile failures."""
+        """Combine chunk outputs, reorder, decode IDs atomically, count, and reconcile in one pass."""
         combined_path = self._stream_combine(plan)
         try:
             encoded_order = [
@@ -59,20 +95,21 @@ class OutputFinalizer:
         finally:
             combined_path.unlink(missing_ok=True)
 
-        n_molecules, n_conformers = count_sdf_output(
+        n_molecules, n_conformers, missing_ids = _count_and_reconcile(
             decoded_path,
-            strip_tautomers=strip_tautomers,
-        )
-        missing_ids = reconcile_ids(
             plan.expected_ids,
-            decoded_path,
             strip_tautomers=strip_tautomers,
         )
         failures = tuple(
-            FailedRecord(id=mol_id, reason="no_conformers_produced") for mol_id in missing_ids
+            FailedRecord(
+                id=mol_id,
+                reason="no_conformers_produced",
+                stage=StageId.FINALIZE.value,
+                source_index=plan.id_mapping.get(mol_id),
+            )
+            for mol_id in missing_ids
         )
 
-        logger.info("Energy unit: Hartree if implicit.")
         logger.info("Program running time: %s", _format_duration(elapsed_seconds))
         logger.info("Output path: %s", decoded_path)
         if failures:
@@ -90,6 +127,7 @@ class OutputFinalizer:
             failures=failures,
             elapsed_seconds=elapsed_seconds,
             job_dir=plan.job_dir,
+            potential=potential,
         )
 
     @staticmethod

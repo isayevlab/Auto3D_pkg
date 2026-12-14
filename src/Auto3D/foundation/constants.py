@@ -21,20 +21,26 @@ HARTREE_TO_KCAL_PER_MOL: Final[float] = HARTREE_TO_EV * EV_TO_KCAL_PER_MOL
 KCAL_PER_MOL_TO_EV: Final[float] = 1.0 / EV_TO_KCAL_PER_MOL
 EV_PER_WAVENUMBER: Final[float] = 1.0 / 8065.543937  # eV per cm^-1 (CODATA 2018)
 HARTREE_TO_JOULE: Final[float] = HARTREE_TO_EV * ELECTRON_CHARGE_C
+HARTREE_TO_KJ_PER_MOL: Final[float] = HARTREE_TO_JOULE * AVOGADRO / 1000.0  # kJ/mol per Hartree
 GAS_CONSTANT_EV_PER_K: Final[float] = BOLTZMANN_K / ELECTRON_CHARGE_C  # k_B in eV/K
+R_KCAL_PER_MOL_K: Final[float] = AVOGADRO * BOLTZMANN_K / 4184.0  # kcal/(mol*K), CODATA 2018
 
 # Thermodynamic standard state
 STANDARD_PRESSURE_PA: Final[float] = 101325.0  # Pa (1 atm)
 STANDARD_TEMPERATURE_K: Final[float] = 298.15  # K
 STANDARD_STATE_LABEL: Final[str] = "1 atm"
 
-# Core optimization, deduplication, and process defaults
+# Core optimization, thermochemistry, embedding, deduplication, and process defaults
 DEFAULT_RMSD_TOL: Final[float] = 0.3  # Angstrom, heavy-atom duplicate threshold
 DEFAULT_FORCE_TOL: Final[float] = 0.01  # eV/Angstrom, conformer optimization gate
 DEFAULT_THERMO_FORCE_TOL: Final[float] = 2e-4  # eV/Angstrom, stationary-point gate for Hessian
+DEFAULT_LOW_FREQ_CUTOFF_CM: Final[float] = 100.0  # cm^-1, qRRHO low-frequency cutoff
+DEFAULT_IMAG_CUTOFF_CM: Final[float] = 50.0  # cm^-1, imaginary-mode saddle-point threshold
 DEFAULT_MAX_STEPS: Final[int] = 2000  # maximum optimization steps per structure
 DEFAULT_PATIENCE: Final[int] = 250  # steps without force decrease before dropping
 DEFAULT_BATCH_ATOMS: Final[int] = 1024  # default atoms per optimization batch (per GB)
+DEFAULT_RANDOM_SEED: Final[int] = 42  # default RNG seed for conformer embedding
+DEFAULT_EMBED_TIMEOUT_S: Final[int] = 60  # seconds, per-molecule RDKit ETKDG timeout
 DEFAULT_DUPLICATE_ENERGY_TOL_EV: Final[float] = 0.01  # eV, energy gate for RMSD dedup
 DEFAULT_ENERGY_CLUSTER_WINDOW_EV: Final[float] = 0.1  # eV, pre-clustering energy window
 MAX_SCALED_BATCH_ATOMS: Final[int] = 16384  # ceiling on memory-scaled atom batch size

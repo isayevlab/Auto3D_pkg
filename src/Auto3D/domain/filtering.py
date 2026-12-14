@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Final, Protocol, runtime_checkable
 
 from rdkit import Chem
 from rdkit.Chem import rdMolAlign
@@ -13,7 +13,9 @@ from rdkit.Chem import rdMolAlign
 from Auto3D.domain.geometry import check_connectivity
 from Auto3D.domain.properties import (
     EnergyBasis,
+    PropertyKey,
     converged_or_unfiltered,
+    opt_succeeded_or_unfiltered,
     thermo_succeeded_or_unfiltered,
     try_energy_ev,
 )
@@ -39,8 +41,10 @@ class DropReason(StrEnum):
 
 _REASON_PHRASES: Final[dict[DropReason, str]] = {
     DropReason.UNPARSED: "unparseable by RDKit",
-    DropReason.UNCONVERGED: "marked Converged=false",
-    DropReason.THERMO_FAILED: "not a minimum (Thermo_failed is set)",
+    DropReason.UNCONVERGED: (
+        f"marked {PropertyKey.CONVERGED.value}=false or {PropertyKey.OPT_FAILED.value} is set"
+    ),
+    DropReason.THERMO_FAILED: f"not a minimum ({PropertyKey.THERMO_FAILED.value} is set)",
     DropReason.STEREOCHEMISTRY: "changed stereochemistry during optimization",
     DropReason.CONNECTIVITY: "have broken or newly formed bonds",
     DropReason.DUPLICATE: "duplicates of a kept conformer",
@@ -75,9 +79,9 @@ class FilterResult:
 def validity_drop_reason(mol: Chem.Mol) -> DropReason | None:
     """Return the first validity check ``mol`` fails, or ``None`` if valid.
 
-    Short-circuit order: convergence, thermochemistry, stereochemistry, connectivity.
+    Short-circuit order: convergence/opt_failed, thermochemistry, stereochemistry, connectivity.
     """
-    if not converged_or_unfiltered(mol):
+    if not converged_or_unfiltered(mol) or not opt_succeeded_or_unfiltered(mol):
         return DropReason.UNCONVERGED
     if not thermo_succeeded_or_unfiltered(mol):
         return DropReason.THERMO_FAILED
@@ -191,8 +195,9 @@ def _filter_within_cluster(
     return unique
 
 
+@runtime_checkable
 class ConformerFilter(Protocol):
-    """Structural protocol for conformer validity and deduplication filters."""
+    """Runtime-checkable structural protocol for conformer validity and deduplication filters."""
 
     def filter(
         self,
@@ -283,3 +288,13 @@ def filter_conformers(
         energy_tol=energy_tol,
         energy_cluster_window=energy_cluster_window,
     ).filter(mols, basis=basis)
+
+
+__all__ = [
+    "ConformerFilter",
+    "DropReason",
+    "FilterResult",
+    "RMSDConformerFilter",
+    "filter_conformers",
+    "validity_drop_reason",
+]

@@ -9,8 +9,8 @@ import torch
 import torch.nn as nn
 
 from Auto3D.engines.potentials.batch import MolecularBatch
-from Auto3D.engines.potentials.spec import BackendSpec
-from Auto3D.foundation.exceptions import NumericalError
+from Auto3D.engines.potentials.spec import PotentialSpec
+from Auto3D.foundation.exceptions import ConfigurationError, NumericalError
 from Auto3D.foundation.logging import get_logger
 
 logger = get_logger(__name__)
@@ -24,7 +24,7 @@ class Potential(Protocol):
     """Unified interface implemented by all neural network potential backends."""
 
     @property
-    def spec(self) -> BackendSpec: ...
+    def spec(self) -> PotentialSpec: ...
 
     @property
     def device(self) -> torch.device: ...
@@ -140,7 +140,7 @@ class BaseAutogradPotential:
 
     def __init__(
         self,
-        spec: BackendSpec,
+        spec: PotentialSpec,
         model: nn.Module,
         device: torch.device,
         *,
@@ -166,7 +166,7 @@ class BaseAutogradPotential:
         self._model: nn.Module = model
 
     @property
-    def spec(self) -> BackendSpec:
+    def spec(self) -> PotentialSpec:
         return self._spec
 
     @property
@@ -256,6 +256,10 @@ class BaseAutogradPotential:
 
     def to_double(self) -> None:
         """Promote wrapped module weights to float64 in place."""
+        if not self._spec.capabilities.supports_fp64:
+            raise ConfigurationError(
+                f"Potential {self._spec.name!r} does not support float64 (fp64) precision."
+            )
         self._model.double()
         self._dtype = torch.float64
 

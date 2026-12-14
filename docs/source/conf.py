@@ -1,90 +1,163 @@
-# Configuration file for the Sphinx documentation builder.
-#
-# For the full list of built-in configuration values, see the documentation:
-# https://www.sphinx-doc.org/en/master/usage/configuration.html
+"""Sphinx configuration for the Auto3D 4.0 documentation."""
+
+from __future__ import annotations
 
 import sys
+from importlib.metadata import version as get_version
 from pathlib import Path
 
-# Add src to path for autodoc
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / 'src'))
+# Ensure in-tree package sources are importable for autodoc/autosummary.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 # -- Project information -----------------------------------------------------
-# https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
-project = 'Auto3D'
-copyright = 'IsayevLab'
-author = 'Zhen Liu; Tetiana Zubatiuk; Adrian Roitberg; Olexandr Isayev'
+project = "Auto3D"
+copyright = "IsayevLab"
+author = "Zhen Liu; Tetiana Zubatiuk; Adrian Roitberg; Olexandr Isayev"
 
-# Dynamic version from package
 try:
-    from importlib.metadata import version as get_version
-    release = get_version('Auto3D')
+    release = get_version("Auto3D")
 except Exception:
-    release = 'dev'
+    release = "4.0.0"
 
-version = '.'.join(release.split('.')[:2])
+version = ".".join(release.split(".")[:2])
 
 # -- General configuration ---------------------------------------------------
-# https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
+
 extensions = [
-    'sphinx.ext.duration',
-    'sphinx.ext.doctest',
-    'sphinx.ext.autodoc',
-    'sphinx.ext.autosummary',
-    'sphinx.ext.intersphinx',
-    'sphinx.ext.napoleon',
-    'nbsphinx',
+    "sphinx.ext.autodoc",
+    "sphinx.ext.autosummary",
+    "sphinx.ext.napoleon",
+    "sphinx.ext.intersphinx",
+    "sphinx.ext.viewcode",
+    "sphinx_copybutton",
+    "sphinx_design",
+    "sphinx_autodoc_typehints",
+    "nbsphinx",
 ]
+
+templates_path = ["_templates"]
+
+exclude_patterns = [
+    "_build",
+    "Thumbs.db",
+    ".DS_Store",
+    "example/README.md",
+    "example/files/**",
+    "example/*.py",
+    "example/.ipynb_checkpoints",
+]
+
+# -- Intersphinx -------------------------------------------------------------
 
 intersphinx_mapping = {
-    'python': ('https://docs.python.org/3/', None),
-    'sphinx': ('https://www.sphinx-doc.org/en/master/', None),
+    "python": ("https://docs.python.org/3", None),
+    "numpy": ("https://numpy.org/doc/stable/", None),
+    "torch": ("https://docs.pytorch.org/docs/stable/", None),
+    "pydantic": ("https://pydantic.dev/docs/validation/latest/", None),
 }
-intersphinx_disabled_domains = ['std']
+intersphinx_disabled_domains = ["std"]
 
-# External pages that rot. The weekly link check is allowed to be red; a pattern
-# goes here with the reason, never a suppression in the workflow.
+# External links that block automated link checkers.
 linkcheck_ignore: list[str] = [
-    # The Auto3D paper's DOI resolves, but pubs.acs.org answers automated
-    # clients with 403 regardless of user agent, so the check can never pass
-    # from a runner. The DOI itself is correct and is checked by hand.
-    r'https://doi\.org/10\.1021/acs\.jcim\.2c00817',
+    r"https://doi\.org/10\.1021/acs\.jcim\.2c00817",
+    r"https://doi\.org/10\.1002/chem\.201200497",
+    r"https://doi\.org/10\.1021/jp205508z",
+    r"https://doi\.org/10\.1021/acs\.jctc\.0c00121",
 ]
 
-templates_path = ['_templates']
+# -- Autodoc & Autosummary ---------------------------------------------------
 
-# -- Autodoc settings --------------------------------------------------------
+_PYDANTIC_EXCLUDED_MEMBERS = (
+    # Deprecated Pydantic v1 compatibility methods
+    "construct",
+    "copy",
+    "dict",
+    "from_orm",
+    "json",
+    "parse_file",
+    "parse_obj",
+    "parse_raw",
+    "schema",
+    "schema_json",
+    "update_forward_refs",
+    "validate",
+    # Internal Pydantic v2 BaseModel machinery
+    "model_computed_fields",
+    "model_config",
+    "model_construct",
+    "model_copy",
+    "model_dump",
+    "model_dump_json",
+    "model_extra",
+    "model_fields",
+    "model_fields_set",
+    "model_json_schema",
+    "model_parametrized_name",
+    "model_post_init",
+    "model_rebuild",
+    "model_validate",
+    "model_validate_json",
+    "model_validate_strings",
+)
+
 autodoc_default_options = {
-    'members': True,
-    'member-order': 'bysource',
-    'undoc-members': True,
-    'show-inheritance': True,
+    "members": True,
+    "member-order": "bysource",
+    "undoc-members": True,
+    "show-inheritance": True,
+    "exclude-members": ", ".join(_PYDANTIC_EXCLUDED_MEMBERS),
 }
 
-# Sphinx writes one stub per autosummary entry into `source/generated/` on every
-# build, and `autosummary_generate_overwrite` (True by default) means it rewrites
-# any stub already sitting there. That holds under any Sphinx invocation -- the
-# documentation workflow's `make -C docs html` and Read the Docs' own
-# `sphinx-build`, which it runs itself against the configuration named in
-# `.readthedocs.yaml` -- and both start from a fresh checkout, so the stubs are
-# always the ones this configuration just generated and a checked-in copy is
-# never read. `source/generated/` is therefore build output and is ignored
-# rather than tracked; the stubs were removed from version control on
-# 2026-10-16, when seven of the tracked copies were stale and three entries had
-# no tracked copy at all.
+# Sphinx regenerates autosummary stubs into docs/source/generated/ on every build.
 autosummary_generate = True
+autosummary_generate_overwrite = True
+
+# sphinx-autodoc-typehints configuration
+always_use_bars_union = True
+typehints_fully_qualified = False
+typehints_defaults = "comma"
+simplify_optional_unions = True
 
 # Napoleon settings for Google/NumPy docstrings
 napoleon_google_docstring = True
 napoleon_numpy_docstring = True
+napoleon_use_param = True
+napoleon_use_rtype = True
 
-# nbsphinx settings - don't execute notebooks during build
-nbsphinx_execute = 'never'
+# -- Copybutton --------------------------------------------------------------
 
-# -- Options for HTML output -------------------------------------------------
+copybutton_prompt_text = r">>> |\.\.\. |\$ "
+copybutton_prompt_is_regexp = True
 
-html_theme = 'sphinx_rtd_theme'
+# -- nbsphinx ----------------------------------------------------------------
 
-# -- Options for EPUB output -------------------------------------------------
-epub_show_urls = 'footnote'
+# Build documentation cleanly without requiring GPU hardware or model downloads.
+nbsphinx_execute = "never"
+
+# -- HTML output (Furo) ------------------------------------------------------
+
+html_theme = "furo"
+html_title = f"Auto3D {version}"
+
+html_theme_options = {
+    "source_repository": "https://github.com/isayevlab/Auto3D_pkg/",
+    "source_branch": "main",
+    "source_directory": "docs/source/",
+    "navigation_with_keys": True,
+    "top_of_page_buttons": ["view", "edit"],
+    "light_css_variables": {
+        "color-brand-primary": "#0f5c8c",
+        "color-brand-content": "#0f5c8c",
+        "color-admonition-background": "#f4f8fb",
+    },
+    "dark_css_variables": {
+        "color-brand-primary": "#58b6eb",
+        "color-brand-content": "#58b6eb",
+        "color-admonition-background": "#16202a",
+    },
+}
+
+# -- EPUB output -------------------------------------------------------------
+
+epub_show_urls = "footnote"

@@ -1,10 +1,19 @@
-"""Command-line interface layer (L6) for Auto3D."""
+"""Command-line interface layer (L6) for Auto3D 4.0."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
 
-def main() -> None:
-    """Invoke the Auto3D Typer CLI application."""
-    from Auto3D.cli.app import app
+__all__ = ["app"]
 
-    app()
+if TYPE_CHECKING:
+    from Auto3D.cli.app import app as app
+else:
+
+    def __getattr__(name: str) -> Any:
+        if name == "app":
+            from Auto3D.cli.app import app as cli_app
+
+            globals()["app"] = cli_app
+            return cli_app
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

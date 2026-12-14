@@ -7,106 +7,164 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from Auto3D.api._io import (
-    MolInput,
-    classify_mol_input,
-    is_file_input,
-    log_skipped_records,
+    Input3D,
+    emit_event,
+    finalize_sdf_output,
+    potential_label_preview,
+    prepare_3d_input,
     prepare_potential_for_mols,
-    require_usable_records,
     resolve_out_path,
+    validate_positive_int_opt,
 )
-from Auto3D.domain.properties import EnergyBasis, read_energy_hartree
+from Auto3D.domain.properties import read_energy_hartree
 from Auto3D.engines.batch_opt.driver import single_point_mols
-from Auto3D.engines.potentials.protocol import Potential
 from Auto3D.foundation.constants import DEFAULT_BATCH_ATOMS
-from Auto3D.foundation.exceptions import ConfigurationError
-from Auto3D.foundation.fs import check_output_not_input, check_output_overwrite
-from Auto3D.io.results import EnergyResult, FailedRecord
-from Auto3D.io.sdf import write_sdf_atomic
+from Auto3D.foundation.events import (
+    EventSink,
+    RunStartedEvent,
+    StageEvent,
+    StageId,
+    StageStatus,
+)
+from Auto3D.foundation.properties import EnergyBasis
+from Auto3D.io.results import EnergyResult
 
 if TYPE_CHECKING:
     import torch
+
+    from Auto3D.engines.potentials.protocol import Potential
 
 __all__ = ["compute_energy"]
 
 
 def compute_energy(
-    inputs: MolInput,
+    inputs: Input3D,
     *,
-    engine: str | Potential = "aimnet2",
+    potential: str | Potential = "aimnet2",
     device: str | torch.device = "auto",
-    allow_tf32: bool = False,
     batch_atoms: int | None = None,
+    compile_model: bool = False,
+    allow_tf32: bool = False,
+    offline: bool = False,
     output: Path | str | None = None,
     overwrite: bool = False,
+    on_event: EventSink | None = None,
 ) -> EnergyResult:
     """Evaluate single-point electronic energies (Hartree) without computing forces.
 
-    Reads ``.sdf`` inputs in a single pass, stamps ``E_hartree`` and ``E_tot`` on
-    each evaluated molecule, and writes atomically when given a file input or an
-    explicit ``output`` path.
+    Accepts a :class:`Path` to an ``.sdf`` file, a single 3D ``Chem.Mol``, or a sequence
+    of 3D ``Chem.Mol`` objects. Stamps canonical ``e_hartree`` on each evaluated molecule
+    and writes atomically when given a file input or an explicit ``output`` path.
     """
     started = time.monotonic()
 
-    if batch_atoms is not None and (
-        isinstance(batch_atoms, bool) or not isinstance(batch_atoms, int) or batch_atoms < 1
-    ):
-        raise ConfigurationError(f"batch_atoms must be an integer >= 1, got {batch_atoms!r}.")
-    effective_batch_atoms = DEFAULT_BATCH_ATOMS if batch_atoms is None else batch_atoms
+    validated_batch_atoms = validate_positive_int_opt(batch_atoms, "batch_atoms")
+    effective_batch_atoms = (
+        DEFAULT_BATCH_ATOMS if validated_batch_atoms is None else validated_batch_atoms
+    )
 
-    if output is not None:
-        if is_file_input(inputs):
-            check_output_not_input(inputs, output)
-        check_output_overwrite(output, overwrite=overwrite)
-
-    input_path, classified = classify_mol_input(inputs)
-    log_skipped_records(classified.skipped)
-    require_usable_records(classified, input_path)
-    skipped = tuple(FailedRecord(id=rec.name, reason=rec.reason) for rec in classified.skipped)
-
-    if not classified.kept:
+    prepared = prepare_3d_input(inputs, output=output, overwrite=overwrite)
+    if not prepared.classified.kept:
+        pot_label = potential_label_preview(potential)
         out_path = resolve_out_path(None, output, label="", tag="E", overwrite=overwrite)
-        if out_path is not None:
-            write_sdf_atomic(out_path, ())
+        finalize_sdf_output(out_path, ())
         return EnergyResult(
             output_path=out_path,
             molecules=(),
             energies_hartree=(),
-            skipped=skipped,
+            failures=prepared.skipped_failures,
             elapsed_seconds=time.monotonic() - started,
+            potential=pot_label,
         )
 
-    mols = [rec.mol for rec in classified.kept]
-    potential, label = prepare_potential_for_mols(
-        engine,
+    mols = [rec.mol for rec in prepared.classified.kept]
+
+    def _emit_run_started(pot_label: str, device_str: str) -> None:
+        emit_event(
+            on_event,
+            RunStartedEvent(
+                command="energy",
+                input_label=prepared.input_label,
+                potential=pot_label,
+                devices=(device_str,),
+                n_inputs=len(mols),
+                batch_atoms=effective_batch_atoms,
+                stages=(StageId.MODEL_LOAD, StageId.ENERGY),
+            ),
+        )
+
+    active_potential, label = prepare_potential_for_mols(
+        potential,
         device,
-        allow_tf32=allow_tf32,
         mols=mols,
         for_thermo=False,
+        compile_model=compile_model,
+        allow_tf32=allow_tf32,
+        offline=offline,
+        on_event=on_event,
+        on_ready=_emit_run_started,
     )
     out_path = resolve_out_path(
-        input_path,
+        prepared.input_path,
         output,
         label=label,
         tag="E",
         overwrite=overwrite,
     )
 
-    evaluated = single_point_mols(
-        mols,
-        potential,
-        batch_atoms=effective_batch_atoms,
-        copy=(input_path is None),
+    device_str = str(active_potential.device)
+    stage_started = time.monotonic()
+    emit_event(
+        on_event,
+        StageEvent(
+            stage=StageId.ENERGY,
+            status=StageStatus.RUNNING,
+            device=device_str,
+            total=len(mols),
+        ),
     )
-    energies_ha = tuple(read_energy_hartree(mol, basis=EnergyBasis.ELECTRONIC) for mol in evaluated)
+    try:
+        evaluated = single_point_mols(
+            mols,
+            active_potential,
+            batch_atoms=effective_batch_atoms,
+            copy=(prepared.input_path is None),
+            on_event=on_event,
+            device_label=device_str,
+        )
+    except BaseException as exc:
+        emit_event(
+            on_event,
+            StageEvent(
+                stage=StageId.ENERGY,
+                status=StageStatus.FAILED,
+                device=device_str,
+                detail=f"{type(exc).__name__}: {exc}",
+                elapsed_seconds=time.monotonic() - stage_started,
+            ),
+        )
+        raise
 
-    if out_path is not None:
-        write_sdf_atomic(out_path, evaluated)
+    emit_event(
+        on_event,
+        StageEvent(
+            stage=StageId.ENERGY,
+            status=StageStatus.COMPLETED,
+            device=device_str,
+            completed=len(evaluated),
+            total=len(mols),
+            elapsed_seconds=time.monotonic() - stage_started,
+        ),
+    )
+
+    energies_ha = tuple(read_energy_hartree(mol, basis=EnergyBasis.ELECTRONIC) for mol in evaluated)
+    finalize_sdf_output(out_path, evaluated)
 
     return EnergyResult(
         output_path=out_path,
         molecules=tuple(evaluated),
         energies_hartree=energies_ha,
-        skipped=skipped,
+        failures=prepared.skipped_failures,
         elapsed_seconds=time.monotonic() - started,
+        potential=label,
     )

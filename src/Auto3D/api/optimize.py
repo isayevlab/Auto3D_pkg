@@ -3,140 +3,273 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from Auto3D.api._io import (
-    MolInput,
-    classify_mol_input,
-    is_file_input,
-    log_skipped_records,
+    _UNSET,
+    Input3D,
+    _Unset,
+    emit_event,
+    finalize_sdf_output,
+    potential_label_preview,
+    prepare_3d_input,
     prepare_potential_for_mols,
-    require_usable_records,
     resolve_out_path,
+    validate_mapping_options,
 )
-from Auto3D.domain.properties import converged_or_unfiltered
+from Auto3D.domain.properties import (
+    converged_or_unfiltered,
+    get_mol_id,
+    get_opt_failed,
+    is_oscillating,
+    opt_succeeded_or_unfiltered,
+)
 from Auto3D.engines.batch_opt.driver import optimize_mols
-from Auto3D.engines.potentials.protocol import Potential
+from Auto3D.engines.batch_opt.steppers import StepperFactory, create_stepper
 from Auto3D.foundation.config import OptimizationConfig
+from Auto3D.foundation.constants import DEFAULT_BATCH_ATOMS
+from Auto3D.foundation.events import (
+    EventSink,
+    ProgressEvent,
+    RunStartedEvent,
+    StageEvent,
+    StageId,
+    StageStatus,
+)
 from Auto3D.foundation.exceptions import ConfigurationError
-from Auto3D.foundation.fs import check_output_not_input, check_output_overwrite
+from Auto3D.io.records import record_name
 from Auto3D.io.results import FailedRecord, OptimizeResult
-from Auto3D.io.sdf import write_sdf_atomic
 
 if TYPE_CHECKING:
     import torch
 
+    from Auto3D.engines.potentials.protocol import Potential
+
 __all__ = ["optimize_geometry"]
 
 
-def _build_opt_config(
-    optimization: OptimizationConfig | None,
+def _build_opt_setup(
+    config: OptimizationConfig | None,
     *,
     force_tol: float | None,
     max_steps: int | None,
-    patience: int | None,
+    patience: int | None | _Unset,
+    optimizer: str | StepperFactory | None,
+    optimizer_options: Mapping[str, Any] | None,
     batch_atoms: int | None,
-) -> OptimizationConfig:
-    if optimization is not None and not isinstance(optimization, OptimizationConfig):
+) -> tuple[OptimizationConfig, StepperFactory]:
+    if config is not None and not isinstance(config, OptimizationConfig):
         raise ConfigurationError(
-            "optimization must be an OptimizationConfig instance or None, "
-            f"got {type(optimization).__name__}."
+            f"config must be an OptimizationConfig instance or None, got {type(config).__name__}."
         )
-    base = OptimizationConfig() if optimization is None else optimization
+    validated_opts = validate_mapping_options(optimizer_options, "optimizer_options")
+
+    base = OptimizationConfig() if config is None else config
     overrides: dict[str, Any] = {}
     if force_tol is not None:
         overrides["force_tol"] = force_tol
     if max_steps is not None:
         overrides["max_steps"] = max_steps
-    if patience is not None:
+    if not isinstance(patience, _Unset):
         overrides["patience"] = patience
     if batch_atoms is not None:
         overrides["batch_atoms"] = batch_atoms
-    return base.with_overrides(**overrides) if overrides else base
+
+    explicit_stepper: StepperFactory | None = None
+    if optimizer is not None:
+        if isinstance(optimizer, str):
+            overrides["optimizer"] = optimizer
+        elif callable(optimizer):
+            if validated_opts:
+                raise ConfigurationError(
+                    "optimizer_options cannot be combined with a callable StepperFactory; "
+                    "bind options directly inside your factory."
+                )
+            explicit_stepper = optimizer
+        else:
+            raise ConfigurationError(
+                "optimizer must be a registered optimizer name string, StepperFactory callable, "
+                f"or None, got {type(optimizer).__name__}."
+            )
+
+    if validated_opts is not None and explicit_stepper is None:
+        overrides["options"] = validated_opts
+
+    opt_cfg = base.with_overrides(**overrides) if overrides else base
+    resolved_stepper = (
+        explicit_stepper
+        if explicit_stepper is not None
+        else create_stepper(opt_cfg.optimizer, **opt_cfg.options)
+    )
+    return opt_cfg, resolved_stepper
 
 
 def optimize_geometry(
-    inputs: MolInput,
+    inputs: Input3D,
     *,
-    engine: str | Potential = "aimnet2",
+    potential: str | Potential = "aimnet2",
     device: str | torch.device = "auto",
-    optimization: OptimizationConfig | None = None,
+    config: OptimizationConfig | None = None,
     force_tol: float | None = None,
     max_steps: int | None = None,
-    patience: int | None = None,
+    patience: int | None | _Unset = _UNSET,
+    optimizer: str | StepperFactory | None = None,
+    optimizer_options: Mapping[str, Any] | None = None,
     batch_atoms: int | None = None,
+    compile_model: bool = False,
     allow_tf32: bool = False,
+    offline: bool = False,
     output: Path | str | None = None,
     overwrite: bool = False,
+    progress: Callable[[ProgressEvent], None] | None = None,
+    on_event: EventSink | None = None,
 ) -> OptimizeResult:
-    """Optimize 3D molecular geometries in size-homogeneous batches with single-pass I/O."""
+    """Optimize 3D molecular geometries in size-homogeneous batches with single-pass I/O.
+
+    Pass ``patience=None`` to explicitly disable oscillation dropping; omitting
+    ``patience`` preserves ``config.patience`` (default ``250``).
+    """
     started = time.monotonic()
 
-    opt_cfg = _build_opt_config(
-        optimization,
+    opt_cfg, stepper_factory = _build_opt_setup(
+        config,
         force_tol=force_tol,
         max_steps=max_steps,
         patience=patience,
+        optimizer=optimizer,
+        optimizer_options=optimizer_options,
         batch_atoms=batch_atoms,
     )
 
-    if output is not None:
-        if is_file_input(inputs):
-            check_output_not_input(inputs, output)
-        check_output_overwrite(output, overwrite=overwrite)
-
-    input_path, classified = classify_mol_input(inputs)
-    log_skipped_records(classified.skipped)
-    require_usable_records(classified, input_path)
-    skipped = tuple(FailedRecord(id=rec.name, reason=rec.reason) for rec in classified.skipped)
-
-    if not classified.kept:
+    prepared = prepare_3d_input(inputs, output=output, overwrite=overwrite)
+    if not prepared.classified.kept:
+        pot_label = potential_label_preview(potential)
         out_path = resolve_out_path(None, output, label="", tag="opt", overwrite=overwrite)
-        if out_path is not None:
-            write_sdf_atomic(out_path, ())
+        finalize_sdf_output(out_path, ())
         return OptimizeResult(
             output_path=out_path,
             molecules=(),
             n_converged=0,
             n_failed=0,
-            skipped=skipped,
+            failures=prepared.skipped_failures,
             elapsed_seconds=time.monotonic() - started,
+            potential=pot_label,
         )
 
-    mols = [rec.mol for rec in classified.kept]
-    potential, label = prepare_potential_for_mols(
-        engine,
+    mols = [rec.mol for rec in prepared.classified.kept]
+    effective_batch_atoms = (
+        opt_cfg.batch_atoms if opt_cfg.batch_atoms is not None else DEFAULT_BATCH_ATOMS
+    )
+
+    def _emit_run_started(pot_label: str, device_str: str) -> None:
+        emit_event(
+            on_event,
+            RunStartedEvent(
+                command="optimize",
+                input_label=prepared.input_label,
+                potential=pot_label,
+                devices=(device_str,),
+                n_inputs=len(mols),
+                batch_atoms=effective_batch_atoms,
+                stages=(StageId.MODEL_LOAD, StageId.OPTIMIZE),
+            ),
+        )
+
+    active_potential, label = prepare_potential_for_mols(
+        potential,
         device,
-        allow_tf32=allow_tf32,
         mols=mols,
         for_thermo=False,
+        compile_model=compile_model,
+        allow_tf32=allow_tf32,
+        offline=offline,
+        on_event=on_event,
+        on_ready=_emit_run_started,
     )
     out_path = resolve_out_path(
-        input_path,
+        prepared.input_path,
         output,
         label=label,
         tag="opt",
         overwrite=overwrite,
     )
 
-    optimized = optimize_mols(
-        mols,
-        potential,
-        opt_cfg,
-        copy=(input_path is None),
+    device_str = str(active_potential.device)
+    stage_started = time.monotonic()
+    emit_event(
+        on_event,
+        StageEvent(
+            stage=StageId.OPTIMIZE,
+            status=StageStatus.RUNNING,
+            device=device_str,
+            total=len(mols),
+        ),
     )
-    n_converged = sum(1 for mol in optimized if converged_or_unfiltered(mol))
+    try:
+        optimized = optimize_mols(
+            mols,
+            active_potential,
+            opt_cfg,
+            copy=(prepared.input_path is None),
+            stepper_factory=stepper_factory,
+            progress_cb=progress,
+            on_event=on_event,
+            device_label=device_str,
+        )
+    except BaseException as exc:
+        emit_event(
+            on_event,
+            StageEvent(
+                stage=StageId.OPTIMIZE,
+                status=StageStatus.FAILED,
+                device=device_str,
+                detail=f"{type(exc).__name__}: {exc}",
+                elapsed_seconds=time.monotonic() - stage_started,
+            ),
+        )
+        raise
+
+    n_converged = sum(
+        1 for mol in optimized if converged_or_unfiltered(mol) and opt_succeeded_or_unfiltered(mol)
+    )
     n_failed = len(optimized) - n_converged
 
-    if out_path is not None:
-        write_sdf_atomic(out_path, optimized)
+    emit_event(
+        on_event,
+        StageEvent(
+            stage=StageId.OPTIMIZE,
+            status=StageStatus.COMPLETED,
+            device=device_str,
+            completed=n_converged,
+            total=len(mols),
+            elapsed_seconds=time.monotonic() - stage_started,
+        ),
+    )
+
+    runtime_failures: list[FailedRecord] = []
+    for rec, mol in zip(prepared.classified.kept, optimized, strict=True):
+        if converged_or_unfiltered(mol) and opt_succeeded_or_unfiltered(mol):
+            continue
+        reason = get_opt_failed(mol) or ("oscillating" if is_oscillating(mol) else "not_converged")
+        runtime_failures.append(
+            FailedRecord(
+                id=get_mol_id(mol) or record_name(mol, fallback=rec.name),
+                reason=reason,
+                stage=StageId.OPTIMIZE.value,
+                source_index=rec.index,
+            )
+        )
+
+    finalize_sdf_output(out_path, optimized)
 
     return OptimizeResult(
         output_path=out_path,
         molecules=tuple(optimized),
         n_converged=n_converged,
         n_failed=n_failed,
-        skipped=skipped,
+        failures=(*prepared.skipped_failures, *runtime_failures),
         elapsed_seconds=time.monotonic() - started,
+        potential=label,
     )

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from Auto3D.engines.potentials.spec import BackendSpec
+from Auto3D.engines.potentials.spec import PotentialSpec
 
 if TYPE_CHECKING:
     from rdkit import Chem
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 class _BatchPotential(Protocol):
     @property
-    def spec(self) -> BackendSpec: ...
+    def spec(self) -> PotentialSpec: ...
 
     def encode_species(self, atomic_numbers: Sequence[int]) -> list[int]: ...
 

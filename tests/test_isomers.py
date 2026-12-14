@@ -24,18 +24,22 @@ from Auto3D.engines.isomers.omega import OmegaIsomerBackend
 from Auto3D.engines.isomers.protocols import IsomerBackend, TautomerBackend
 from Auto3D.engines.isomers.rdkit import RDKitIsomerBackend
 from Auto3D.engines.isomers.registry import (
-    available_isomer_backends,
-    available_tautomer_backends,
     create_isomer_backend,
     create_tautomer_backend,
+    list_isomer_backends,
+    list_tautomer_backends,
     register_isomer_backend,
     register_tautomer_backend,
+    unregister_isomer_backend,
+    unregister_tautomer_backend,
 )
 from Auto3D.engines.isomers.tautomer_oechem import OEChemTautomerBackend
 from Auto3D.engines.isomers.tautomer_rdkit import RDKitTautomerBackend
 from Auto3D.foundation.config import IsomerConfig, TautomerConfig
 from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
+from Auto3D.foundation.events import EventSink, ItemProgressEvent, RunEvent, StageId
 from Auto3D.foundation.exceptions import ConfigurationError, DependencyError
+from Auto3D.foundation.properties import PropertyKey
 from Auto3D.foundation.registry import Registry
 from Auto3D.io.records import MolRecord
 from Auto3D.io.smi import iter_smi_records
@@ -57,13 +61,14 @@ class _DummyIsomerBackend:
         config: IsomerConfig,
         *,
         rmsd_tol: float = DEFAULT_RMSD_TOL,
+        on_event: EventSink | None = None,
     ) -> Iterator[MolRecord]:
-        del config, rmsd_tol
+        del config, rmsd_tol, on_event
         for idx, rec in enumerate(records):
             copy = Chem.Mol(rec.mol)
             conf_name = f"{rec.name}_0_0"
             copy.SetProp("_Name", conf_name)
-            copy.SetProp("ID", conf_name)
+            copy.SetProp(PropertyKey.ID, conf_name)
             yield MolRecord(mol=copy, name=conf_name, index=idx)
 
     def run_file(
@@ -73,8 +78,9 @@ class _DummyIsomerBackend:
         config: IsomerConfig,
         *,
         rmsd_tol: float = DEFAULT_RMSD_TOL,
+        on_event: EventSink | None = None,
     ) -> Path:
-        del input_path, config, rmsd_tol
+        del input_path, config, rmsd_tol, on_event
         output_path.write_text("", encoding="utf-8")
         return output_path
 
@@ -92,8 +98,9 @@ class _DummyTautomerBackend:
         *,
         name: str = "",
         expand_cleared_stereo: bool = False,
+        on_event: EventSink | None = None,
     ) -> list[Chem.Mol]:
-        del config, name, expand_cleared_stereo
+        del config, name, expand_cleared_stereo, on_event
         return [Chem.Mol(mol)]
 
     def run_file(
@@ -103,18 +110,21 @@ class _DummyTautomerBackend:
         config: TautomerConfig,
         *,
         expand_cleared_stereo: bool = False,
+        on_event: EventSink | None = None,
     ) -> Path:
-        del input_path, config, expand_cleared_stereo
+        del input_path, config, expand_cleared_stereo, on_event
         output_path.write_text("", encoding="utf-8")
         return output_path
 
 
 class TestBackendRegistries:
-    def test_builtin_and_custom_plugin_dispatch(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        assert "rdkit" in available_isomer_backends()
-        assert "omega" in available_isomer_backends()
-        assert "rdkit" in available_tautomer_backends()
-        assert "oechem" in available_tautomer_backends()
+    def test_builtin_and_custom_plugin_dispatch_replace_and_unregister(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert "rdkit" in list_isomer_backends()
+        assert "omega" in list_isomer_backends()
+        assert "rdkit" in list_tautomer_backends()
+        assert "oechem" in list_tautomer_backends()
 
         assert isinstance(create_isomer_backend("RDKIT"), RDKitIsomerBackend)
         assert isinstance(create_isomer_backend("omega"), OmegaIsomerBackend)
@@ -126,13 +136,9 @@ class TestBackendRegistries:
         with pytest.raises(ConfigurationError):
             create_tautomer_backend("nonexistent")
 
-        # Register custom plugins on isolated registries to keep global state clean.
-        iso_reg: Registry[type[IsomerBackend], str] = Registry(
-            "isomer backend", case_insensitive=True
-        )
-        taut_reg: Registry[type[TautomerBackend], str] = Registry(
-            "tautomer backend", case_insensitive=True
-        )
+        # Register, replace, and unregister custom plugins on isolated registries.
+        iso_reg: Registry[Any, str | None] = Registry("isomer backend", case_insensitive=True)
+        taut_reg: Registry[Any, str | None] = Registry("tautomer backend", case_insensitive=True)
         monkeypatch.setattr(iso_registry_mod, "ISOMER_BACKENDS", iso_reg)
         monkeypatch.setattr(iso_registry_mod, "TAUTOMER_BACKENDS", taut_reg)
 
@@ -148,6 +154,19 @@ class TestBackendRegistries:
         assert [r.name for r in out] == ["w_0_0"]
         assert len(taut_be.enumerate(make_mol("O"), TautomerConfig())) == 1
 
+        # replace=True and unregister cleanly update registries.
+        register_isomer_backend("custom_iso", _DummyIsomerBackend, aliases=("ciso2",), replace=True)
+        assert isinstance(create_isomer_backend("ciso2"), _DummyIsomerBackend)
+        assert unregister_isomer_backend("ciso2") is True
+        assert unregister_isomer_backend("custom_iso") is False
+
+        register_tautomer_backend(
+            "custom_taut", _DummyTautomerBackend, aliases=("ctaut2",), replace=True
+        )
+        assert isinstance(create_tautomer_backend("ctaut2"), _DummyTautomerBackend)
+        assert unregister_tautomer_backend("ctaut2") is True
+        assert unregister_tautomer_backend("custom_taut") is False
+
 
 # ===========================================================================
 # 2. RDKitIsomerBackend (in-memory, .smi, .sdf, 3D P(III), clash relief, zero temps)
@@ -155,18 +174,28 @@ class TestBackendRegistries:
 
 
 class TestRDKitIsomerBackend:
-    def test_in_memory_generate_naming_and_clash_relief(self) -> None:
+    def test_in_memory_generate_naming_clash_relief_options_and_events(self) -> None:
         backend = RDKitIsomerBackend()
-        cfg = IsomerConfig(enumerate=True, max_confs=3, threads=1, parallel=False)
+        cfg = IsomerConfig(enumerate_stereo=True, max_conformers=3, threads=1, parallel=False)
         backend.preflight(cfg)
+
+        # Unknown backend options are rejected.
+        with pytest.raises(ConfigurationError, match="unknown option"):
+            backend.preflight(IsomerConfig(backend="rdkit", options={"unsupported": True}))
 
         # Tartaric acid (2 enantiomer-deduped diastereomers) + dummy atom (skipped).
         records = [
             MolRecord(mol=make_mol("O=C(O)C(O)C(O)C(=O)O", name="tart"), name="tart", index=0),
             MolRecord(mol=make_mol("*C", name="dummy"), name="dummy", index=1),
         ]
-        results = list(backend.generate(records, cfg, rmsd_tol=0.3))
+        events: list[RunEvent] = []
+        results = list(backend.generate(records, cfg, rmsd_tol=0.3, on_event=events.append))
         assert len(results) >= 2
+
+        item_evs = [ev for ev in events if isinstance(ev, ItemProgressEvent)]
+        assert len(item_evs) == 2  # 2 surviving diastereomers of tartaric acid
+        assert all(ev.stage is StageId.ISOMERS for ev in item_evs)
+        assert item_evs[-1].completed == 2 and item_evs[-1].succeeded == 2
 
         isomer_indices: set[str] = set()
         name_re = re.compile(r"^tart_(\d+)_(\d+)$")
@@ -175,7 +204,7 @@ class TestRDKitIsomerBackend:
             assert match is not None
             isomer_indices.add(match.group(1))
             assert rec.mol.GetProp("_Name") == rec.name
-            assert rec.mol.GetProp("ID") == rec.name
+            assert rec.mol.GetProp(PropertyKey.ID) == rec.name
             assert rec.mol.GetNumConformers() == 1
             assert rec.mol.GetConformer().GetId() == 0
 
@@ -194,7 +223,7 @@ class TestRDKitIsomerBackend:
     ) -> None:
         monkeypatch.chdir(tmp_path)
         backend = RDKitIsomerBackend()
-        cfg = IsomerConfig(enumerate=True, max_confs=2, threads=1, parallel=False)
+        cfg = IsomerConfig(enumerate_stereo=True, max_conformers=2, threads=1, parallel=False)
 
         # 1. .smi path: uniform <species>_<isomer>_<conformer> naming, zero temp files/rdk_tmp.
         smi_in = write_smi(tmp_path / "ligs.smi", [("C[C@H](F)Cl", "chiral"), ("CCO", "eth")])
@@ -204,7 +233,7 @@ class TestRDKitIsomerBackend:
         assert len(mols_smi) >= 2
         for m in mols_smi:
             assert re.fullmatch(r"^(chiral|eth)_\d+_\d+$", m.GetProp("_Name"))
-            assert m.GetProp("ID") == m.GetProp("_Name")
+            assert m.GetProp(PropertyKey.ID) == m.GetProp("_Name")
         assert sorted(p.name for p in out_dir.iterdir()) == ["confs.sdf"]
         assert not (tmp_path / "rdk_tmp").exists()
         assert not (out_dir / "rdk_tmp").exists()
@@ -228,7 +257,9 @@ class TestRDKitIsomerBackend:
 
         sdf_in = write_sdf(tmp_path / "p3.sdf", [phos_a, phos_b])
         sdf_out_dir = tmp_path / "out_sdf"
-        cfg_no_enum = IsomerConfig(enumerate=False, max_confs=2, threads=1, parallel=False)
+        cfg_no_enum = IsomerConfig(
+            enumerate_stereo=False, max_conformers=2, threads=1, parallel=False
+        )
         sdf_out = backend.run_file(sdf_in, sdf_out_dir / "p3_confs.sdf", cfg_no_enum)
         mols_sdf = read_sdf(sdf_out)
         keys_a = {species_key(m) for m in mols_sdf if m.GetProp("_Name").startswith("phos_a_0_")}
@@ -244,10 +275,13 @@ class TestRDKitIsomerBackend:
 
 
 class TestRDKitTautomerBackend:
-    def test_cyclic_and_conjugated_stereo_and_atomic_taut_smi(self, tmp_path: Path) -> None:
+    def test_cyclic_and_conjugated_stereo_atomic_taut_smi_and_events(self, tmp_path: Path) -> None:
         backend = RDKitTautomerBackend()
-        cfg = TautomerConfig(enumerate=True, engine="rdkit")
+        cfg = TautomerConfig(enabled=True, backend="rdkit")
         backend.preflight(cfg)
+
+        with pytest.raises(ConfigurationError, match="unknown option"):
+            backend.preflight(TautomerConfig(enabled=True, backend="rdkit", options={"bad": 1}))
 
         # Cyclic 2,3,4,5-tetrahydroxycyclohexanone preserves 1-H reachable stereo and clears
         # unreachable ring-migrated stereo.
@@ -265,12 +299,15 @@ class TestRDKitTautomerBackend:
         conj_smiles = {Chem.MolToSmiles(m) for m in tauts_conj}
         assert "C=C(O)/C=C/C=C/C" in conj_smiles
 
-        # run_file writes atomic @tautN .smi output and skips unparseable SMILES lines.
+        # run_file writes atomic @tautN .smi output, skips unparseable SMILES lines, and emits events.
         smi_in = write_smi(
             tmp_path / "taut_in.smi",
             [("O=c1cccc[nH]1", "pyr"), ("not_valid_smiles", "bad"), ("CC(=O)/C=C/C=C/C", "conj")],
         )
-        smi_out = backend.run_file(smi_in, tmp_path / "sub" / "taut_out.smi", cfg)
+        events: list[RunEvent] = []
+        smi_out = backend.run_file(
+            smi_in, tmp_path / "sub" / "taut_out.smi", cfg, on_event=events.append
+        )
         assert smi_out.exists()
         recs = list(iter_smi_records(smi_out))
         pyr_recs = [r for r in recs if r.name.startswith("pyr@taut")]
@@ -279,6 +316,13 @@ class TestRDKitTautomerBackend:
         assert len(conj_recs) >= 2
         # All @tautN IDs are unique.
         assert len({r.name for r in recs}) == len(recs)
+
+        item_evs = [ev for ev in events if isinstance(ev, ItemProgressEvent)]
+        assert len(item_evs) == 3
+        assert all(ev.stage is StageId.TAUTOMERS for ev in item_evs)
+        assert item_evs[-1].completed == 3
+        assert item_evs[-1].succeeded == 2
+        assert item_evs[-1].skipped == 1
 
 
 # ===========================================================================
@@ -464,14 +508,16 @@ def _build_fake_omega_stack(
 
 
 class TestMockedOpenEyeBackends:
-    def test_omega_dependency_errors_and_invalid_mode(
+    def test_omega_dependency_errors_and_invalid_options(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         backend = OmegaIsomerBackend()
 
-        # Invalid omega_mode rejected before OpenEye import.
+        # Invalid omega_mode and unknown option keys rejected before OpenEye import.
         with pytest.raises(ConfigurationError, match="omega_mode"):
-            backend.preflight(IsomerConfig(engine="omega", omega_mode="turbo"))
+            backend.preflight(IsomerConfig(backend="omega", options={"omega_mode": "turbo"}))
+        with pytest.raises(ConfigurationError, match="unknown option"):
+            backend.preflight(IsomerConfig(backend="omega", options={"bad_key": 1}))
 
         # Missing OpenEye raises DependencyError.
         def _missing_oe() -> tuple[Any, Any]:
@@ -479,14 +525,14 @@ class TestMockedOpenEyeBackends:
 
         monkeypatch.setattr(omega_mod, "_import_openeye", _missing_oe)
         with pytest.raises(DependencyError):
-            backend.preflight(IsomerConfig(engine="omega"))
+            backend.preflight(IsomerConfig(backend="omega"))
 
         # Missing OE_LICENSE raises DependencyError even when OpenEye imports cleanly.
         fake_oechem, fake_oeomega = _build_fake_omega_stack(observed={})
         monkeypatch.setattr(omega_mod, "_import_openeye", lambda: (fake_oechem, fake_oeomega))
         monkeypatch.delenv("OE_LICENSE", raising=False)
         with pytest.raises(DependencyError, match="OE_LICENSE"):
-            backend.preflight(IsomerConfig(engine="omega"))
+            backend.preflight(IsomerConfig(backend="omega"))
 
     def test_omega_cwd_isolation_rms_vs_presets_and_sdf_enantiomer_dedup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -512,11 +558,18 @@ class TestMockedOpenEyeBackends:
         monkeypatch.setattr(omega_mod, "_import_openeye", lambda: (fake_oechem, fake_oeomega))
 
         backend = OmegaIsomerBackend()
+        events: list[RunEvent] = []
         out_classic = backend.run_file(
             sdf_in,
             work_dir / "classic.sdf",
-            IsomerConfig(engine="omega", enumerate=True, omega_mode="classic", max_confs=10),
+            IsomerConfig(
+                backend="omega",
+                enumerate_stereo=True,
+                max_conformers=10,
+                options={"omega_mode": "classic"},
+            ),
             rmsd_tol=0.45,
+            on_event=events.append,
         )
         # CWD restored cleanly, Omega ran inside work_dir, caller_cwd untouched.
         assert Path(os.getcwd()) == caller_cwd
@@ -528,6 +581,10 @@ class TestMockedOpenEyeBackends:
         mols = read_sdf(out_classic)
         assert [m.GetProp("_Name") for m in mols] == ["tart_0_0", "tart_1_0"]
 
+        item_evs = [ev for ev in events if isinstance(ev, ItemProgressEvent)]
+        assert len(item_evs) == 2
+        assert all(ev.stage is StageId.ISOMERS for ev in item_evs)
+
         # Preset mode ("dense") selects preset sampling and does NOT call SetRMSThreshold.
         observed_dense: dict[str, Any] = {}
         fake_oechem_d, fake_oeomega_d = _build_fake_omega_stack(observed=observed_dense)
@@ -536,7 +593,12 @@ class TestMockedOpenEyeBackends:
         backend.run_file(
             sdf_in,
             work_dir / "dense.sdf",
-            IsomerConfig(engine="omega", enumerate=False, omega_mode="dense", max_confs=10),
+            IsomerConfig(
+                backend="omega",
+                enumerate_stereo=False,
+                max_conformers=10,
+                options={"omega_mode": "dense"},
+            ),
             rmsd_tol=0.45,
         )
         assert observed_dense["sampling_modes"] == ["dense"]
@@ -547,6 +609,10 @@ class TestMockedOpenEyeBackends:
     ) -> None:
         backend = OEChemTautomerBackend()
 
+        # Unknown option key rejected before OpenEye import.
+        with pytest.raises(ConfigurationError, match="unknown option"):
+            backend.preflight(TautomerConfig(backend="oechem", options={"bad_opt": True}))
+
         # Missing OpenEye or OE_LICENSE raises DependencyError.
         monkeypatch.setattr(
             oechem_mod,
@@ -554,7 +620,7 @@ class TestMockedOpenEyeBackends:
             lambda: (_ for _ in ()).throw(DependencyError("missing", package="openeye")),
         )
         with pytest.raises(DependencyError):
-            backend.preflight(TautomerConfig(engine="oechem"))
+            backend.preflight(TautomerConfig(backend="oechem"))
 
         close_log: list[str] = []
         pka_args: list[bool] = []
@@ -595,22 +661,32 @@ class TestMockedOpenEyeBackends:
         )
         monkeypatch.delenv("OE_LICENSE", raising=False)
         with pytest.raises(DependencyError, match="OE_LICENSE"):
-            backend.preflight(TautomerConfig(engine="oechem"))
+            backend.preflight(TautomerConfig(backend="oechem"))
 
         monkeypatch.setenv("OE_LICENSE", str(tmp_path / "oe_license.txt"))
         smi_in = write_smi(tmp_path / "pyr.smi", [("O=c1cccc[nH]1", "pyr")])
 
-        # 1. pka_norm=True: writes only OEQuacPac output; closes both streams.
+        # 1. pka_norm=True: writes only OEQuacPac output; closes both streams; emits progress.
+        taut_events: list[RunEvent] = []
         out_true = backend.run_file(
-            smi_in, tmp_path / "out_true.smi", TautomerConfig(engine="oechem", pka_norm=True)
+            smi_in,
+            tmp_path / "out_true.smi",
+            TautomerConfig(backend="oechem", options={"pka_norm": True}),
+            on_event=taut_events.append,
         )
         assert pka_args[-1] is True
         assert close_log[-2:] == ["ofs", "ifs"]
         assert [r.smiles for r in iter_smi_records(out_true)] == ["Oc1ccccn1"]
+        assert any(
+            isinstance(ev, ItemProgressEvent) and ev.stage is StageId.TAUTOMERS
+            for ev in taut_events
+        )
 
         # 2. pka_norm=False: merges original input SMILES + OEQuacPac output into @tautN.
         out_false = backend.run_file(
-            smi_in, tmp_path / "out_false.smi", TautomerConfig(engine="oechem", pka_norm=False)
+            smi_in,
+            tmp_path / "out_false.smi",
+            TautomerConfig(backend="oechem", options={"pka_norm": False}),
         )
         assert pka_args[-1] is False
         assert close_log[-2:] == ["ofs", "ifs"]
@@ -620,14 +696,30 @@ class TestMockedOpenEyeBackends:
 
         # 3. In-memory enumerate also respects pka_norm=False vs True.
         mol_in = make_mol("O=c1cccc[nH]1", name="pyr")
-        assert len(backend.enumerate(mol_in, TautomerConfig(engine="oechem", pka_norm=True))) == 1
-        assert len(backend.enumerate(mol_in, TautomerConfig(engine="oechem", pka_norm=False))) == 2
+        assert (
+            len(
+                backend.enumerate(
+                    mol_in, TautomerConfig(backend="oechem", options={"pka_norm": True})
+                )
+            )
+            == 1
+        )
+        assert (
+            len(
+                backend.enumerate(
+                    mol_in, TautomerConfig(backend="oechem", options={"pka_norm": False})
+                )
+            )
+            == 2
+        )
 
         # 4. Streams are STILL explicitly closed even if OEGetReasonableTautomers raises!
         close_log.clear()
         should_fail["boom"] = True
         with pytest.raises(RuntimeError, match="quacpac failure"):
             backend.run_file(
-                smi_in, tmp_path / "out_fail.smi", TautomerConfig(engine="oechem", pka_norm=True)
+                smi_in,
+                tmp_path / "out_fail.smi",
+                TautomerConfig(backend="oechem", options={"pka_norm": True}),
             )
         assert close_log == ["ofs", "ifs"]

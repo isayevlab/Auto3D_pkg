@@ -11,6 +11,7 @@ from pathlib import Path
 from rdkit import Chem
 
 from Auto3D.domain.embedding import embed_molecules, resolve_embedding_workers
+from Auto3D.domain.properties import set_mol_id
 from Auto3D.domain.stereo import (
     assign_pnictogen_tags,
     count_unspecified_stereo,
@@ -18,12 +19,24 @@ from Auto3D.domain.stereo import (
 )
 from Auto3D.foundation.config import IsomerConfig
 from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
+from Auto3D.foundation.events import EventSink
+from Auto3D.foundation.exceptions import ConfigurationError
 from Auto3D.foundation.logging import get_logger
 from Auto3D.io.records import MolRecord, detect_input_format, has_dummy_atoms, record_name
 from Auto3D.io.sdf import classify_sdf, write_sdf_atomic
 from Auto3D.io.smi import iter_smi_records
 
 logger = get_logger(__name__)
+
+
+def _validate_rdkit_options(config: IsomerConfig) -> None:
+    """Reject unsupported backend-specific option keys for the RDKit isomer backend."""
+    if config.options:
+        unknown = ", ".join(repr(k) for k in sorted(config.options))
+        raise ConfigurationError(
+            f"RDKit isomer backend does not accept backend options; "
+            f"unknown option key(s): {unknown}."
+        )
 
 
 def _main_is_spawn_safe() -> bool:
@@ -55,7 +68,7 @@ def _extract_conformer(mol: Chem.Mol, conf_id: int, conf_name: str) -> Chem.Mol:
     single = Chem.Mol(mol, False, conf_id)
     single.GetConformer().SetId(0)
     single.SetProp("_Name", conf_name)
-    single.SetProp("ID", conf_name)
+    set_mol_id(single, conf_name)
     return single
 
 
@@ -95,7 +108,8 @@ class RDKitIsomerBackend:
     name: str = "rdkit"
 
     def preflight(self, config: IsomerConfig) -> None:
-        """Validate RDKit backend prerequisites (core dependency; always available)."""
+        """Validate RDKit backend options (RDKit itself is a core dependency)."""
+        _validate_rdkit_options(config)
 
     def _expand_species(
         self,
@@ -117,7 +131,7 @@ class RDKitIsomerBackend:
             if mol.GetNumConformers() > 0 and mol.GetConformer().Is3D():
                 assign_pnictogen_tags(mol)
 
-            if config.enumerate:
+            if config.enumerate_stereo:
                 isomers = enumerate_stereoisomers(mol, name=base_name, remove_enantiomers=True)
                 for iso_idx, isomer in enumerate(isomers):
                     species.append((isomer, f"{base_name}_{iso_idx}"))
@@ -133,18 +147,18 @@ class RDKitIsomerBackend:
                 species.append((mol, f"{base_name}_0"))
         return species
 
-    def generate(
+    def _generate_iter(
         self,
         records: Sequence[MolRecord],
         config: IsomerConfig,
         *,
-        rmsd_tol: float = DEFAULT_RMSD_TOL,
+        rmsd_tol: float,
+        on_event: EventSink | None,
     ) -> Iterator[MolRecord]:
-        """Enumerate stereoisomers and embed/clash-relieve 3D conformers in memory."""
         if not records:
             return
 
-        if config.enumerate:
+        if config.enumerate_stereo:
             logger.info("Enumerating stereoisomers and deduplicating enantiomers...")
         species = self._expand_species(records, config)
         if not species:
@@ -154,16 +168,31 @@ class RDKitIsomerBackend:
         use_parallel = _resolve_parallel(config, len(species))
         embedded = embed_molecules(
             species,
-            max_confs=config.max_confs,
+            max_confs=config.max_conformers,
             rmsd_tol=rmsd_tol,
-            n_threads=config.threads,
+            threads=config.threads,
             parallel=use_parallel,
             parallel_threshold=config.parallel_threshold,
             parallel_workers=config.parallel_workers,
+            random_seed=config.random_seed,
+            embed_timeout_s=config.embed_timeout_s,
+            on_event=on_event,
         )
         for out_idx, (mol_h, conf_id, conf_name) in enumerate(embedded):
             single = _extract_conformer(mol_h, conf_id, conf_name)
             yield MolRecord(mol=single, name=conf_name, index=out_idx)
+
+    def generate(
+        self,
+        records: Sequence[MolRecord],
+        config: IsomerConfig,
+        *,
+        rmsd_tol: float = DEFAULT_RMSD_TOL,
+        on_event: EventSink | None = None,
+    ) -> Iterator[MolRecord]:
+        """Enumerate stereoisomers and embed/clash-relieve 3D conformers in memory."""
+        self.preflight(config)
+        return self._generate_iter(records, config, rmsd_tol=rmsd_tol, on_event=on_event)
 
     def run_file(
         self,
@@ -172,13 +201,21 @@ class RDKitIsomerBackend:
         config: IsomerConfig,
         *,
         rmsd_tol: float = DEFAULT_RMSD_TOL,
+        on_event: EventSink | None = None,
     ) -> Path:
         """Read ``.smi`` or ``.sdf`` input, generate 3D conformers, and write SDF atomically."""
+        self.preflight(config)
         src = Path(input_path)
         dst = Path(output_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
         records = _read_input_records(src)
         return write_sdf_atomic(
             dst,
-            (rec.mol for rec in self.generate(records, config, rmsd_tol=rmsd_tol)),
+            (
+                rec.mol
+                for rec in self.generate(records, config, rmsd_tol=rmsd_tol, on_event=on_event)
+            ),
         )
+
+
+__all__ = ["RDKitIsomerBackend"]

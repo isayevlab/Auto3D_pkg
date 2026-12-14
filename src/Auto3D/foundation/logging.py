@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import sys
-from collections.abc import Iterator
 from typing import Final
 
 LOGGER_ROOT: Final[str] = "Auto3D"
+
+_PROGRESS_ON_VALUES: Final[frozenset[str]] = frozenset({"on", "1", "true", "yes"})
+_PROGRESS_OFF_VALUES: Final[frozenset[str]] = frozenset({"off", "0", "false", "no"})
+_CI_TRUTHY_VALUES: Final[frozenset[str]] = frozenset({"true", "1", "yes"})
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -41,28 +43,23 @@ def configure_logging(verbose: bool = False, quiet: bool = False) -> logging.Log
 
 
 def should_disable_progress_bars() -> bool:
-    """Return True when progress bars should be suppressed (non-TTY or ``AUTO3D_PROGRESS=off``)."""
-    if os.environ.get("AUTO3D_PROGRESS", "").strip().lower() == "off":
+    """Return True when progress displays should be suppressed.
+
+    Explicit ``AUTO3D_PROGRESS=on|1|true`` forces progress on; ``off|0|false``
+    forces it off. Otherwise progress is disabled on ``TERM=dumb``, in CI
+    environments (``CI=true|1``), or when stderr is not a TTY.
+    """
+    override = os.environ.get("AUTO3D_PROGRESS", "").strip().lower()
+    if override in _PROGRESS_ON_VALUES:
+        return False
+    if override in _PROGRESS_OFF_VALUES:
+        return True
+    if os.environ.get("TERM", "").strip().lower() == "dumb":
+        return True
+    if os.environ.get("CI", "").strip().lower() in _CI_TRUTHY_VALUES:
         return True
     stderr = sys.stderr
     isatty = getattr(stderr, "isatty", None)
     if stderr is None or isatty is None:
         return True
     return not bool(isatty())
-
-
-@contextlib.contextmanager
-def worker_progress_bars_off(enabled: bool = True) -> Iterator[None]:
-    """Set ``AUTO3D_PROGRESS=off`` while the parent renders its own progress UI."""
-    if not enabled:
-        yield
-        return
-    previous = os.environ.get("AUTO3D_PROGRESS")
-    os.environ["AUTO3D_PROGRESS"] = "off"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("AUTO3D_PROGRESS", None)
-        else:
-            os.environ["AUTO3D_PROGRESS"] = previous

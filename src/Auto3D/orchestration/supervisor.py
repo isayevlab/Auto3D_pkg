@@ -8,19 +8,26 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
+from Auto3D.foundation.events import EventSink, ProgressEvent, RunEvent
 from Auto3D.foundation.logging import get_logger
 from Auto3D.foundation.process import QueueLike, terminate_process
-
-if TYPE_CHECKING:
-    from Auto3D.io.results import ProgressEvent
 
 logger = get_logger(__name__)
 
 DEFAULT_ABNORMAL_EXIT_TIMEOUT: Final[float] = 600.0
 DEFAULT_POLL_INTERVAL: Final[float] = 0.2
 DEFAULT_TERMINATE_TIMEOUT: Final[float] = 5.0
+
+__all__ = [
+    "DEFAULT_ABNORMAL_EXIT_TIMEOUT",
+    "DEFAULT_POLL_INTERVAL",
+    "DEFAULT_TERMINATE_TIMEOUT",
+    "SupervisionReport",
+    "WorkerSupervisor",
+    "drain_event_queue",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,16 +40,36 @@ class SupervisionReport:
     aborted_producer: bool
 
 
-def _emit_progress(
-    event: ProgressEvent,
-    callback: Callable[[ProgressEvent], None] | None,
+def _dispatch_event(
+    event: RunEvent,
+    on_event: EventSink | None,
+    progress: Callable[[ProgressEvent], None] | None,
 ) -> None:
-    if callback is None:
-        return
-    try:
-        callback(event)
-    except Exception:
-        logger.debug("Progress callback failed for event %r", event, exc_info=True)
+    if on_event is not None:
+        try:
+            on_event(event)
+        except Exception:
+            logger.debug("Event sink failed for event %r", event, exc_info=True)
+    if progress is not None and isinstance(event, ProgressEvent):
+        try:
+            progress(event)
+        except Exception:
+            logger.debug("Progress callback failed for event %r", event, exc_info=True)
+
+
+def drain_event_queue(
+    event_queue: QueueLike[RunEvent],
+    *,
+    on_event: EventSink | None = None,
+    progress: Callable[[ProgressEvent], None] | None = None,
+) -> None:
+    """Non-blockingly drain all currently queued :data:`RunEvent`s and fan them out."""
+    while True:
+        try:
+            event = event_queue.get_nowait()
+        except (stdlib_queue.Empty, OSError, EOFError, BrokenPipeError):
+            break
+        _dispatch_event(event, on_event, progress)
 
 
 def _top_up_sentinels(chunk_queue: QueueLike[Any], count: int) -> None:
@@ -56,7 +83,7 @@ class WorkerSupervisor:
 
     Handles reverse abort (all consumers dead while producer runs), sentinel top-up
     on abnormal producer exit, bounded escalation for wedged consumers after a
-    signal-killed producer, and continuous progress-queue draining.
+    signal-killed producer, and continuous :data:`RunEvent` queue draining.
     """
 
     def __init__(
@@ -76,16 +103,17 @@ class WorkerSupervisor:
         consumers: Sequence[BaseProcess],
         chunk_queue: QueueLike[Any],
         *,
-        progress_queue: QueueLike[ProgressEvent] | None = None,
-        on_progress: Callable[[ProgressEvent], None] | None = None,
+        event_queue: QueueLike[RunEvent] | None = None,
+        on_event: EventSink | None = None,
+        progress: Callable[[ProgressEvent], None] | None = None,
     ) -> SupervisionReport:
-        """Poll worker liveness, drain progress events, and join all processes safely."""
+        """Poll worker liveness, drain :data:`RunEvent`s, and join all processes safely."""
         consumer_list = list(consumers)
         sentinels_checked = False
         aborted_producer = False
         timed_out = False
         abnormal_deadline: float | None = None
-        progress_open = progress_queue is not None
+        event_open = event_queue is not None
 
         while producer.is_alive() or any(c.is_alive() for c in consumer_list):
             if (
@@ -140,15 +168,15 @@ class WorkerSupervisor:
             if abnormal_deadline is not None:
                 wait_s = max(0.0, min(wait_s, abnormal_deadline - time.monotonic()))
 
-            if progress_open and progress_queue is not None:
+            if event_open and event_queue is not None:
                 try:
-                    event = progress_queue.get(timeout=wait_s)
+                    event = event_queue.get(timeout=wait_s)
                 except stdlib_queue.Empty:
                     continue
                 except (OSError, EOFError, BrokenPipeError):
-                    progress_open = False
+                    event_open = False
                     continue
-                _emit_progress(event, on_progress)
+                _dispatch_event(event, on_event, progress)
             else:
                 target = (
                     producer
@@ -167,13 +195,8 @@ class WorkerSupervisor:
             if not consumer.is_alive():
                 consumer.join(timeout=0)
 
-        if progress_open and progress_queue is not None:
-            while True:
-                try:
-                    event = progress_queue.get_nowait()
-                except (stdlib_queue.Empty, OSError, EOFError, BrokenPipeError):
-                    break
-                _emit_progress(event, on_progress)
+        if event_open and event_queue is not None:
+            drain_event_queue(event_queue, on_event=on_event, progress=progress)
 
         self._log_abnormal_exit(producer, "Producer")
         for idx, consumer in enumerate(consumer_list, start=1):

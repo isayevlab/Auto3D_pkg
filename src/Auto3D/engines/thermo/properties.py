@@ -11,9 +11,30 @@ from rdkit import Chem
 from rdkit.Chem import rdmolops
 
 from Auto3D.foundation.logging import get_logger
+from Auto3D.foundation.properties import PropertyKey
 from Auto3D.io.records import record_name
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "CALLER_SUPPLIED_MASSES",
+    "GeometryClass",
+    "ISOTOPE_LABELED_MASSES",
+    "LINEARITY_MAX_PERP_ANGSTROM",
+    "LINEARITY_MOMENT_RATIO",
+    "MAX_SYMMETRY_NUMBER",
+    "MOST_ABUNDANT_MASSES",
+    "MassConvention",
+    "MolecularGeometry",
+    "STANDARD_ATOMIC_WEIGHTS",
+    "SymmetryWarningState",
+    "classify_geometry",
+    "classify_mass_convention",
+    "geometry_from_mol",
+    "inertia_tensor_and_moments",
+    "masses_from_mol",
+    "symmetry_number_from_mol",
+]
 
 GeometryClass: TypeAlias = Literal["monatomic", "linear", "nonlinear"]
 MassConvention: TypeAlias = Literal[
@@ -156,22 +177,24 @@ def symmetry_number_from_mol(
     or when invalid/unparseable (logging per offending record).
     """
     mol_name = record_name(mol, fallback="molecule")
-    if mol.HasProp("symmetry_number"):
-        raw = mol.GetProp("symmetry_number")
+    prop = PropertyKey.SYMMETRY_NUMBER
+    if mol.HasProp(prop):
+        raw = mol.GetProp(prop)
         try:
-            value = int(raw)
+            value = int(str(raw).strip())
         except (ValueError, TypeError):
             logger.warning(
-                "Molecule %s has unparseable 'symmetry_number' (%r); falling back to sigma=1.",
+                "Molecule %s has unparseable %r (%r); falling back to sigma=1.",
                 mol_name,
+                prop.value,
                 raw,
             )
             return 1
         if value < 1 or value > MAX_SYMMETRY_NUMBER:
             logger.warning(
-                "Molecule %s has invalid 'symmetry_number' (%d); expected 1..%d. "
-                "Falling back to sigma=1.",
+                "Molecule %s has invalid %r (%d); expected 1..%d. Falling back to sigma=1.",
                 mol_name,
+                prop.value,
                 value,
                 MAX_SYMMETRY_NUMBER,
             )
@@ -180,8 +203,9 @@ def symmetry_number_from_mol(
 
     if warning_state is None or not warning_state.warned:
         logger.warning(
-            "No 'symmetry_number' property on %s; using sigma=1 (Gibbs energy is biased low "
+            "No %r property on %s; using sigma=1 (Gibbs energy is biased low "
             "by RT*ln(sigma) when comparing species with different rotational symmetries).",
+            prop.value,
             mol_name,
         )
         if warning_state is not None:

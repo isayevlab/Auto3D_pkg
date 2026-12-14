@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 
 from Auto3D.engines.batch_opt.evaluator import BatchedEvaluator, is_oom_error
-from Auto3D.engines.batch_opt.steppers import StepOptimizer, StepperFactory, create_stepper_factory
+from Auto3D.engines.batch_opt.steppers import StepOptimizer, StepperFactory, create_stepper
 from Auto3D.engines.potentials.batch import MolecularBatch
 from Auto3D.foundation.config import OptimizationConfig
+from Auto3D.foundation.events import ProgressEvent, StageId
 from Auto3D.foundation.exceptions import OptimizationError
 from Auto3D.foundation.logging import get_logger
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "BatchResult",
+    "OptimizationState",
+    "optimize_batch",
+]
 
 
 @dataclass(slots=True)
@@ -30,17 +39,6 @@ class OptimizationState:
     oscillating_count: torch.Tensor
     converged_step: torch.Tensor
     smallest_fmax: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class ProgressSnapshot:
-    """Periodic live-progress counts emitted to optional UI callbacks."""
-
-    step: int
-    total: int
-    converged: int
-    dropped: int
-    active: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,22 +76,74 @@ def _compute_fmax(forces: torch.Tensor) -> torch.Tensor:
     return fmax
 
 
-def _snapshot(state: OptimizationState, step: int) -> ProgressSnapshot:
+def _snapshot(
+    state: OptimizationState,
+    step: int,
+    *,
+    job_index: int = 0,
+    device_label: str = "",
+    bucket_idx: int = 0,
+    n_buckets: int = 0,
+    max_steps: int = 0,
+) -> ProgressEvent:
+    """Build a :class:`ProgressEvent` using a single fused GPU-to-CPU transfer."""
     total = int(state.coords.shape[0])
-    converged = int(state.converged.sum().item())
-    dropped = int(state.oscillating.sum().item())
-    non_finite = int(state.non_finite.sum().item())
+    if total == 0:
+        return ProgressEvent(
+            job=job_index,
+            step=step,
+            total=0,
+            converged=0,
+            dropped=0,
+            active=0,
+            non_finite=0,
+            device=device_label,
+            bucket=bucket_idx,
+            n_buckets=n_buckets,
+            max_steps=max_steps,
+            median_fmax=None,
+            stage=StageId.OPTIMIZE.value,
+        )
+
+    active_mask = ~(state.converged | state.oscillating | state.non_finite)
+    nan_f = torch.full_like(state.fmax, float("nan"))
+    active_fmax = torch.where(active_mask, state.fmax, nan_f)
+    packed: list[float] = torch.stack(
+        (
+            state.converged.sum().to(torch.float64),
+            state.oscillating.sum().to(torch.float64),
+            state.non_finite.sum().to(torch.float64),
+            torch.nanmedian(active_fmax).to(torch.float64),
+        )
+    ).tolist()
+
+    converged = int(packed[0])
+    dropped = int(packed[1])
+    non_finite = int(packed[2])
     active = total - converged - dropped - non_finite
-    return ProgressSnapshot(
+    med_raw = float(packed[3])
+    median_fmax: float | None = med_raw if (active > 0 and math.isfinite(med_raw)) else None
+
+    return ProgressEvent(
+        job=job_index,
         step=step,
         total=total,
         converged=converged,
         dropped=dropped,
         active=active,
+        non_finite=non_finite,
+        device=device_label,
+        bucket=bucket_idx,
+        n_buckets=n_buckets,
+        max_steps=max_steps,
+        median_fmax=median_fmax,
+        stage=StageId.OPTIMIZE.value,
     )
 
 
 def _log_stats(state: OptimizationState, step: int) -> None:
+    if not logger.isEnabledFor(logging.INFO):
+        return
     snap = _snapshot(state, step)
     logger.info(
         "Total 3D structures: %d  Converged: %d   Dropped(Oscillating): %d    Active: %d",
@@ -106,15 +156,31 @@ def _log_stats(state: OptimizationState, step: int) -> None:
 
 def _emit_progress(
     state: OptimizationState,
-    progress_cb: Callable[[ProgressSnapshot], None] | None,
+    progress_cb: Callable[[ProgressEvent], None] | None,
     step: int,
+    *,
+    job_index: int = 0,
+    device_label: str = "",
+    bucket_idx: int = 0,
+    n_buckets: int = 0,
+    max_steps: int = 0,
 ) -> None:
     if progress_cb is None:
         return
     try:
-        progress_cb(_snapshot(state, step))
+        progress_cb(
+            _snapshot(
+                state,
+                step,
+                job_index=job_index,
+                device_label=device_label,
+                bucket_idx=bucket_idx,
+                n_buckets=n_buckets,
+                max_steps=max_steps,
+            )
+        )
     except Exception:
-        pass
+        logger.debug("Progress callback raised at step %d; ignoring.", step, exc_info=True)
 
 
 def _step_active_subset(
@@ -276,11 +342,17 @@ def optimize_batch(
     config: OptimizationConfig,
     *,
     stepper_factory: StepperFactory | None = None,
-    progress_cb: Callable[[ProgressSnapshot], None] | None = None,
+    progress_cb: Callable[[ProgressEvent], None] | None = None,
+    progress_every: int = 10,
+    job_index: int = 0,
+    device_label: str = "",
+    bucket_idx: int = 0,
+    n_buckets: int = 0,
 ) -> BatchResult:
     """Optimize a padded :class:`MolecularBatch` to ``config.force_tol`` or ``config.max_steps``."""
     n_mols = batch.batch_size
     device = batch.coords.device
+    effective_device = device_label or str(device)
 
     state = OptimizationState(
         coords=batch.coords.detach().clone(),
@@ -310,7 +382,7 @@ def optimize_batch(
     factory = (
         stepper_factory
         if stepper_factory is not None
-        else create_stepper_factory(config.optimizer, preset=config.fire_preset)
+        else create_stepper(config.optimizer, **config.options)
     )
     stepper = factory(state.coords)
 
@@ -318,6 +390,17 @@ def optimize_batch(
     log_interval = max_steps // 10
     active_idx = torch.arange(n_mols, dtype=torch.long, device=device)
     steps_run = 0
+
+    _emit_progress(
+        state,
+        progress_cb,
+        0,
+        job_index=job_index,
+        device_label=effective_device,
+        bucket_idx=bucket_idx,
+        n_buckets=n_buckets,
+        max_steps=max_steps,
+    )
 
     for step in range(1, max_steps + 1):
         steps_run = step
@@ -335,13 +418,31 @@ def optimize_batch(
 
         if log_interval > 0 and step % log_interval == 0:
             _log_stats(state, step)
-        if step % 10 == 0:
-            _emit_progress(state, progress_cb, step)
+        if progress_every > 0 and step % progress_every == 0:
+            _emit_progress(
+                state,
+                progress_cb,
+                step,
+                job_index=job_index,
+                device_label=effective_device,
+                bucket_idx=bucket_idx,
+                n_buckets=n_buckets,
+                max_steps=max_steps,
+            )
         if active_idx.numel() == 0:
             break
 
     _recompute_final_energy_and_fmax(batch, state, evaluator)
-    _emit_progress(state, progress_cb, steps_run)
+    _emit_progress(
+        state,
+        progress_cb,
+        steps_run,
+        job_index=job_index,
+        device_label=effective_device,
+        bucket_idx=bucket_idx,
+        n_buckets=n_buckets,
+        max_steps=max_steps,
+    )
 
     if active_idx.numel() > 0:
         logger.info("Reached maximum optimization steps (%d):", max_steps)

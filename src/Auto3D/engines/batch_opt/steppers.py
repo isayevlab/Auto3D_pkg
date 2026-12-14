@@ -1,16 +1,68 @@
-"""Pluggable per-molecule geometry step optimizers (FIRE and registry)."""
+"""Pluggable per-molecule geometry step optimizers (FIRE and zero-torch registry).
+
+Pure stdlib + ``foundation`` at module import time: ``torch`` is imported lazily
+inside :class:`FIRE` methods so inspecting :data:`STEPPER_REGISTRY` or calling
+:func:`list_optimizers` never loads PyTorch.
+"""
 
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Final, Protocol, TypeAlias
-
-import torch
+from dataclasses import dataclass, fields, replace
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, runtime_checkable
 
 from Auto3D.foundation.exceptions import ConfigurationError
 from Auto3D.foundation.registry import Registry
+
+if TYPE_CHECKING:
+    import torch
+
+__all__ = [
+    "FIRE",
+    "FIRE_PRESETS",
+    "STEPPER_REGISTRY",
+    "FireParams",
+    "StepOptimizer",
+    "StepperFactory",
+    "create_stepper",
+    "list_optimizers",
+    "register_optimizer",
+    "unregister_optimizer",
+]
+
+
+def _validate_positive_float(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"FIRE option {name!r} must be a finite number, got {value!r}.")
+    fval = float(value)
+    if not (math.isfinite(fval) and fval > 0.0):
+        raise ConfigurationError(f"FIRE option {name!r} must be finite and > 0, got {value!r}.")
+    return fval
+
+
+def _validate_bounded_float(
+    name: str,
+    value: object,
+    *,
+    low: float,
+    high: float,
+    low_inclusive: bool = False,
+    high_inclusive: bool = True,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"FIRE option {name!r} must be a finite number, got {value!r}.")
+    fval = float(value)
+    low_ok = fval >= low if low_inclusive else fval > low
+    high_ok = fval <= high if high_inclusive else fval < high
+    if not (math.isfinite(fval) and low_ok and high_ok):
+        low_br = "[" if low_inclusive else "("
+        high_br = "]" if high_inclusive else ")"
+        raise ConfigurationError(
+            f"FIRE option {name!r} must be in {low_br}{low}, {high}{high_br}, got {value!r}."
+        )
+    return fval
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +79,47 @@ class FireParams:
     n_min: int = 5
     skip_first_progress_test: bool = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "dt_max", _validate_positive_float("dt_max", self.dt_max))
+        object.__setattr__(self, "dt_init", _validate_positive_float("dt_init", self.dt_init))
+        object.__setattr__(self, "maxstep", _validate_positive_float("maxstep", self.maxstep))
+        if isinstance(self.finc, bool) or not isinstance(self.finc, (int, float)):
+            raise ConfigurationError(
+                f"FIRE option 'finc' must be a finite number >= 1.0, got {self.finc!r}."
+            )
+        finc_val = float(self.finc)
+        if not (math.isfinite(finc_val) and finc_val >= 1.0):
+            raise ConfigurationError(
+                f"FIRE option 'finc' must be finite and >= 1.0, got {self.finc!r}."
+            )
+        object.__setattr__(self, "finc", finc_val)
+        object.__setattr__(
+            self,
+            "fdec",
+            _validate_bounded_float("fdec", self.fdec, low=0.0, high=1.0),
+        )
+        object.__setattr__(
+            self,
+            "astart",
+            _validate_bounded_float("astart", self.astart, low=0.0, high=1.0, low_inclusive=True),
+        )
+        object.__setattr__(
+            self,
+            "fa",
+            _validate_bounded_float("fa", self.fa, low=0.0, high=1.0),
+        )
+        if isinstance(self.n_min, bool) or not isinstance(self.n_min, int) or self.n_min < 0:
+            raise ConfigurationError(
+                f"FIRE option 'n_min' must be a non-negative integer, got {self.n_min!r}."
+            )
+        if not isinstance(self.skip_first_progress_test, bool):
+            raise ConfigurationError(
+                "FIRE option 'skip_first_progress_test' must be a boolean, "
+                f"got {self.skip_first_progress_test!r}."
+            )
+
+
+_FIRE_PARAM_FIELDS: Final[frozenset[str]] = frozenset(f.name for f in fields(FireParams))
 
 FIRE_PRESETS: Final[dict[str, FireParams]] = {
     "auto3d": FireParams(
@@ -54,6 +147,7 @@ FIRE_PRESETS: Final[dict[str, FireParams]] = {
 }
 
 
+@runtime_checkable
 class StepOptimizer(Protocol):
     """Protocol implemented by batched per-molecule coordinate steppers."""
 
@@ -62,7 +156,7 @@ class StepOptimizer(Protocol):
     def retain(self, active_idx: torch.Tensor) -> None: ...
 
 
-StepperFactory: TypeAlias = Callable[[torch.Tensor], StepOptimizer]
+StepperFactory: TypeAlias = Callable[["torch.Tensor"], StepOptimizer]
 
 _NORM_EPS: Final[float] = 1e-30
 
@@ -71,6 +165,8 @@ class FIRE:
     """Per-molecule independent symplectic-Euler FIRE (Bitzek et al., PRL 2006)."""
 
     def __init__(self, coords: torch.Tensor, params: FireParams | None = None) -> None:
+        import torch
+
         p = FIRE_PRESETS["auto3d"] if params is None else params
         self.params: FireParams = p
         batch_size = int(coords.shape[0])
@@ -85,6 +181,8 @@ class FIRE:
 
     def step(self, coords: torch.Tensor, forces: torch.Tensor) -> torch.Tensor:
         """Advance coordinates one symplectic-Euler FIRE step with per-molecule adaptation."""
+        import torch
+
         p = self.params
         vf = (forces * self.v).flatten(-2, -1).sum(-1)
         progressing = vf > 0.0
@@ -134,6 +232,8 @@ class FIRE:
 
     def retain(self, active_idx: torch.Tensor) -> None:
         """Subset internal state to ``active_idx`` via sync-free ``index_select``."""
+        import torch
+
         if active_idx.dtype != torch.long:
             raise ValueError(
                 "FIRE.retain expects an int64 index tensor (torch.long), not a boolean mask."
@@ -145,13 +245,23 @@ class FIRE:
         self.first_step = self.first_step.index_select(0, active_idx)
 
     @classmethod
-    def factory(cls, preset: str = "auto3d") -> StepperFactory:
-        """Build a :data:`StepperFactory` configured from a named :data:`FIRE_PRESETS` entry."""
+    def factory(cls, preset: str = "auto3d", **options: Any) -> StepperFactory:
+        """Build a :data:`StepperFactory` from a :data:`FIRE_PRESETS` entry and field overrides."""
+        if not isinstance(preset, str):
+            available = ", ".join(sorted(FIRE_PRESETS))
+            raise ConfigurationError(f"Unknown FIRE preset {preset!r}. Available: {available}.")
         key = preset.strip().lower()
         if key not in FIRE_PRESETS:
             available = ", ".join(sorted(FIRE_PRESETS))
             raise ConfigurationError(f"Unknown FIRE preset {preset!r}. Available: {available}.")
-        params = FIRE_PRESETS[key]
+
+        unknown = sorted(set(options) - _FIRE_PARAM_FIELDS)
+        if unknown:
+            valid = ", ".join(sorted(("preset", *_FIRE_PARAM_FIELDS)))
+            bad_keys = ", ".join(repr(k) for k in unknown)
+            raise ConfigurationError(f"Unknown FIRE option(s): {bad_keys}. Valid options: {valid}.")
+
+        params = replace(FIRE_PRESETS[key], **options) if options else FIRE_PRESETS[key]
 
         def _build(coords: torch.Tensor) -> StepOptimizer:
             return cls(coords, params)
@@ -166,31 +276,53 @@ STEPPER_REGISTRY: Registry[Callable[..., StepperFactory], str] = Registry(
 )
 
 
-def register_stepper(
+def register_optimizer(
     name: str,
-    factory_builder: Callable[..., StepperFactory],
+    factory: Callable[..., StepperFactory],
     *,
-    description: str = "",
     aliases: tuple[str, ...] = (),
+    meta: str | None = None,
+    replace: bool = False,
 ) -> None:
     """Register a stepper factory builder under ``name``."""
-    STEPPER_REGISTRY.register(name, factory_builder, description, aliases=aliases)
-
-
-def create_stepper_factory(name: str, *, preset: str = "auto3d") -> StepperFactory:
-    """Resolve an optimizer by ``name`` and return a configured :data:`StepperFactory`."""
-    builder = STEPPER_REGISTRY.resolve(name)
-    params = inspect.signature(builder).parameters
-    accepts_preset = "preset" in params or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    STEPPER_REGISTRY.register(
+        name,
+        factory,
+        "" if meta is None else meta,
+        aliases=aliases,
+        replace=replace,
     )
-    if accepts_preset:
-        return builder(preset=preset)
-    return builder()
 
 
-register_stepper(
+def unregister_optimizer(name: str) -> bool:
+    """Remove an optimizer (and its aliases) from :data:`STEPPER_REGISTRY`."""
+    return STEPPER_REGISTRY.unregister(name)
+
+
+def list_optimizers() -> list[str]:
+    """Return canonical names of all registered optimizers sorted alphabetically."""
+    return STEPPER_REGISTRY.names()
+
+
+def create_stepper(name: str, **options: Any) -> StepperFactory:
+    """Resolve an optimizer by ``name`` and return a configured :data:`StepperFactory`."""
+    if not isinstance(name, str) or not name.strip():
+        available = ", ".join(repr(n) for n in STEPPER_REGISTRY.names())
+        raise ConfigurationError(f"Unknown optimizer {name!r}. Available: {available}.")
+    builder = STEPPER_REGISTRY.resolve(name.strip())
+    try:
+        sig = inspect.signature(builder)
+    except (TypeError, ValueError):
+        return builder(**options)
+    try:
+        bound = sig.bind(**options)
+    except TypeError as exc:
+        raise ConfigurationError(f"Invalid options for optimizer {name!r}: {exc}") from exc
+    return builder(*bound.args, **bound.kwargs)
+
+
+register_optimizer(
     "fire",
     FIRE.factory,
-    description="Symplectic-Euler FIRE optimizer with per-molecule adaptive time stepping",
+    meta="Symplectic-Euler FIRE optimizer with per-molecule adaptive time stepping",
 )

@@ -1,0 +1,488 @@
+/* Auto3D 4.0 Interactive Textual Workbench Stylesheet
+ * Uses Textual semantic palette tokens so dark and light themes adapt cleanly.
+ */
+
+Screen {
+    background: $background;
+    color: $foreground;
+}
+
+#main-tabs {
+    height: 1fr;
+}
+
+#main-tabs > ContentSwitcher {
+    height: 1fr;
+}
+
+TabPane {
+    padding: 0 1;
+    height: 1fr;
+}
+
+/* Shared layout helpers */
+.split-horizontal {
+    layout: horizontal;
+    height: 1fr;
+}
+
+.split-vertical {
+    layout: vertical;
+    height: 1fr;
+}
+
+.toolbar {
+    height: auto;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+.toolbar > * {
+    margin-right: 1;
+}
+
+.section-title {
+    text-style: bold;
+    color: $primary;
+    margin-bottom: 0;
+}
+
+.card {
+    border: round $primary-muted;
+    background: $surface;
+    padding: 0 1;
+    margin-bottom: 1;
+    height: auto;
+}
+
+.card-grow {
+    border: round $primary-muted;
+    background: $surface;
+    padding: 0 1;
+    height: 1fr;
+}
+
+.status-bar {
+    height: auto;
+    padding: 0 1;
+    background: $panel;
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
+.badge-ok {
+    color: $success;
+    text-style: bold;
+}
+
+.badge-warn {
+    color: $warning;
+    text-style: bold;
+}
+
+.badge-err {
+    color: $error;
+    text-style: bold;
+}
+
+.badge-dim {
+    color: $text-muted;
+}
+
+.field-label {
+    width: 18;
+    height: auto;
+    padding: 1 1 0 0;
+    color: $text-muted;
+}
+
+.inline-label {
+    width: auto;
+    height: auto;
+    padding: 1 1 0 0;
+    color: $text-muted;
+}
+
+.form-row {
+    height: auto;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+.form-row > Input {
+    width: 1fr;
+}
+
+.form-row > Select {
+    width: 1fr;
+}
+
+.form-row > Button {
+    margin-left: 1;
+}
+
+.compact-input {
+    width: 12;
+}
+
+.compact-select {
+    width: 18;
+}
+
+DataTable {
+    height: 1fr;
+    background: $surface;
+}
+
+/* ======================== Inspector Pane ======================== */
+#inspector-body {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#inspector-sidebar {
+    width: 38;
+    min-width: 28;
+    max-width: 48;
+    height: 1fr;
+    border-right: solid $primary-muted;
+    padding-right: 1;
+    margin-right: 1;
+}
+
+#inspector-path-row {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#inspector-path-input {
+    width: 1fr;
+}
+
+#inspector-load-btn {
+    min-width: 8;
+    margin-left: 1;
+}
+
+#inspector-search-input {
+    margin-bottom: 1;
+}
+
+#inspector-mol-table {
+    height: 1fr;
+}
+
+#inspector-main {
+    width: 1fr;
+    height: 1fr;
+}
+
+#inspector-controls {
+    height: auto;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+#inspector-controls > * {
+    margin-right: 1;
+}
+
+#inspector-basis-select {
+    width: 18;
+}
+
+#inspector-sort-select {
+    width: 16;
+}
+
+#inspector-temp-input {
+    width: 11;
+}
+
+#inspector-export-btn {
+    min-width: 10;
+}
+
+#inspector-conf-container {
+    height: 1fr;
+    min-height: 8;
+    margin-bottom: 1;
+}
+
+#inspector-detail-tabs {
+    height: 1fr;
+    min-height: 12;
+    border-top: solid $primary-muted;
+}
+
+#inspector-detail-tabs > ContentSwitcher {
+    height: 1fr;
+}
+
+#structure-toolbar {
+    height: auto;
+    align: left middle;
+    margin-bottom: 0;
+}
+
+#structure-toolbar > Button {
+    min-width: 6;
+    margin-right: 1;
+}
+
+#structure-angles {
+    width: 1fr;
+    padding: 1 1 0 0;
+    color: $text-muted;
+}
+
+#structure-panels {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#structure-2d-box {
+    width: 1fr;
+    height: 1fr;
+    border: round $panel;
+    padding: 0 1;
+    margin-right: 1;
+    overflow: auto;
+}
+
+#structure-3d-box {
+    width: 1fr;
+    height: 1fr;
+    border: round $panel;
+    padding: 0 1;
+    overflow: auto;
+}
+
+#energy-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+
+#thermo-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+
+#inspector-props-table {
+    height: 1fr;
+}
+
+/* ======================== Run Builder Pane ======================== */
+#run-body {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#run-form-scroll {
+    width: 3fr;
+    min-width: 50;
+    height: 1fr;
+    padding-right: 1;
+    margin-right: 1;
+    border-right: solid $primary-muted;
+}
+
+#run-right {
+    width: 2fr;
+    min-width: 36;
+    height: 1fr;
+}
+
+#run-preset-row {
+    height: auto;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+#run-preset-row > Button {
+    margin-right: 1;
+    min-width: 10;
+}
+
+#run-validation-badge {
+    height: auto;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#run-config-status {
+    height: auto;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#run-cli-preview {
+    height: auto;
+    max-height: 8;
+    overflow-y: auto;
+}
+
+#run-progress-scroll {
+    height: 1fr;
+}
+
+#run-actions-row {
+    height: auto;
+    align: left middle;
+    margin-top: 1;
+}
+
+#run-actions-row > Button {
+    margin-right: 1;
+}
+
+#run-switches-row {
+    height: auto;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+#run-switches-row > * {
+    margin-right: 1;
+}
+
+/* ======================== Models & Hardware Pane ======================== */
+#models-body {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#models-left {
+    width: 1fr;
+    height: 1fr;
+    padding-right: 1;
+    margin-right: 1;
+    border-right: solid $primary-muted;
+}
+
+#models-right {
+    width: 1fr;
+    min-width: 58;
+    height: 1fr;
+}
+
+#models-potentials-box {
+    height: 2fr;
+    min-height: 10;
+    margin-bottom: 1;
+}
+
+#models-selected-info {
+    height: auto;
+    padding: 0 1;
+    margin-bottom: 1;
+    background: $panel;
+}
+
+#models-plugins-scroll {
+    height: 1fr;
+    min-height: 8;
+}
+
+#models-ptable-scroll {
+    height: auto;
+    max-height: 18;
+    margin-bottom: 1;
+}
+
+#models-hw-scroll {
+    height: 1fr;
+}
+
+#models-actions-row {
+    height: auto;
+    align: left middle;
+    margin-top: 1;
+}
+
+#models-actions-row > Button {
+    margin-right: 1;
+}
+
+#models-action-status {
+    height: auto;
+    padding: 0 1;
+    margin-top: 1;
+    background: $panel;
+}
+
+/* ======================== Logs & Diagnostics Pane ======================== */
+#logs-toolbar {
+    height: auto;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+#logs-toolbar > * {
+    margin-right: 1;
+}
+
+#logs-level-select {
+    width: 16;
+}
+
+#logs-file-input {
+    width: 1fr;
+}
+
+#logs-status {
+    height: auto;
+    padding: 0 1;
+    background: $panel;
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
+#logs-viewer {
+    height: 1fr;
+    border: round $primary-muted;
+    background: $surface;
+    padding: 0 1;
+}
+
+/* ======================== Modal Dialogs ======================== */
+ExportModal {
+    align: center middle;
+    background: $background 65%;
+}
+
+#export-dialog {
+    width: 68;
+    max-width: 92%;
+    height: auto;
+    border: thick $primary;
+    background: $surface;
+    padding: 1 2;
+}
+
+#export-title {
+    text-style: bold;
+    color: $primary;
+    margin-bottom: 1;
+}
+
+#export-summary {
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
+#export-error {
+    color: $error;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#export-buttons {
+    height: auto;
+    align: right middle;
+    margin-top: 1;
+}
+
+#export-buttons > Button {
+    margin-left: 1;
+}
