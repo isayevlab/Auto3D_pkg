@@ -38,10 +38,16 @@ def configure_logging(verbose: bool = False, quiet: bool = False) -> logging.Log
         if isinstance(existing, logging.StreamHandler) and not isinstance(
             existing, logging.FileHandler
         ):
-            has_stream = True
             stream = getattr(existing, "stream", None)
-            if stream is not sys.stderr or getattr(stream, "closed", False):
-                existing.setStream(sys.stderr)
+            if stream is None or getattr(stream, "closed", False):
+                root.removeHandler(existing)
+                continue
+            has_stream = True
+            if stream is not sys.stderr:
+                try:
+                    existing.setStream(sys.stderr)
+                except ValueError:
+                    existing.stream = sys.stderr
 
     if not root.handlers and not has_stream:
         handler = logging.StreamHandler(sys.stderr)
