@@ -175,9 +175,11 @@ class RunDashboard:
                 state.status = StageStatus.RUNNING
             elif event.status is StageStatus.COMPLETED:
                 state.running_jobs.discard(event.job)
+                state.failed_jobs.discard(event.job)
                 state.completed_jobs.add(event.job)
-                state.completed = len(state.completed_jobs)
-                if state.completed >= self._n_chunks and not state.running_jobs:
+                n_done = len(state.completed_jobs | state.failed_jobs)
+                state.completed = n_done
+                if n_done >= self._n_chunks and not state.running_jobs:
                     state.status = (
                         StageStatus.FAILED if state.failed_jobs else StageStatus.COMPLETED
                     )
@@ -187,17 +189,28 @@ class RunDashboard:
                     state.status = StageStatus.RUNNING
             elif event.status is StageStatus.FAILED:
                 state.running_jobs.discard(event.job)
+                state.completed_jobs.discard(event.job)
                 state.failed_jobs.add(event.job)
-                if not state.running_jobs:
+                n_done = len(state.completed_jobs | state.failed_jobs)
+                state.completed = n_done
+                if n_done >= self._n_chunks and not state.running_jobs:
                     state.status = StageStatus.FAILED
                     if state.started_at is not None:
                         state.elapsed_seconds = now - state.started_at
+                else:
+                    state.status = StageStatus.RUNNING
             elif event.status is StageStatus.SKIPPED:
                 state.running_jobs.discard(event.job)
+                state.failed_jobs.discard(event.job)
                 state.completed_jobs.add(event.job)
-                state.completed = len(state.completed_jobs)
-                if state.completed >= self._n_chunks and not state.running_jobs:
-                    state.status = StageStatus.SKIPPED
+                n_done = len(state.completed_jobs | state.failed_jobs)
+                state.completed = n_done
+                if n_done >= self._n_chunks and not state.running_jobs:
+                    state.status = StageStatus.FAILED if state.failed_jobs else StageStatus.SKIPPED
+                    if state.started_at is not None:
+                        state.elapsed_seconds = now - state.started_at
+                else:
+                    state.status = StageStatus.RUNNING
             if event.detail:
                 state.detail = event.detail
             return
@@ -377,10 +390,13 @@ class RunDashboard:
                         text += f" · ETA {format_duration(eta)}"
             return f"[dim]{escape_markup(text)}[/dim]"
 
-        if state.completed_jobs or state.running_jobs:
+        if state.completed_jobs or state.failed_jobs or state.running_jobs:
             total_chunks = state.total or self._n_chunks or 0
             if total_chunks > 0:
-                return f"[dim]{len(state.completed_jobs)}/{total_chunks} chunks[/dim]"
+                n_done = len(state.completed_jobs | state.failed_jobs)
+                if state.failed_jobs:
+                    return f"[dim]{n_done}/{total_chunks} chunks ({len(state.failed_jobs)} failed)[/dim]"
+                return f"[dim]{n_done}/{total_chunks} chunks[/dim]"
 
         if state.detail:
             return f"[dim]{escape_markup(state.detail[:44])}[/dim]"
@@ -589,15 +605,15 @@ class PlainProgressReporter:
             if isinstance(event, RunStartedEvent):
                 devs = ", ".join(event.devices) if event.devices else "auto"
                 parts = [
-                    f"Auto3D {escape_markup(_auto3d_version())}",
-                    escape_markup(event.command),
-                    f"input={escape_markup(event.input_label)}",
-                    f"potential={escape_markup(event.potential)}",
-                    f"devices={escape_markup(devs)}",
+                    f"Auto3D {_auto3d_version()}",
+                    event.command,
+                    f"input={event.input_label}",
+                    f"potential={event.potential}",
+                    f"devices={devs}",
                 ]
                 if event.selection:
-                    parts.append(f"selection={escape_markup(event.selection)}")
-                error_console.print(" | ".join(parts))
+                    parts.append(f"selection={event.selection}")
+                error_console.print(Text(" | ".join(parts)))
                 return
 
             if isinstance(event, StageEvent):
@@ -610,8 +626,7 @@ class PlainProgressReporter:
                     else ""
                 )
                 error_console.print(
-                    f"[{escape_markup(event.status.value.upper())}] "
-                    f"{escape_markup(label)}{job_tag}{escape_markup(detail)}{dur}"
+                    Text(f"[{event.status.value.upper()}] {label}{job_tag}{detail}{dur}")
                 )
                 return
 
@@ -628,9 +643,11 @@ class PlainProgressReporter:
                     else ""
                 )
                 error_console.print(
-                    f"Optimize{escape_markup(dev)}{bkt}: step {event.step} | "
-                    f"conv={event.converged} active={event.active} "
-                    f"drop={event.dropped} nan={event.non_finite}{fmax}"
+                    Text(
+                        f"Optimize{dev}{bkt}: step {event.step} | "
+                        f"conv={event.converged} active={event.active} "
+                        f"drop={event.dropped} nan={event.non_finite}{fmax}"
+                    )
                 )
                 return
 
@@ -643,17 +660,17 @@ class PlainProgressReporter:
                 extra = f" ts={event.n_transition_states}" if event.n_transition_states > 0 else ""
                 detail = f" ({event.detail})" if event.detail else ""
                 error_console.print(
-                    f"{escape_markup(label)}: {event.completed}/{event.total} "
-                    f"(ok={event.succeeded} fail={event.failed}{extra}){escape_markup(detail)}"
+                    Text(
+                        f"{label}: {event.completed}/{event.total} "
+                        f"(ok={event.succeeded} fail={event.failed}{extra}){detail}"
+                    )
                 )
                 return
 
             if isinstance(event, AdvisoryEvent):
                 lvl = event.level.upper()
                 style = "red" if lvl in ("ERROR", "CRITICAL") else "yellow"
-                error_console.print(
-                    f"[{style}]{escape_markup(lvl)}[/{style}] {escape_markup(event.message)}"
-                )
+                error_console.print(Text.assemble((lvl, style), " ", event.message))
 
 
 @contextlib.contextmanager

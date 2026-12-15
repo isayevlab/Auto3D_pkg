@@ -31,10 +31,11 @@ def format_element_summary(supported_elements: Collection[int] | None) -> str:
     """Format atomic numbers as a compact human summary string."""
     if supported_elements is None:
         return "Model-defined"
-    unique = sorted({int(z) for z in supported_elements if int(z) > 0})
+    unique = sorted({int(z) for z in supported_elements if 1 <= int(z) <= 118})
     if not unique:
         return "None"
-    return f"{len(unique)} elements: {format_elements(unique)}"
+    noun = "element" if len(unique) == 1 else "elements"
+    return f"{len(unique)} {noun}: {format_elements(unique)}"
 
 
 def _element_cell(
@@ -71,9 +72,9 @@ def render_periodic_table(
     highlight_elements: Collection[int] | None = None,
 ) -> RenderableType:
     """Render a compact 18-column Periodic Table highlighting supported (and input) elements."""
-    supported = frozenset(int(z) for z in supported_elements if int(z) > 0)
+    supported = frozenset(int(z) for z in supported_elements if 1 <= int(z) <= 118)
     highlighted = (
-        frozenset(int(z) for z in highlight_elements if int(z) > 0)
+        frozenset(int(z) for z in highlight_elements if 1 <= int(z) <= 118)
         if highlight_elements is not None
         else frozenset()
     )

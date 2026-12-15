@@ -138,46 +138,55 @@ def collect_plugin_inventory(kind: PluginKind = PluginKind.ALL) -> list[dict[str
 
 
 def plugins_list_command(
+    ctx: typer.Context,
     kind: Annotated[
-        PluginKind,
+        PluginKind | None,
         typer.Option(
             "--kind",
             case_sensitive=False,
+            show_default="all",
             help="Filter by plugin category: all, potentials, optimizers, isomers, tautomers, or thermo.",
         ),
-    ] = PluginKind.ALL,
+    ] = None,
     json_output: JsonOption = False,
     quiet: QuietOption = False,
     verbose: VerboseOption = False,
 ) -> None:
     """List built-in backends and installed entry-point plugins across all 5 registries."""
+    parent_opts = ctx.obj if isinstance(ctx.obj, dict) else {}
+    raw_kind = kind if kind is not None else parent_opts.get("kind", PluginKind.ALL)
+    effective_kind = raw_kind if isinstance(raw_kind, PluginKind) else PluginKind.ALL
+    effective_json = json_output or bool(parent_opts.get("json_output", False))
+    effective_quiet = quiet or bool(parent_opts.get("quiet", False))
+    effective_verbose = verbose or bool(parent_opts.get("verbose", False))
+
     with run_cli_command(
         "plugins",
-        verbose=verbose,
-        quiet=quiet,
-        json_output=json_output,
-    ) as ctx:
-        rows = collect_plugin_inventory(kind)
+        verbose=effective_verbose,
+        quiet=effective_quiet,
+        json_output=effective_json,
+    ) as cmd_ctx:
+        rows = collect_plugin_inventory(effective_kind)
         groups = (
             dict(ENTRY_POINT_GROUPS)
-            if kind is PluginKind.ALL
-            else {kind.value: ENTRY_POINT_GROUPS[kind.value]}
+            if effective_kind is PluginKind.ALL
+            else {effective_kind.value: ENTRY_POINT_GROUPS[effective_kind.value]}
         )
 
-        if json_output:
+        if effective_json:
             emit_json(
                 {
                     "command": "plugins",
                     "success": True,
-                    "kind": kind.value,
+                    "kind": effective_kind.value,
                     "entry_point_groups": groups,
                     "plugins": rows,
                 }
             )
-            ctx.json_emitted = True
+            cmd_ctx.json_emitted = True
             return
 
-        if quiet:
+        if effective_quiet:
             return
 
         table = Table(title="Auto3D Registered Backends & Plugins", show_header=True)

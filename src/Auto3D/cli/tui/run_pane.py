@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import shlex
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -18,8 +19,10 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.dom import NoActiveAppError
 from textual.message import Message
 from textual.widgets import Button, Input, Label, Select, Static, Switch
+from textual.worker import NoActiveWorker, get_current_worker
 
 from Auto3D.cli.dashboard import RunDashboard
 from Auto3D.cli.output import format_duration
@@ -35,6 +38,16 @@ if TYPE_CHECKING:
 
 _CONFIG_SUFFIXES: Final[frozenset[str]] = frozenset({".yaml", ".yml", ".json", ".toml"})
 _MOL_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".smi", ".smiles", ".sdf"})
+_SELECT_NULL: Final[Any] = getattr(Select, "NULL", getattr(Select, "BLANK", None))
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Return True if ``path`` refers to an existing file without raising ``OSError``."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
 
 _DEFAULT_DEVICE_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
     ("Auto (GPU if available)", "auto"),
@@ -138,7 +151,7 @@ class RunBuilderPane(Container):
         self._device_options: list[tuple[str, str]] = list(_DEFAULT_DEVICE_OPTIONS)
         self._optimizer_options: list[tuple[str, str]] = _optimizer_select_options()
         self._dashboard: RunDashboard | None = None
-        self._running: bool = False
+        self._job_running: bool = False
         self._last_result: ConformerResult | None = None
         self._last_validation: ValidationResult | None = None
         self._last_cli_preview: str = ""
@@ -154,9 +167,9 @@ class RunBuilderPane(Container):
         return self._last_validation
 
     @property
-    def is_running(self) -> bool:
+    def is_job_running(self) -> bool:
         """Return True while a background conformer run is in progress."""
-        return self._running
+        return self._job_running
 
     def compose(self) -> ComposeResult:
         default_pot = self._potential_options[0][1]
@@ -377,7 +390,21 @@ class RunBuilderPane(Container):
 
     def apply_preset(self, preset_name: Preset | str) -> Auto3DConfig:
         """Apply a named Auto3D preset (``quick``, ``balanced``, or ``thorough``) to the form."""
-        cfg = Auto3DConfig.preset(preset_name)
+        preset_cfg = Auto3DConfig.preset(preset_name)
+        try:
+            current = self.build_config()
+        except ConfigurationError:
+            current = self._base_config
+        cfg = current.with_overrides(
+            selection={
+                "top_k": preset_cfg.selection.top_k,
+                "window_kcal_mol": preset_cfg.selection.window_kcal_mol,
+            },
+            optimization={
+                "force_tol": preset_cfg.optimization.force_tol,
+                "max_steps": preset_cfg.optimization.max_steps,
+            },
+        )
         self._populate_from_config(cfg)
         self._emit_advisory("INFO", f"Applied '{Preset(str(preset_name).lower()).value}' preset.")
         return cfg
@@ -421,7 +448,7 @@ class RunBuilderPane(Container):
         if not raw:
             raise ConfigurationError("Provide an input file path (.smi/.sdf) or inline SMILES.")
         mode_sel = self.query_one("#run-input-mode", Select).value
-        mode = str(mode_sel) if mode_sel != Select.NULL else "auto"
+        mode = str(mode_sel) if mode_sel != _SELECT_NULL else "auto"
 
         if mode == "file":
             return Path(raw).expanduser(), True
@@ -429,23 +456,23 @@ class RunBuilderPane(Container):
             return raw, False
 
         candidate = Path(raw).expanduser()
-        if candidate.exists() or candidate.suffix.casefold() in _MOL_FILE_SUFFIXES:
+        if _safe_is_file(candidate) or candidate.suffix.casefold() in _MOL_FILE_SUFFIXES:
             return candidate, True
         return raw, False
 
     def build_config(self) -> Auto3DConfig:
         """Build and strictly validate an :class:`Auto3DConfig` from the current form values."""
         pot_val = self.query_one("#run-potential-select", Select).value
-        potential = str(pot_val) if pot_val != Select.NULL else "aimnet2"
+        potential = str(pot_val) if pot_val != _SELECT_NULL else "aimnet2"
 
         dev_val = self.query_one("#run-device-select", Select).value
-        device_raw = str(dev_val) if dev_val != Select.NULL else "auto"
+        device_raw = str(dev_val) if dev_val != _SELECT_NULL else "auto"
 
         opt_val = self.query_one("#run-optimizer-select", Select).value
-        optimizer = str(opt_val) if opt_val != Select.NULL else "fire"
+        optimizer = str(opt_val) if opt_val != _SELECT_NULL else "fire"
 
         sel_mode_val = self.query_one("#run-selection-mode", Select).value
-        sel_mode = str(sel_mode_val) if sel_mode_val != Select.NULL else "top_k"
+        sel_mode = str(sel_mode_val) if sel_mode_val != _SELECT_NULL else "top_k"
         sel_raw = self.query_one("#run-selection-value", Input).value
 
         selection_overrides: dict[str, Any] = {
@@ -499,13 +526,13 @@ class RunBuilderPane(Container):
         tokens: list[str] = ["auto3d", "run"]
         raw_input = self.query_one("#run-input", Input).value.strip()
         mode_sel = self.query_one("#run-input-mode", Select).value
-        mode = str(mode_sel) if mode_sel != Select.NULL else "auto"
+        mode = str(mode_sel) if mode_sel != _SELECT_NULL else "auto"
 
         if raw_input:
             candidate = Path(raw_input).expanduser()
             is_file = mode == "file" or (
                 mode == "auto"
-                and (candidate.exists() or candidate.suffix.casefold() in _MOL_FILE_SUFFIXES)
+                and (_safe_is_file(candidate) or candidate.suffix.casefold() in _MOL_FILE_SUFFIXES)
             )
             if is_file:
                 tokens.append(shlex.quote(raw_input))
@@ -593,7 +620,7 @@ class RunBuilderPane(Container):
             return None
 
         pot_val = self.query_one("#run-potential-select", Select).value
-        potential = str(pot_val) if pot_val != Select.NULL else "aimnet2"
+        potential = str(pot_val) if pot_val != _SELECT_NULL else "aimnet2"
 
         from rdkit import rdBase
 
@@ -626,8 +653,23 @@ class RunBuilderPane(Container):
             self._emit_advisory("WARNING", result.summary())
         return result
 
+    def _post_to_ui(self, fn: Callable[..., Any], *args: Any) -> bool:
+        """Safely dispatch ``fn(*args)`` onto the UI thread from a background worker."""
+        try:
+            if get_current_worker().is_cancelled:
+                return False
+        except NoActiveWorker:
+            pass
+        if not self.is_mounted:
+            return False
+        try:
+            self.app.call_from_thread(fn, *args)
+            return True
+        except (NoActiveAppError, RuntimeError):
+            return False
+
     def _start_run(self) -> None:
-        if self._running:
+        if self._job_running:
             self.notify("A conformer run is already in progress.", severity="warning")
             return
 
@@ -635,7 +677,7 @@ class RunBuilderPane(Container):
         try:
             cfg = self.build_config()
             workflow_input, is_file = self._resolve_workflow_input()
-            if is_file and isinstance(workflow_input, Path) and not workflow_input.is_file():
+            if is_file and isinstance(workflow_input, Path) and not _safe_is_file(workflow_input):
                 raise ConfigurationError(f"Input file does not exist: {workflow_input}")
         except ConfigurationError as exc:
             progress_view.update(f"[red]✗ Cannot launch run: {escape_markup(str(exc))}[/red]")
@@ -654,16 +696,22 @@ class RunBuilderPane(Container):
             input_label=input_label,
             potential=cfg.potential,
         )
-        self._running = True
+        self._job_running = True
         self._last_result = None
-        self.query_one("#run-launch-btn", Button).disabled = True
-        self.query_one("#run-open-inspector-btn", Button).disabled = True
-        self._render_dashboard()
-        self._emit_advisory(
-            "INFO",
-            f"Launching conformer generation ({cfg.potential}) on {input_label}...",
-        )
-        self._execute_run_worker(workflow_input, cfg, output_path, overwrite)
+        try:
+            self.query_one("#run-launch-btn", Button).disabled = True
+            self.query_one("#run-open-inspector-btn", Button).disabled = True
+            self._render_dashboard()
+            self._emit_advisory(
+                "INFO",
+                f"Launching conformer generation ({cfg.potential}) on {input_label}...",
+            )
+            self._execute_run_worker(workflow_input, cfg, output_path, overwrite)
+        except Exception:
+            self._job_running = False
+            if self.is_mounted:
+                self.query_one("#run-launch-btn", Button).disabled = False
+            raise
 
     @work(thread=True, exclusive=True)
     def _execute_run_worker(
@@ -676,8 +724,9 @@ class RunBuilderPane(Container):
         from Auto3D.api.conformers import generate_conformers
 
         def _sink(event: RunEvent) -> None:
-            self.app.call_from_thread(self._handle_run_event, event)
+            self._post_to_ui(self._handle_run_event, event)
 
+        delivered = False
         try:
             result = generate_conformers(
                 workflow_input,
@@ -688,34 +737,41 @@ class RunBuilderPane(Container):
                 mirror_stderr=False,
             )
         except Exception as exc:
-            self.app.call_from_thread(self._on_run_failed, exc)
+            delivered = self._post_to_ui(self._on_run_failed, exc)
             return
-
-        self.app.call_from_thread(self._on_run_completed, result)
+        else:
+            delivered = self._post_to_ui(self._on_run_completed, result)
+        finally:
+            if not delivered:
+                self._job_running = False
 
     def _dashboard_width(self) -> int:
         scroll = self.query_one("#run-progress-scroll", VerticalScroll)
         return max(44, scroll.size.width - 4) if scroll.size.width > 12 else 64
 
     def _render_dashboard(self) -> None:
-        if self._dashboard is None:
+        if self._dashboard is None or not self.is_mounted:
             return
         self.query_one("#run-progress-view", Static).update(
             self._dashboard.render(width=self._dashboard_width())
         )
 
     def _handle_run_event(self, event: RunEvent) -> None:
+        if not self.is_mounted:
+            return
         if self._dashboard is not None:
             self._dashboard.on_event(event)
             self._render_dashboard()
         self.post_message(self.RunEventMessage(event))
 
     def _on_run_completed(self, result: ConformerResult) -> None:
-        self._running = False
+        self._job_running = False
         self._last_result = result
+        if not self.is_mounted:
+            return
         self.query_one("#run-launch-btn", Button).disabled = False
 
-        can_open = (result.output_path is not None and result.output_path.is_file()) or bool(
+        can_open = (result.output_path is not None and _safe_is_file(result.output_path)) or bool(
             result.molecules
         )
         self.query_one("#run-open-inspector-btn", Button).disabled = not can_open
@@ -748,7 +804,9 @@ class RunBuilderPane(Container):
         self._emit_advisory("INFO", result.summary())
 
     def _on_run_failed(self, exc: Exception) -> None:
-        self._running = False
+        self._job_running = False
+        if not self.is_mounted:
+            return
         self.query_one("#run-launch-btn", Button).disabled = False
         msg = f"{type(exc).__name__}: {exc}"
         self.query_one("#run-progress-view", Static).update(
@@ -784,6 +842,10 @@ class RunBuilderPane(Container):
     @on(Button.Pressed, "#run-save-cfg-btn")
     def _on_save_cfg_btn(self) -> None:
         raw = self.query_one("#run-config-path", Input).value.strip() or "auto3d_config.yaml"
+        target = Path(raw)
+        if target.suffix.casefold() == ".toml":
+            target = target.with_suffix(".yaml")
+            raw = str(target)
         self.query_one("#run-config-path", Input).value = raw
         self.save_config_file(raw, overwrite=True)
 
@@ -808,7 +870,7 @@ class RunBuilderPane(Container):
 
     @on(Select.Changed, "#run-selection-mode")
     def _on_selection_mode_changed(self, event: Select.Changed) -> None:
-        if event.value == Select.NULL:
+        if event.value == _SELECT_NULL:
             return
         val_input = self.query_one("#run-selection-value", Input)
         mode = str(event.value)

@@ -255,9 +255,14 @@ def print_thermo_summary(result: ThermoResult, *, verbose: bool = False) -> None
     if n_skipped > 0:
         status_parts.append(f"[yellow]{n_skipped}[/yellow] skipped")
     stats.add_row("Thermochemistry:", "  |  ".join(status_parts))
+    temp_str = (
+        f"at {result.temperature_k:g} K"
+        if result.temperature_k is not None and math.isfinite(result.temperature_k)
+        else "(per-molecule T)"
+    )
     stats.add_row(
         "Model:",
-        f"{escape_markup(result.model)} at {result.temperature_k:g} K",
+        f"{escape_markup(result.model)} {temp_str}",
     )
     if result.potential:
         stats.add_row("Potential:", escape_markup(result.potential))

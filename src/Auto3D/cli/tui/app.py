@@ -33,12 +33,26 @@ TAB_MODELS: Final[str] = "tab-models"
 TAB_LOGS: Final[str] = "tab-logs"
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _resolve_initial_tab(path: Path | None) -> str:
     """Route an initial CLI path to the most relevant workbench tab."""
     if path is None:
         return TAB_INSPECTOR
-    if path.is_dir():
-        if (path / "Auto3D.log").is_file():
+    if _safe_is_dir(path):
+        if _safe_is_file(path / "Auto3D.log"):
             return TAB_LOGS
         return TAB_INSPECTOR
     suffix = path.suffix.casefold()
@@ -113,7 +127,15 @@ class Auto3DApp(App[None]):
         return self.query_one("#logs-pane", LogsDiagnosticsPane)
 
     def compose(self) -> ComposeResult:
-        inspector_path = self._initial_path if self._initial_tab == TAB_INSPECTOR else None
+        inspector_path = (
+            self._initial_path
+            if (
+                self._initial_tab == TAB_INSPECTOR
+                and self._initial_path is not None
+                and _safe_is_file(self._initial_path)
+            )
+            else None
+        )
         run_path = self._initial_path if self._initial_tab == TAB_RUN else None
         logs_path = self._initial_path if self._initial_tab == TAB_LOGS else None
 
@@ -138,7 +160,7 @@ class Auto3DApp(App[None]):
 
         self.title = f"Auto3D {Auto3D.__version__}"
         if self._initial_path is not None:
-            self.sub_title = self._initial_path.name
+            self.sub_title = self._initial_path.name or str(self._initial_path)
 
     def get_system_commands(self, screen: Screen[Any]) -> Iterable[SystemCommand]:
         yield from super().get_system_commands(screen)

@@ -18,7 +18,10 @@ def tui_command(
     path: Annotated[
         Path | None,
         typer.Argument(
-            help="Optional .sdf or .smi file to open directly in the TUI.",
+            help=(
+                "Optional .sdf, .smi/.smiles, YAML/JSON/TOML config, log file, "
+                "or job directory to open directly in the TUI."
+            ),
         ),
     ] = None,
     verbose: VerboseOption = False,

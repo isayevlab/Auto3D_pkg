@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -23,23 +22,6 @@ from Auto3D.cli.errors import (
 from Auto3D.cli.output import suppress_foreign_stdout
 from Auto3D.foundation.logging import configure_logging
 from Auto3D.foundation.process import sigterm_raises
-
-
-@contextlib.contextmanager
-def offline_mode(enabled: bool) -> Iterator[None]:
-    """Temporarily set ``AUTO3D_OFFLINE=1`` while ``--offline`` is active."""
-    if not enabled:
-        yield
-        return
-    previous = os.environ.get("AUTO3D_OFFLINE")
-    os.environ["AUTO3D_OFFLINE"] = "1"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("AUTO3D_OFFLINE", None)
-        else:
-            os.environ["AUTO3D_OFFLINE"] = previous
 
 
 def exit_code_for_workflow(
@@ -80,7 +62,6 @@ def run_cli_command(
     verbose: bool = False,
     quiet: bool = False,
     json_output: bool = False,
-    offline: bool = False,
 ) -> Iterator[CommandContext]:
     """Unified execution guard for Auto3D CLI commands.
 
@@ -94,7 +75,6 @@ def run_cli_command(
     with (
         sigterm_raises(),
         suppress_foreign_stdout(quiet=quiet, json_output=json_output),
-        offline_mode(offline),
     ):
         try:
             yield ctx
@@ -135,6 +115,5 @@ def run_cli_command(
 __all__ = [
     "CommandContext",
     "exit_code_for_workflow",
-    "offline_mode",
     "run_cli_command",
 ]

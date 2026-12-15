@@ -171,6 +171,39 @@ def _export_dataset(dataset: SdfDataset, target: Path, *, overwrite: bool) -> Pa
     )
 
 
+def _is_eligible_record(rec: ConformerRecord, basis: EnergyBasis) -> bool:
+    energy = rec.energy_hartree(basis)
+    if energy is None or not math.isfinite(energy):
+        return False
+    if rec.converged is False or rec.opt_failed is not None or rec.stereo_changed is True:
+        return False
+    if basis is EnergyBasis.GIBBS and (
+        rec.thermo_failed is not None or rec.is_transition_state is True
+    ):
+        return False
+    return True
+
+
+def _best_record_for_group(group: MoleculeGroup) -> ConformerRecord:
+    """Select the lowest-energy eligible conformer under ``group.basis``."""
+    eligible = [
+        (energy, rec.index, rec)
+        for rec in group.records
+        if _is_eligible_record(rec, group.basis)
+        and (energy := rec.energy_hartree(group.basis)) is not None
+    ]
+    if eligible:
+        return min(eligible, key=lambda item: (item[0], item[1]))[2]
+    with_finite = [
+        (energy, rec.index, rec)
+        for rec in group.records
+        if (energy := rec.energy_hartree(group.basis)) is not None and math.isfinite(energy)
+    ]
+    if with_finite:
+        return min(with_finite, key=lambda item: (item[0], item[1]))[2]
+    return group.records[0]
+
+
 def _render_single_group(group: MoleculeGroup, *, show_structure: bool) -> None:
     from Auto3D.cli.mol_render import render_2d_braille
     from Auto3D.domain.analysis import compute_group_rmsds
@@ -183,7 +216,7 @@ def _render_single_group(group: MoleculeGroup, *, show_structure: bool) -> None:
         ),
     )
 
-    best = group_with_rmsd.records[0]
+    best = _best_record_for_group(group_with_rmsd)
     basis_label = "Gibbs (G)" if group.basis is EnergyBasis.GIBBS else "Electronic (E)"
 
     meta = Table.grid(padding=(0, 2))
@@ -485,13 +518,22 @@ def inspect_command(
                     package="textual",
                     install_hint="Install: pip install 'Auto3D[tui]'",
                 )
-            target_path: Path | None = None if is_stdio_path(sdf_file) else sdf_file
-            if target_path is not None and not target_path.exists():
-                raise InputValidationError(f"SDF file does not exist: {target_path}")
+            if json_output:
+                raise ConfigurationError("Cannot combine '-i/--interactive' with '--json'.")
+            if export is not None:
+                raise ConfigurationError("Cannot combine '-i/--interactive' with '--export'.")
+            if is_stdio_path(sdf_file):
+                raise ConfigurationError(
+                    "Cannot combine '-i/--interactive' with stdin ('-'); provide an .sdf file path."
+                )
+            if not sdf_file.exists():
+                raise InputValidationError(f"SDF file does not exist: {sdf_file}")
+            if not sdf_file.is_file():
+                raise InputValidationError(f"SDF path is not a file: {sdf_file}")
             from Auto3D.cli.tui.app import launch_tui
 
             with restore_stdout():
-                launch_tui(target_path)
+                launch_tui(sdf_file)
             return
 
         from Auto3D.domain.analysis import filter_dataset, load_sdf_dataset

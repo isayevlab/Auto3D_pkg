@@ -262,13 +262,20 @@ def render_2d_braille(mol: Chem.Mol, *, width: int = 44, height: int = 16) -> Te
     raw_xy = [
         (float(conf.GetAtomPosition(i).x), float(conf.GetAtomPosition(i).y)) for i in range(n_atoms)
     ]
+    if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in raw_xy):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
 
     canvas = _BrailleCanvas(width, height)
     pts = _project_points(raw_xy, canvas.px_w, canvas.px_h)
+    if any(not (math.isfinite(px) and math.isfinite(py)) for px, py in pts):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
 
+    visible_degree = [0] * n_atoms
     for bond in work.GetBonds():
         a0 = bond.GetBeginAtomIdx()
         a1 = bond.GetEndAtomIdx()
+        visible_degree[a0] += 1
+        visible_degree[a1] += 1
         _draw_bond(
             canvas,
             pts[a0],
@@ -281,7 +288,7 @@ def render_2d_braille(mol: Chem.Mol, *, width: int = 44, height: int = 16) -> Te
     for idx, atom in enumerate(work.GetAtoms()):
         sym = atom.GetSymbol()
         charge = atom.GetFormalCharge()
-        show_label = sym != "C" or n_atoms == 1 or charge != 0
+        show_label = sym != "C" or visible_degree[idx] == 0 or charge != 0
         if not show_label:
             continue
         label = sym
@@ -324,46 +331,75 @@ def render_3d_braille(
 
     index_map = {orig: pos for pos, orig in enumerate(keep_indices)}
 
-    yaw = math.radians(float(yaw_deg))
-    pitch = math.radians(float(pitch_deg))
+    yaw_f = float(yaw_deg)
+    pitch_f = float(pitch_deg)
+    if not (math.isfinite(yaw_f) and math.isfinite(pitch_f)):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
+
+    yaw = math.radians(yaw_f)
+    pitch = math.radians(pitch_f)
     cy_r, sy_r = math.cos(yaw), math.sin(yaw)
     cp_r, sp_r = math.cos(pitch), math.sin(pitch)
 
-    raw_xyz = [conf.GetAtomPosition(i) for i in keep_indices]
-    mean_x = sum(float(p.x) for p in raw_xyz) / len(raw_xyz)
-    mean_y = sum(float(p.y) for p in raw_xyz) / len(raw_xyz)
-    mean_z = sum(float(p.z) for p in raw_xyz) / len(raw_xyz)
+    raw_coords = [
+        (
+            float((p := conf.GetAtomPosition(i)).x),
+            float(p.y),
+            float(p.z),
+        )
+        for i in keep_indices
+    ]
+    if any(
+        not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)) for x, y, z in raw_coords
+    ):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
+
+    n_keep = len(raw_coords)
+    mean_x = sum(x for x, _, _ in raw_coords) / n_keep
+    mean_y = sum(y for _, y, _ in raw_coords) / n_keep
+    mean_z = sum(z for _, _, z in raw_coords) / n_keep
+    if not (math.isfinite(mean_x) and math.isfinite(mean_y) and math.isfinite(mean_z)):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
 
     rotated_xy: list[tuple[float, float]] = []
     rotated_z: list[float] = []
-    for pos in raw_xyz:
-        x = float(pos.x) - mean_x
-        y = float(pos.y) - mean_y
-        z = float(pos.z) - mean_z
+    for rx, ry, rz in raw_coords:
+        x = rx - mean_x
+        y = ry - mean_y
+        z = rz - mean_z
         # Yaw around Y axis
         x1 = cy_r * x + sy_r * z
         z1 = -sy_r * x + cy_r * z
         # Pitch around X axis
         y2 = cp_r * y - sp_r * z1
         z2 = sp_r * y + cp_r * z1
+        if not (math.isfinite(x1) and math.isfinite(y2) and math.isfinite(z2)):
+            return Text("Conformer contains non-finite coordinates.", style="dim")
         rotated_xy.append((x1, y2))
         rotated_z.append(z2)
 
     z_min = min(rotated_z)
     z_max = max(rotated_z)
     z_span = z_max - z_min
+    if not math.isfinite(z_span):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
     z_norms = [0.0 if z_span < 1e-6 else (2.0 * (z - z_min) / z_span - 1.0) for z in rotated_z]
 
     canvas = _BrailleCanvas(width, height)
     pts = _project_points(rotated_xy, canvas.px_w, canvas.px_h)
+    if any(not (math.isfinite(px) and math.isfinite(py)) for px, py in pts):
+        return Text("Conformer contains non-finite coordinates.", style="dim")
 
     # Collect and depth-sort bonds back-to-front (painter's order)
+    visible_degree = [0] * len(keep_indices)
     bonds_to_draw: list[tuple[float, int, int, float, bool]] = []
     for bond in mol.GetBonds():
         i0 = index_map.get(bond.GetBeginAtomIdx())
         i1 = index_map.get(bond.GetEndAtomIdx())
         if i0 is None or i1 is None:
             continue
+        visible_degree[i0] += 1
+        visible_degree[i1] += 1
         z_mid = 0.5 * (z_norms[i0] + z_norms[i1])
         bonds_to_draw.append((z_mid, i0, i1, bond.GetBondTypeAsDouble(), bond.GetIsAromatic()))
     bonds_to_draw.sort(key=lambda item: item[0])
@@ -387,7 +423,7 @@ def render_3d_braille(
         atom = mol.GetAtomWithIdx(keep_indices[pos])
         sym = atom.GetSymbol()
         charge = atom.GetFormalCharge()
-        show_label = sym != "C" or len(keep_indices) == 1 or charge != 0
+        show_label = sym != "C" or visible_degree[pos] == 0 or charge != 0
         if not show_label:
             continue
         label = sym

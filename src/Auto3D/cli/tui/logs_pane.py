@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal, TextIO
 
 from rich.markup import escape as escape_markup
 from rich.text import Text
@@ -32,6 +34,7 @@ LevelFilter = Literal["ALL", "WARNING", "ERROR"]
 
 _MAX_FILE_LINES: Final[int] = 5000
 _MAX_BUFFER_ENTRIES: Final[int] = 10000
+_SELECT_NULL: Final[Any] = getattr(Select, "NULL", getattr(Select, "BLANK", None))
 
 _LEVEL_RANK: Final[dict[str, int]] = {
     "DEBUG": 10,
@@ -160,7 +163,13 @@ class LogsDiagnosticsPane(Container):
             id="logs-status",
             classes="status-bar",
         )
-        yield RichLog(id="logs-viewer", highlight=False, markup=False, wrap=True)
+        yield RichLog(
+            id="logs-viewer",
+            highlight=False,
+            markup=False,
+            wrap=True,
+            max_lines=_MAX_BUFFER_ENTRIES,
+        )
 
     def on_mount(self) -> None:
         if self._initial_path is not None:
@@ -262,17 +271,23 @@ class LogsDiagnosticsPane(Container):
             return False
 
         try:
-            raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            total_lines = 0
+
+            def _iter_stripped_lines(fh: TextIO) -> Iterator[str]:
+                nonlocal total_lines
+                for raw_line in fh:
+                    total_lines += 1
+                    yield raw_line.rstrip("\r\n")
+
+            with target.open(encoding="utf-8", errors="replace") as fh:
+                raw_lines = deque(_iter_stripped_lines(fh), maxlen=_MAX_FILE_LINES)
         except OSError as exc:
             status.update(
                 f"[red]✗ Unable to read {escape_markup(str(target))}: {escape_markup(str(exc))}[/red]"
             )
             return False
 
-        truncated = 0
-        if len(raw_lines) > _MAX_FILE_LINES:
-            truncated = len(raw_lines) - _MAX_FILE_LINES
-            raw_lines = raw_lines[-_MAX_FILE_LINES:]
+        truncated = max(0, total_lines - _MAX_FILE_LINES)
 
         self._entries.clear()
         if truncated > 0:
@@ -325,7 +340,7 @@ class LogsDiagnosticsPane(Container):
 
     @on(Select.Changed, "#logs-level-select")
     def _on_level_changed(self, event: Select.Changed) -> None:
-        if event.value == Select.NULL:
+        if event.value == _SELECT_NULL:
             return
         val = str(event.value)
         if val == "WARNING":
