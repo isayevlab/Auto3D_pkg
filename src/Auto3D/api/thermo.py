@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +23,11 @@ from Auto3D.api._io import (
 from Auto3D.domain.properties import get_mol_id
 from Auto3D.engines.thermo.relaxer import SingleMolRelaxer
 from Auto3D.engines.thermo.rrho import ThermoModel, create_thermo_model
-from Auto3D.engines.thermo.runner import TRANSITION_STATE_FAILURE, compute_thermo_mols
+from Auto3D.engines.thermo.runner import (
+    TRANSITION_STATE_FAILURE,
+    MolThermoResult,
+    compute_thermo_mols,
+)
 from Auto3D.foundation.config import ThermoConfig
 from Auto3D.foundation.events import (
     EventSink,
@@ -100,6 +105,11 @@ def _build_thermo_setup(
                     "model_options cannot be combined with a ThermoModel instance; "
                     "configure the model instance directly."
                 )
+            if low_freq_cutoff_cm is not None:
+                raise ConfigurationError(
+                    "low_freq_cutoff_cm cannot be combined with a ThermoModel instance; "
+                    "configure the cutoff directly on the model instance."
+                )
             explicit_model = model
         else:
             raise ConfigurationError(
@@ -124,6 +134,30 @@ def _build_thermo_setup(
             **cfg.model_options,
         )
     return cfg, active_model, temp_arg
+
+
+def _resolve_result_temperature(
+    cfg: ThermoConfig,
+    temp_arg: float | Callable[[Chem.Mol], float] | None,
+    records: Sequence[MolThermoResult],
+) -> float | None:
+    """Resolve ``ThermoResult.temperature_k`` without fabricating stale defaults for callables."""
+    if not callable(temp_arg):
+        return cfg.temperature_k
+    temps: list[float] = []
+    for rec in records:
+        if rec.failed_reason is not None or rec.terms is None:
+            continue
+        val = float(rec.terms.temperature_k)
+        if not math.isfinite(val):
+            return None
+        temps.append(val)
+    if not temps:
+        return None
+    first = temps[0]
+    if all(math.isclose(t, first, rel_tol=1e-9, abs_tol=1e-9) for t in temps[1:]):
+        return first
+    return None
 
 
 def compute_thermo(
@@ -185,7 +219,7 @@ def compute_thermo(
             n_transition_states=0,
             failures=prepared.skipped_failures,
             elapsed_seconds=time.monotonic() - started,
-            temperature_k=cfg.temperature_k,
+            temperature_k=None if callable(temp_arg) else cfg.temperature_k,
             model=active_model.name,
             potential=pot_label,
         )
@@ -293,6 +327,8 @@ def compute_thermo(
 
     finalize_sdf_output(out_path, ordered_mols)
 
+    result_temp = _resolve_result_temperature(cfg, temp_arg, thermo_records)
+
     return ThermoResult(
         output_path=out_path,
         molecules=ordered_mols,
@@ -302,7 +338,7 @@ def compute_thermo(
         n_transition_states=n_transition_states,
         failures=(*prepared.skipped_failures, *runtime_failures),
         elapsed_seconds=time.monotonic() - started,
-        temperature_k=cfg.temperature_k,
+        temperature_k=result_temp,
         model=active_model.name,
         potential=label,
     )

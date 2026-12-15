@@ -49,7 +49,7 @@ _ENV_VARS: Final[tuple[str, ...]] = (
 
 def _probe_gpus_zero_cuda() -> list[dict[str, Any]]:
     """Query GPU inventory via nvidia-smi + NvidiaSmiGpuProbe without initializing CUDA."""
-    from Auto3D.orchestration.resources import NvidiaSmiGpuProbe
+    from Auto3D.orchestration.resources import NvidiaSmiGpuProbe, _translate_cuda_visible_device
 
     exe = shutil.which("nvidia-smi")
     if exe is None:
@@ -57,6 +57,55 @@ def _probe_gpus_zero_cuda() -> list[dict[str, Any]]:
 
     probe = NvidiaSmiGpuProbe()
     gpus: list[dict[str, Any]] = []
+    if os.environ.get("CUDA_VISIBLE_DEVICES") is not None:
+        visible_idx = 0
+        while True:
+            smi_id = _translate_cuda_visible_device(visible_idx)
+            if smi_id is None:
+                break
+            try:
+                proc = subprocess.run(
+                    [
+                        exe,
+                        "-i",
+                        smi_id,
+                        "--query-gpu=index,name,memory.total,memory.free",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+                if lines:
+                    parts = [p.strip() for p in lines[0].split(",")]
+                    if len(parts) >= 4:
+                        free_gb = probe.free_memory_gb(visible_idx)
+                        gpus.append(
+                            {
+                                "index": parts[0],
+                                "name": parts[1],
+                                "memory_total_mib": parts[2],
+                                "memory_free_mib": parts[3],
+                                "probe_free_gb": free_gb,
+                            }
+                        )
+            except (OSError, subprocess.SubprocessError):
+                free_gb = probe.free_memory_gb(visible_idx)
+                if free_gb is not None:
+                    gpus.append(
+                        {
+                            "index": smi_id,
+                            "name": "NVIDIA GPU",
+                            "memory_total_mib": None,
+                            "memory_free_mib": None,
+                            "probe_free_gb": free_gb,
+                        }
+                    )
+            visible_idx += 1
+        return gpus
+
     try:
         proc = subprocess.run(
             [

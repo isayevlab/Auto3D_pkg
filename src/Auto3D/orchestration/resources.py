@@ -156,6 +156,7 @@ def _resolve_device_targets(
 def plan_compute_budget(
     config: Auto3DConfig | ComputeConfig,
     *,
+    device_override: str | None = None,
     batch_atoms_override: int | None = None,
     gpu_probe: GpuProbe | None = None,
     cpu_probe: CpuMemoryProbe | None = None,
@@ -181,7 +182,17 @@ def plan_compute_budget(
     gpu = NvidiaSmiGpuProbe() if gpu_probe is None else gpu_probe
     cpu = SystemCpuMemoryProbe() if cpu_probe is None else cpu_probe
 
-    devices, gpu_indices, cached_gpu0 = _resolve_device_targets(compute.device, gpu)
+    if device_override is not None:
+        normalized_override = device_override.strip().lower()
+        if (
+            normalized_override in ("cpu", "auto", "cuda")
+            or _CUDA_INDEX_RE.fullmatch(normalized_override) is not None
+        ):
+            devices, gpu_indices, cached_gpu0 = _resolve_device_targets(normalized_override, gpu)
+        else:
+            devices, gpu_indices, cached_gpu0 = (device_override.strip(),), (), None
+    else:
+        devices, gpu_indices, cached_gpu0 = _resolve_device_targets(compute.device, gpu)
 
     if compute.memory_gb is not None:
         memory_gb = compute.memory_gb

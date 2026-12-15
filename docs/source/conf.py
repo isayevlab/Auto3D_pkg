@@ -64,6 +64,8 @@ linkcheck_ignore: list[str] = [
     r"https://doi\.org/10\.1002/chem\.201200497",
     r"https://doi\.org/10\.1021/jp205508z",
     r"https://doi\.org/10\.1021/acs\.jctc\.0c00121",
+    r"https://doi\.org/10\.1002/anie\.202516763",
+    r"https://doi\.org/10\.1039/D4SC08572H",
 ]
 
 # -- Autodoc & Autosummary ---------------------------------------------------

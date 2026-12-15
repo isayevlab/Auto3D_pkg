@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any
+import errno
+import sys
+from collections.abc import Sequence
+from typing import Annotated, Any
 
+import click
 import typer
 from rich.markup import escape as escape_markup
-from typer.core import TyperCommand
+from typer.core import TyperCommand, TyperGroup
 
 import Auto3D
 from Auto3D.cli.commands.config import (
@@ -38,10 +42,98 @@ from Auto3D.cli.commands.tautomers import (
 from Auto3D.cli.commands.tui import tui_command
 from Auto3D.cli.commands.validate import validate_command
 from Auto3D.cli.options import JsonOption, QuietOption, VerboseOption
-from Auto3D.cli.output import console, reserve_stdout
+from Auto3D.cli.output import console, emit_json, reserve_stdout
 
-if TYPE_CHECKING:
-    import click
+
+def _has_json_flag(argv: Sequence[str]) -> bool:
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg == "--json":
+            return True
+    return False
+
+
+def _infer_click_command(exc: click.ClickException | None) -> str | None:
+    ctx = getattr(exc, "ctx", None) if exc is not None else None
+    if ctx is None:
+        return None
+    parts = str(getattr(ctx, "command_path", "")).strip().split()
+    if len(parts) > 1:
+        return " ".join(parts[1:])
+    return None
+
+
+class _Auto3DTyperGroup(TyperGroup):
+    """TyperGroup emitting RFC-8259 JSON error envelopes on Click parse errors under ``--json``."""
+
+    def main(
+        self,
+        args: Sequence[str] | None = None,
+        prog_name: str | None = None,
+        complete_var: str | None = None,
+        standalone_mode: bool = True,
+        windows_expand_args: bool = True,
+        **extra: Any,
+    ) -> Any:
+        raw_args = list(sys.argv[1:]) if args is None else list(args)
+        if not standalone_mode or not _has_json_flag(raw_args):
+            return super().main(
+                args=args,
+                prog_name=prog_name,
+                complete_var=complete_var,
+                standalone_mode=standalone_mode,
+                windows_expand_args=windows_expand_args,
+                **extra,
+            )
+
+        try:
+            rv = super().main(
+                args=args,
+                prog_name=prog_name,
+                complete_var=complete_var,
+                standalone_mode=False,
+                windows_expand_args=windows_expand_args,
+                **extra,
+            )
+        except click.ClickException as exc:
+            cmd_name = _infer_click_command(exc)
+            hint = (
+                f"Run 'auto3d {cmd_name} --help' to check valid options."
+                if cmd_name
+                else "Run 'auto3d --help' to check valid options."
+            )
+            emit_json(
+                {
+                    "command": cmd_name,
+                    "success": False,
+                    "exit_code": exc.exit_code,
+                    "error_type": type(exc).__name__,
+                    "error": exc.format_message(),
+                    "hint": hint,
+                }
+            )
+            sys.exit(exc.exit_code)
+        except click.Abort:
+            emit_json(
+                {
+                    "command": None,
+                    "success": False,
+                    "exit_code": 1,
+                    "error_type": "Abort",
+                    "error": "Aborted.",
+                    "hint": None,
+                }
+            )
+            sys.exit(1)
+        except OSError as exc:
+            if exc.errno == errno.EPIPE:
+                sys.exit(1)
+            raise
+
+        if isinstance(rv, int) and rv != 0:
+            sys.exit(rv)
+        return rv
 
 
 class _ReservedStdoutCommand(TyperCommand):
@@ -58,7 +150,11 @@ class _ReservedStdoutCommand(TyperCommand):
 
 
 class _Auto3DTyper(typer.Typer):
-    """Typer application whose commands default to _ReservedStdoutCommand."""
+    """Typer application using _Auto3DTyperGroup and _ReservedStdoutCommand by default."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("cls", _Auto3DTyperGroup)
+        super().__init__(*args, **kwargs)
 
     def command(self, *args: Any, **kwargs: Any) -> Any:
         kwargs.setdefault("cls", _ReservedStdoutCommand)
@@ -138,9 +234,16 @@ def _plugins_default_callback(
     verbose: VerboseOption = False,
 ) -> None:
     """List built-in backends and installed entry-point plugins."""
+    ctx.obj = {
+        "kind": kind,
+        "json_output": json_output,
+        "quiet": quiet,
+        "verbose": verbose,
+    }
     if ctx.invoked_subcommand is None:
         with reserve_stdout():
             plugins_list_command(
+                ctx=ctx,
                 kind=kind,
                 json_output=json_output,
                 quiet=quiet,

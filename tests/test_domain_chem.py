@@ -38,6 +38,7 @@ from Auto3D.domain.energy import (
     annotate_relative_energies,
     clear_relative_energies,
     distinct_temperatures,
+    inspect_gibbs_temperatures,
 )
 from Auto3D.domain.geometry import (
     MIN_ATOM_DISTANCE,
@@ -48,6 +49,7 @@ from Auto3D.domain.geometry import (
 from Auto3D.domain.multiplicity import (
     drawn_closed_shell_but_open_shell,
     electron_count,
+    is_open_shell,
     resolve_multiplicity,
 )
 from Auto3D.domain.properties import (
@@ -312,6 +314,19 @@ class TestGeometry:
         pd_warnings = [r for r in caplog.records if "Pd" in r.message]
         assert len(pd_warnings) == 1
 
+        # NaN coords flagged even on 1-atom [Ar] and untabulated [Fe]CC (and conformerless mol).
+        assert check_connectivity(make_mol("O")) is False
+        ar_ok = make_mol_with_coords("[Ar]", [[0.0, 0.0, 0.0]], add_hs=False)
+        assert check_connectivity(ar_ok) is True
+        ar_nan = make_mol_with_coords("[Ar]", [[float("nan"), 0.0, 0.0]], add_hs=False)
+        assert check_connectivity(ar_nan) is False
+        fe_nan = make_mol_with_coords(
+            "[Fe]CC",
+            [[float("nan"), 0.0, 0.0], [2.0, 0.0, 0.0], [3.5, 0.0, 0.0]],
+            add_hs=False,
+        )
+        assert check_connectivity(fe_nan) is False
+
     def test_relieve_clash_mmff_uff_fallback_and_stereo_guard(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -364,6 +379,41 @@ class TestGeometry:
         monkeypatch.setattr(rdForceFieldHelpers, "MMFFOptimizeMolecule", _invert_on_opt)
         assert relieve_clash(chiral, 0) is False
 
+    def test_relieve_clash_multi_fragment_complexes_and_salts(self) -> None:
+        # Both multi-fragment CC.O and ionic salt [Na+].[Cl-] survive clash relief cleanly.
+        for smi, label in (("CC.O", "ethane_water"), ("[Na+].[Cl-]", "nacl")):
+            mol = make_mol(smi, name=label, add_hs=True)
+            n_embedded = embed_with_retry(
+                mol, n_conformers=4, n_threads=1, prune_rms_thresh=0.3, random_seed=42
+            )
+            assert n_embedded > 0
+            # Force fragment overlap at the origin on conformer 0 to test deterministic offset.
+            conf0 = mol.GetConformer(0)
+            for idx in range(mol.GetNumAtoms()):
+                conf0.SetAtomPosition(idx, Point3D(0.0, 0.0, 0.0))
+            if smi == "CC.O":
+                # Give CC.O valid internal geometry for each fragment centered at the same origin.
+                frag_a = make_3d_mol("CC", seed=1)
+                frag_b = make_3d_mol("O", seed=2)
+                frags = Chem.GetMolFrags(mol)
+                pts_a = np.asarray(frag_a.GetConformer().GetPositions(), dtype=np.float64)
+                pts_a -= pts_a.mean(axis=0)
+                pts_b = np.asarray(frag_b.GetConformer().GetPositions(), dtype=np.float64)
+                pts_b -= pts_b.mean(axis=0)
+                for atom_idx, xyz in zip(frags[0], pts_a, strict=True):
+                    conf0.SetAtomPosition(atom_idx, Point3D(*map(float, xyz)))
+                for atom_idx, xyz in zip(frags[1], pts_b, strict=True):
+                    conf0.SetAtomPosition(atom_idx, Point3D(*map(float, xyz)))
+
+            surviving = [
+                conf.GetId() for conf in mol.GetConformers() if relieve_clash(mol, conf.GetId())
+            ]
+            assert len(surviving) > 0, f"Expected surviving conformers for {smi}"
+            bonded = {frozenset((b.GetBeginAtomIdx(), b.GetEndAtomIdx())) for b in mol.GetBonds()}
+            for cid in surviving:
+                pts = np.asarray(mol.GetConformer(cid).GetPositions(), dtype=np.float64)
+                assert min_pairwise_distance(pts, exclude=bonded) >= MIN_ATOM_DISTANCE
+
 
 # ===========================================================================
 # 3. Stereochemistry: 3D P(III)/As(III), inversion detection, enantiomers
@@ -415,6 +465,37 @@ class TestStereochemistry:
         Chem.AssignStereochemistryFrom3D(pme3)
         assign_pnictogen_tags(pme3)
         assert pme3.GetAtomWithIdx(pme_idx).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED
+
+        # Conformerless, 2D, planar, and NaN 3D P(III) molecules are skipped cleanly.
+        phos_noconf = make_mol("CP(F)Cl", name="p3_noconf")
+        p_nc = next(a.GetIdx() for a in phos_noconf.GetAtoms() if a.GetAtomicNum() == 15)
+        assign_pnictogen_tags(phos_noconf)
+        assert phos_noconf.GetAtomWithIdx(p_nc).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED
+
+        phos_2d = make_3d_mol("CP(F)Cl", name="p3_2d")
+        phos_2d.GetConformer().Set3D(False)
+        Chem.AssignStereochemistryFrom3D(phos_2d)
+        p_2d = next(a.GetIdx() for a in phos_2d.GetAtoms() if a.GetAtomicNum() == 15)
+        phos_2d.GetAtomWithIdx(p_2d).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+        assign_pnictogen_tags(phos_2d)
+        assert phos_2d.GetAtomWithIdx(p_2d).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED
+
+        phos_planar = make_3d_mol("CP(F)Cl", name="p3_planar")
+        p_pl = next(a.GetIdx() for a in phos_planar.GetAtoms() if a.GetAtomicNum() == 15)
+        conf_pl = phos_planar.GetConformer()
+        for idx in range(phos_planar.GetNumAtoms()):
+            pt = conf_pl.GetAtomPosition(idx)
+            conf_pl.SetAtomPosition(idx, Point3D(pt.x, pt.y, 0.0))
+        phos_planar.GetAtomWithIdx(p_pl).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+        assign_pnictogen_tags(phos_planar)
+        assert phos_planar.GetAtomWithIdx(p_pl).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED
+
+        phos_nan = make_3d_mol("CP(F)Cl", name="p3_nan")
+        p_nan = next(a.GetIdx() for a in phos_nan.GetAtoms() if a.GetAtomicNum() == 15)
+        phos_nan.GetConformer().SetAtomPosition(p_nan, Point3D(float("nan"), 0.0, 0.0))
+        phos_nan.GetAtomWithIdx(p_nan).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+        assign_pnictogen_tags(phos_nan)
+        assert phos_nan.GetAtomWithIdx(p_nan).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED
 
     def test_apply_optimized_coords_detects_inversion(self) -> None:
         mol = make_3d_mol("C[C@H](F)Cl", name="chiral")
@@ -513,6 +594,13 @@ class TestMultiplicity:
             with caplog.at_level(logging.WARNING, logger="Auto3D.domain.multiplicity"):
                 assert resolve_multiplicity(mol, warn_open_shell=False) == 1
             assert caplog.records == []
+
+        # Odd-electron molecule without explicit M RAD flag (ClO2: [O-][Cl+]=O) is open-shell.
+        clo2 = Chem.MolFromSmiles("[O-][Cl+]=O")
+        assert clo2 is not None
+        assert all(atom.GetNumRadicalElectrons() == 0 for atom in clo2.GetAtoms())
+        assert electron_count(clo2) % 2 == 1
+        assert is_open_shell(clo2) is True
 
 
 # ===========================================================================
@@ -929,6 +1017,35 @@ class TestInputValidation:
         assert any("Duplicate" in i.reason for i in bad_map.issues)
         assert any("Invalid SMILES" in i.reason for i in bad_map.issues)
 
+        # allow_duplicate_names=False enforced on Sequence[Chem.Mol].
+        dup_a = make_3d_mol("O", name="dup_mol")
+        dup_b = make_3d_mol("C", name="dup_mol")
+        res_dup_mols = validate_input([dup_a, dup_b], allow_duplicate_names=False)
+        assert res_dup_mols.valid is False
+        assert any("Duplicate molecule name" in i.reason for i in res_dup_mols.issues)
+        assert validate_input([dup_a, dup_b], allow_duplicate_names=True).valid is True
+
+        # Mixed [Mol, str] and [str, Mol] sequences flagged cleanly.
+        mixed_mol_str: Any = [mol_3d, "CCO"]
+        res_mixed_1 = validate_input(mixed_mol_str)
+        assert res_mixed_1.valid is False
+        assert any("Mixed input types" in i.reason for i in res_mixed_1.issues)
+
+        mixed_str_mol: Any = ["CCO", mol_3d]
+        res_mixed_2 = validate_input(mixed_str_mol)
+        assert res_mixed_2.valid is False
+        assert any("Mixed input types" in i.reason for i in res_mixed_2.issues)
+
+        # Non-finite 3D coordinates rejected under require_3d=True.
+        nan_3d = make_mol_with_coords(
+            "O",
+            [[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0], [0.0, 0.96, 0.0]],
+            add_hs=True,
+        )
+        res_nan = validate_input(nan_3d, require_3d=True)
+        assert res_nan.valid is False
+        assert any("non-finite" in i.reason for i in res_nan.issues)
+
 
 # ===========================================================================
 # 8. L2 chemical analysis engine (domain/analysis.py)
@@ -1087,3 +1204,146 @@ class TestSdfAnalysis:
         assert "rmsd_to_best" in rows[0]
         with pytest.raises(OutputExistsError):
             export_dataset_csv(ds, out_csv, overwrite=False)
+
+    def test_analysis_mixed_temp_partial_missing_stale_erel_warnings_and_empty_sdf(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Zero-byte SDF loads cleanly as an empty dataset.
+        empty_sdf = tmp_path / "empty.sdf"
+        empty_sdf.write_bytes(b"")
+        empty_ds = load_sdf_dataset(empty_sdf)
+        assert empty_ds.n_molecules == 0
+        assert empty_ds.n_conformers == 0
+        assert empty_ds.groups == ()
+
+        # 2. Mixed-T Gibbs withholds g_rel_kcal_mol under BOTH basis="auto" and basis="electronic".
+        m_t1 = make_3d_mol(
+            "O",
+            name="mixed_mol",
+            props={
+                PropertyKey.ID: "mixed_mol_0_0",
+                PropertyKey.E_HARTREE: "-76.010",
+                PropertyKey.G_HARTREE: "-75.990",
+                PropertyKey.G_REL_KCAL_MOL: "0.0",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        m_t2 = make_3d_mol(
+            "O",
+            name="mixed_mol",
+            props={
+                PropertyKey.ID: "mixed_mol_0_1",
+                PropertyKey.E_HARTREE: "-76.005",
+                PropertyKey.G_HARTREE: "-75.985",
+                PropertyKey.G_REL_KCAL_MOL: "3.14",
+                PropertyKey.TEMPERATURE_K: "350.0",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        m_clean = make_3d_mol(
+            "C",
+            name="clean_mol",
+            props={
+                PropertyKey.ID: "clean_mol_0_0",
+                PropertyKey.E_HARTREE: "-40.000",
+                PropertyKey.G_HARTREE: "-39.960",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        mixed_sdf = write_sdf(tmp_path / "mixed_t.sdf", [m_t1, m_t2, m_clean])
+
+        ds_auto = load_sdf_dataset(mixed_sdf, basis="auto")
+        grp_mixed_auto = ds_auto.group_by_id("mixed_mol")
+        assert grp_mixed_auto is not None
+        assert grp_mixed_auto.basis is EnergyBasis.ELECTRONIC
+        assert all(rec.g_rel_kcal_mol is None for rec in grp_mixed_auto.records)
+        assert ds_auto.warnings  # Mixed temp & mixed basis warnings recorded.
+
+        ds_elec = load_sdf_dataset(mixed_sdf, basis="electronic")
+        grp_mixed_elec = ds_elec.group_by_id("mixed_mol")
+        assert grp_mixed_elec is not None
+        assert all(rec.g_rel_kcal_mol is None for rec in grp_mixed_elec.records)
+
+        # filter_dataset recomputes dataset warnings when problematic group is filtered out.
+        filtered_clean = filter_dataset(ds_auto, mol_pattern="clean_mol")
+        assert filtered_clean.n_molecules == 1
+        assert filtered_clean.basis is EnergyBasis.GIBBS
+        assert filtered_clean.warnings == ()
+
+        # 3. Partial-missing temperature_k and temperature_k="nan" rejected as non-uniform.
+        m_has_t = make_3d_mol(
+            "O",
+            name="part",
+            props={
+                PropertyKey.E_HARTREE: "-76.01",
+                PropertyKey.G_HARTREE: "-75.99",
+                PropertyKey.TEMPERATURE_K: "298.15",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        m_no_t = make_3d_mol(
+            "O",
+            name="part",
+            props={
+                PropertyKey.E_HARTREE: "-76.00",
+                PropertyKey.G_HARTREE: "-75.98",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        part_summary = inspect_gibbs_temperatures([m_has_t, m_no_t])
+        assert part_summary.has_mixed_missing is True
+        assert part_summary.is_uniform_valid is False
+        part_sdf = write_sdf(tmp_path / "partial_t.sdf", [m_has_t, m_no_t])
+        ds_part = load_sdf_dataset(part_sdf, basis="gibbs")
+        grp_part = ds_part.group_by_id("part")
+        assert grp_part is not None
+        assert all(rec.g_rel_kcal_mol is None for rec in grp_part.records)
+        assert all(rec.boltzmann_weight is None for rec in grp_part.records)
+
+        m_nan_t = make_3d_mol(
+            "O",
+            name="nan_t",
+            props={
+                PropertyKey.E_HARTREE: "-76.01",
+                PropertyKey.G_HARTREE: "-75.99",
+                PropertyKey.TEMPERATURE_K: "nan",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        nan_summary = inspect_gibbs_temperatures([m_nan_t])
+        assert nan_summary.has_invalid is True
+        assert nan_summary.is_uniform_valid is False
+        nan_sdf = write_sdf(tmp_path / "nan_t.sdf", [m_nan_t])
+        ds_nan = load_sdf_dataset(nan_sdf, basis="gibbs")
+        grp_nan = ds_nan.group_by_id("nan_t")
+        assert grp_nan is not None
+        assert grp_nan.records[0].g_rel_kcal_mol is None
+        assert grp_nan.records[0].boltzmann_weight is None
+
+        # 4. filter_dataset(window_kcal_mol=...) rejects stale e_rel on unconverged records.
+        conv_ok = make_3d_mol(
+            "O",
+            name="stale",
+            props={
+                PropertyKey.ID: "stale_0_0",
+                PropertyKey.E_HARTREE: "-76.000",
+                PropertyKey.E_REL_KCAL_MOL: "0.0",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        unconv_stale = make_3d_mol(
+            "O",
+            name="stale",
+            props={
+                PropertyKey.ID: "stale_0_1",
+                PropertyKey.E_HARTREE: "-76.005",
+                PropertyKey.E_REL_KCAL_MOL: "0.0",
+                PropertyKey.CONVERGED: "False",
+            },
+        )
+        stale_sdf = write_sdf(tmp_path / "stale.sdf", [conv_ok, unconv_stale])
+        ds_stale = load_sdf_dataset(stale_sdf, basis="electronic")
+        ds_win = filter_dataset(ds_stale, window_kcal_mol=5.0)
+        assert [rec.name for rec in ds_win.all_records()] == ["stale_0_0"]

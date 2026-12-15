@@ -122,7 +122,7 @@ The required checks on `main` are:
 - **`pytest (py3.11, ani=false)`** and **`pytest (py3.12, ani=true)`**: the fast
   unit and contract suite (`pytest tests/ -m "not slow"`), plus blocking
   `mypy --no-incremental src/Auto3D/` on the `ani=true` leg where optional
-  dependency types (`torch`, `rdkit`, `numpy`, `ase`, `torchani`) are installed.
+  dependency types (`torch`, `rdkit`, `numpy`, `ase`, `torchani`, `textual`) are installed.
 - **`no-aimnet (conda package environment)`**: uninstalls `aimnet` and verifies
   bare import, test collection, potential registry/CLI/boundary tests, exit 3 on
   `aimnet2`, and bundled-weight `ani2xt` execution.
@@ -188,8 +188,8 @@ Auto3D enforces a strict **7-layer acyclic DAG** verified by AST inspection in
 inside function bodies — zero upward imports and zero module cycles):
 
 ```text
-L6 cli/ + Auto3D/__init__.py + Auto3D/plugins.py + Auto3D/ase.py
-  -> L5 api/
+L6 cli/ + Auto3D/__main__.py
+  -> L5 api/ + Auto3D/__init__.py + Auto3D/plugins.py + Auto3D/ase.py
     -> L4 orchestration/
       -> L3 engines/          (L0-L2 + PyTorch; ASE optional ONLY in engines/thermo/ase_bridge.py)
         -> L2 domain/         (L0-L1 + RDKit + NumPy ONLY)

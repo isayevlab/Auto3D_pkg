@@ -18,6 +18,7 @@ from Auto3D.domain.properties import (
     PropertyKey,
     clear_prop,
     get_mol_id,
+    is_stereo_changed,
     set_converged,
     set_energy,
     set_enthalpy,
@@ -73,6 +74,18 @@ _STALE_THERMO_KEYS: Final[tuple[PropertyKey, ...]] = (
     PropertyKey.H_HARTREE,
     PropertyKey.S_HARTREE_PER_K,
     PropertyKey.ZPE_HARTREE,
+    PropertyKey.IS_TRANSITION_STATE,
+    PropertyKey.N_IMAGINARY_MODES,
+    PropertyKey.N_INVERTED_IMAGINARY_MODES,
+    PropertyKey.MAX_IMAGINARY_CM,
+    PropertyKey.N_RAISED_MODES,
+    PropertyKey.TEMPERATURE_K,
+    PropertyKey.PRESSURE_PA,
+    PropertyKey.THERMO_MODEL,
+    PropertyKey.THERMO_CONVENTION,
+    PropertyKey.THERMO_STANDARD_STATE,
+    PropertyKey.THERMO_LINEARITY,
+    PropertyKey.THERMO_VIB_MODES,
 )
 
 __all__ = [
@@ -229,6 +242,7 @@ def _stamp_thermo_properties(
     )
     set_converged(mol, True)
     set_fmax(mol, fmax_ev_a)
+    clear_prop(mol, PropertyKey.OPT_FAILED)
     clear_relative_energies((mol,))
 
 
@@ -384,7 +398,10 @@ def _run_single_mol_thermo(
         fmax_ev_a=relaxed.fmax,
         pressure_pa=config.pressure_pa,
     )
+    had_stereo_changed = is_stereo_changed(target)
     apply_optimized_coords(target, relaxed_xyz)
+    if had_stereo_changed:
+        set_stereo_changed(target, True)
 
     failed_reason = TRANSITION_STATE_FAILURE if spectrum.is_transition_state else None
     return MolThermoResult(
@@ -537,7 +554,11 @@ def compute_thermo_mols(
             )
 
         try:
-            mol_temp: float | None = temperature(work_mol) if callable(temperature) else static_temp
+            mol_temp: float | None = (
+                _validate_temperature(temperature(work_mol), name)
+                if callable(temperature)
+                else static_temp
+            )
             result = _run_single_mol_thermo(
                 work_mol,
                 potential,

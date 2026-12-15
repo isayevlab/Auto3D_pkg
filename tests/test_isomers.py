@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from helpers import make_3d_mol, make_mol, read_sdf, write_sdf, write_smi
 from rdkit import Chem
+from rdkit.Chem import rdMolDescriptors
 from rdkit.Geometry import Point3D
 
 from Auto3D.domain.geometry import MIN_ATOM_DISTANCE, min_pairwise_distance
@@ -166,6 +167,26 @@ class TestBackendRegistries:
         assert isinstance(create_tautomer_backend("ctaut2"), _DummyTautomerBackend)
         assert unregister_tautomer_backend("ctaut2") is True
         assert unregister_tautomer_backend("custom_taut") is False
+
+        # Reject bare string aliases ("bar") and non-string names with ConfigurationError.
+        bad_alias: Any = "bar"
+        bad_name: Any = 42
+        with pytest.raises(ConfigurationError, match="sequence of strings"):
+            register_isomer_backend("iso_bad_alias", _DummyIsomerBackend, aliases=bad_alias)
+        with pytest.raises(ConfigurationError, match="sequence of strings"):
+            register_tautomer_backend("taut_bad_alias", _DummyTautomerBackend, aliases=bad_alias)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            register_isomer_backend(bad_name, _DummyIsomerBackend)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            register_tautomer_backend(bad_name, _DummyTautomerBackend)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            create_isomer_backend(bad_name)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            create_tautomer_backend(bad_name)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            unregister_isomer_backend(bad_name)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            unregister_tautomer_backend(bad_name)
 
 
 # ===========================================================================
@@ -323,6 +344,46 @@ class TestRDKitTautomerBackend:
         assert item_evs[-1].completed == 3
         assert item_evs[-1].succeeded == 2
         assert item_evs[-1].skipped == 1
+
+    def test_rdkit_tautomer_explicit_h_valence_formula_and_stereo_preservation(self) -> None:
+        backend = RDKitTautomerBackend()
+        cfg = TautomerConfig(backend="rdkit", enabled=True)
+
+        # 1. Explicit-H acetone: zero pentavalent carbons, exact C3H6O formula.
+        acetone_base = Chem.MolFromSmiles("CC(=O)C")
+        assert acetone_base is not None
+        acetone_h = Chem.AddHs(acetone_base)
+        expected_acetone_formula = rdMolDescriptors.CalcMolFormula(acetone_base)
+        acetone_tauts = backend.enumerate(acetone_h, cfg, name="acetone")
+        assert len(acetone_tauts) >= 2
+        for taut in acetone_tauts:
+            Chem.SanitizeMol(Chem.Mol(taut))
+            assert all(
+                atom.GetTotalValence() <= 4 for atom in taut.GetAtoms() if atom.GetAtomicNum() == 6
+            )
+            assert rdMolDescriptors.CalcMolFormula(taut) == expected_acetone_formula
+
+        # 2. Explicit-H chiral 3-methylpentan-2-one: exact C6H12O formula, zero pentavalent C,
+        # and untouched chiral center preserved on ketone and terminal enol.
+        chiral_base = Chem.MolFromSmiles("CC[C@@H](C)C(=O)C")
+        assert chiral_base is not None
+        chiral_h = Chem.AddHs(chiral_base)
+        expected_chiral_formula = rdMolDescriptors.CalcMolFormula(chiral_base)
+        chiral_tauts = backend.enumerate(chiral_h, cfg, name="chiral_ketone")
+        assert len(chiral_tauts) >= 2
+        chiral_smiles: set[str] = set()
+        for taut in chiral_tauts:
+            Chem.SanitizeMol(Chem.Mol(taut))
+            assert all(
+                atom.GetTotalValence() <= 4 for atom in taut.GetAtoms() if atom.GetAtomicNum() == 6
+            )
+            assert rdMolDescriptors.CalcMolFormula(taut) == expected_chiral_formula
+            chiral_smiles.add(Chem.MolToSmiles(Chem.RemoveHs(taut), isomericSmiles=True))
+        # Input ketone and terminal methyl enol both retain the [C@@H] stereocenter.
+        assert Chem.MolToSmiles(chiral_base, isomericSmiles=True) in chiral_smiles
+        terminal_enol = Chem.MolFromSmiles("CC[C@@H](C)C(=C)O")
+        assert terminal_enol is not None
+        assert Chem.MolToSmiles(terminal_enol, isomericSmiles=True) in chiral_smiles
 
 
 # ===========================================================================
@@ -723,3 +784,69 @@ class TestMockedOpenEyeBackends:
                 TautomerConfig(backend="oechem", options={"pka_norm": True}),
             )
         assert close_log == ["ofs", "ifs"]
+
+    def test_openeye_stream_open_false_raises_oserror(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OE_LICENSE", str(tmp_path / "oe_license.txt"))
+
+        class _FailingOpenStream(_FakeOEStream):
+            def __init__(self, *, is_output: bool, close_log: list[str], fail_open: bool) -> None:
+                super().__init__(is_output=is_output, close_log=close_log)
+                self._fail_open = fail_open
+
+            def open(self, path: str) -> bool:
+                if self._fail_open:
+                    return False
+                return super().open(path)
+
+        # 1. OmegaIsomerBackend: ifs.open() == False and ofs.open() == False raise OSError.
+        sdf_in = write_sdf(tmp_path / "in.sdf", [make_3d_mol("O", name="w")])
+        omega_backend = OmegaIsomerBackend()
+        for fail_in, fail_out in ((True, False), (False, True)):
+            obs: dict[str, Any] = {}
+            fake_oe, fake_om = _build_fake_omega_stack(observed=obs)
+            closes: list[str] = obs["closes"]
+            fake_oe.oemolistream = lambda _fi=fail_in, _c=closes: _FailingOpenStream(
+                is_output=False, close_log=_c, fail_open=_fi
+            )
+            fake_oe.oemolostream = lambda _fo=fail_out, _c=closes: _FailingOpenStream(
+                is_output=True, close_log=_c, fail_open=_fo
+            )
+            monkeypatch.setattr(
+                omega_mod, "_import_openeye", lambda _a=fake_oe, _b=fake_om: (_a, _b)
+            )
+            with pytest.raises(OSError, match="OpenEye failed to open"):
+                omega_backend.run_file(
+                    sdf_in,
+                    tmp_path / f"omega_fail_{int(fail_in)}_{int(fail_out)}.sdf",
+                    IsomerConfig(backend="omega", enumerate_stereo=False),
+                )
+
+        # 2. OEChemTautomerBackend: ifs.open() == False and ofs.open() == False raise OSError.
+        smi_in = write_smi(tmp_path / "in.smi", [("O=c1cccc[nH]1", "pyr")])
+        taut_backend = OEChemTautomerBackend()
+        for fail_in, fail_out in ((True, False), (False, True)):
+            t_closes: list[str] = []
+            fake_oe_t = SimpleNamespace(
+                oemolistream=lambda _fi=fail_in, _c=t_closes: _FailingOpenStream(
+                    is_output=False, close_log=_c, fail_open=_fi
+                ),
+                oemolostream=lambda _fo=fail_out, _c=t_closes: _FailingOpenStream(
+                    is_output=True, close_log=_c, fail_open=_fo
+                ),
+            )
+            fake_qp = SimpleNamespace(OETautomerOptions=lambda: object())
+            monkeypatch.setattr(
+                oechem_mod,
+                "_import_openeye_tautomer",
+                lambda _a=fake_oe_t, _b=fake_qp: (_a, _b),
+            )
+            with pytest.raises(OSError, match="OpenEye failed to open"):
+                taut_backend.run_file(
+                    smi_in,
+                    tmp_path / f"taut_fail_{int(fail_in)}_{int(fail_out)}.smi",
+                    TautomerConfig(backend="oechem"),
+                )
+            if fail_out and not fail_in:
+                assert t_closes == ["ifs"]

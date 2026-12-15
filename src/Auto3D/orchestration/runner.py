@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import multiprocessing as mp
 import pickle
+import signal
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -37,13 +39,15 @@ from Auto3D.foundation.exceptions import (
     FileFormatError,
     GPUError,
     InputValidationError,
+    NumericalError,
+    OptimizationError,
+    PotentialError,
     PotentialLoadError,
 )
 from Auto3D.foundation.fs import check_output_not_input, check_output_overwrite
 from Auto3D.foundation.logging import LOGGER_ROOT, get_logger
 from Auto3D.foundation.process import (
     QueueLike,
-    exit_when_parent_dies,
     sigterm_raises,
     terminate_process,
 )
@@ -56,7 +60,7 @@ from Auto3D.io.records import (
 )
 from Auto3D.io.results import ConformerResult
 from Auto3D.orchestration.finalizer import OutputFinalizer
-from Auto3D.orchestration.logging_runtime import RunLogger
+from Auto3D.orchestration.logging_runtime import RunLogger, _manager_initializer
 from Auto3D.orchestration.preflight import (
     emit_compatibility_advisories,
     validate_backends,
@@ -76,8 +80,10 @@ from Auto3D.orchestration.stages import (
 )
 from Auto3D.orchestration.supervisor import (
     SupervisionReport,
+    WorkerErrorPayload,
     WorkerSupervisor,
     drain_event_queue,
+    reconstruct_worker_error,
 )
 from Auto3D.orchestration.workers import ChunkWorkItem, consumer_worker, producer_worker
 from Auto3D.orchestration.workspace import ChunkPlan, ChunkPlanner
@@ -90,7 +96,9 @@ _FATAL_CHUNK_ERRORS = (
     DependencyError,
     GPUError,
     FileFormatError,
+    PotentialError,
     PotentialLoadError,
+    NumericalError,
 )
 _LOG_QUEUE_MAXSIZE = 999
 
@@ -109,12 +117,131 @@ def _effective_log_level(config: Auto3DConfig) -> int:
     return logging.INFO
 
 
+def _main_has_real_file() -> bool:
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    if not isinstance(main_file, str) or not main_file.strip():
+        return False
+    if main_file.startswith("<") and main_file.endswith(">"):
+        return False
+    try:
+        return Path(main_file).is_file()
+    except OSError:
+        return False
+
+
+def _defined_in_main(obj: object) -> bool:
+    if getattr(obj, "__module__", None) == "__main__":
+        return True
+    obj_cls = obj if isinstance(obj, type) else type(obj)
+    if getattr(obj_cls, "__module__", None) == "__main__":
+        return True
+    if isinstance(obj, functools.partial):
+        return _defined_in_main(obj.func)
+    return False
+
+
 def _is_picklable(obj: object) -> bool:
+    if _defined_in_main(obj) and not _main_has_real_file():
+        return False
     try:
         pickle.dumps(obj)
     except Exception:
         return False
     return True
+
+
+def _format_exitcode(code: int | None) -> str:
+    if code is None:
+        return "None"
+    if code < 0:
+        sig_num = -code
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            return f"{code} (signal {sig_num})"
+        if sig_num == int(signal.SIGKILL):
+            return f"{code} ({sig_name} / possible OOM)"
+        return f"{code} ({sig_name})"
+    return str(code)
+
+
+def _check_supervision_report(report: SupervisionReport, job_dir: Path) -> None:
+    """Re-raise fatal worker domain exceptions and reject timed-out or crashed worker pools."""
+    log_path = job_dir / "Auto3D.log"
+
+    first_unmapped: WorkerErrorPayload | None = None
+    for payload in report.worker_errors:
+        reconstructed = reconstruct_worker_error(payload)
+        if reconstructed is not None:
+            raise reconstructed
+        if first_unmapped is None:
+            first_unmapped = payload
+
+    if report.timed_out:
+        detail = (
+            f"; reported {first_unmapped[0]}: {first_unmapped[1]}"
+            if first_unmapped is not None
+            else ""
+        )
+        raise OptimizationError(
+            "Multiprocess worker supervision timed out waiting for worker shutdown after an "
+            f"abnormal exit (producer exitcode={_format_exitcode(report.producer_exitcode)}, "
+            f"consumer exitcodes=[{', '.join(_format_exitcode(c) for c in report.consumer_exitcodes)}]"
+            f"{detail}). Partial outputs in {job_dir} were not finalized; see {log_path}."
+        )
+
+    bad_producer = report.producer_exitcode not in (0, None)
+    bad_consumers = [
+        (idx, code)
+        for idx, code in enumerate(report.consumer_exitcodes, start=1)
+        if code not in (0, None)
+    ]
+    if bad_producer or bad_consumers:
+        parts: list[str] = []
+        if report.aborted_producer:
+            for idx, code in bad_consumers:
+                parts.append(f"consumer #{idx} exited with code {_format_exitcode(code)}")
+            if bad_producer:
+                parts.append(
+                    f"producer was aborted (exit code {_format_exitcode(report.producer_exitcode)})"
+                )
+        else:
+            if bad_producer:
+                parts.append(
+                    f"producer exited with code {_format_exitcode(report.producer_exitcode)}"
+                )
+            for idx, code in bad_consumers:
+                parts.append(f"consumer #{idx} exited with code {_format_exitcode(code)}")
+        extra_msg = (
+            f"; reported {first_unmapped[0]}: {first_unmapped[1]}"
+            if first_unmapped is not None
+            else ""
+        )
+        raise OptimizationError(
+            f"Multiprocess worker(s) exited abnormally ({'; '.join(parts)}{extra_msg}). "
+            f"Partial outputs in {job_dir} were not finalized; see {log_path}."
+        )
+
+    if first_unmapped is not None:
+        raise OptimizationError(
+            f"Multiprocess worker reported fatal {first_unmapped[0]}: {first_unmapped[1]}. "
+            f"See {log_path} in {job_dir} for diagnostics."
+        )
+
+
+def _budget_config_for_potential(
+    config: Auto3DConfig,
+    potential: Potential | None,
+) -> tuple[Auto3DConfig, str | None]:
+    """Resolve config/device override so compute budgeting tracks ``potential.device``."""
+    if potential is None:
+        return config, None
+    pot_device = str(potential.device).strip()
+    try:
+        return config.with_overrides(compute={"device": pot_device}), None
+    except ConfigurationError:
+        return config, pot_device
 
 
 def _format_selection(selection: SelectionConfig) -> str:
@@ -238,6 +365,7 @@ class InProcessExecutor:
         progress: Callable[[ProgressEvent], None] | None = None,
         on_event: EventSink | None = None,
         mirror_stderr: bool = True,
+        allow_unsafe_pickle: bool = False,
     ) -> None:
         """Run tautomer, isomer, optimization, and ranking stages in-process across ``plan``."""
         log_level = _effective_log_level(config)
@@ -254,16 +382,17 @@ class InProcessExecutor:
             mirror_stderr=mirror_stderr,
             on_event=on_event,
         ):
-            _warn_multi_gpu_truncation(
-                plan.budget.devices,
-                context="In-process",
-                on_event=on_event,
-            )
             if potential is None:
+                _warn_multi_gpu_truncation(
+                    plan.budget.devices,
+                    context="In-process",
+                    on_event=on_event,
+                )
                 active_potential = load_potential_stage(
                     config,
                     plan.budget.devices[0],
                     on_event=on_event,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
             else:
                 apply_torch_config(TorchConfig.from_compute_config(config.compute))
@@ -332,6 +461,7 @@ class MultiprocessExecutor:
         progress: Callable[[ProgressEvent], None] | None = None,
         on_event: EventSink | None = None,
         mirror_stderr: bool = True,
+        allow_unsafe_pickle: bool = False,
     ) -> SupervisionReport:
         """Spawn producer + per-device consumer workers, supervise them, and tear down cleanly."""
         mp_ctx = mp.get_context("spawn")
@@ -345,13 +475,14 @@ class MultiprocessExecutor:
 
         with sigterm_raises():
             manager = SyncManager(ctx=mp_ctx)
-            manager.start(initializer=exit_when_parent_dies)
+            manager.start(initializer=_manager_initializer)
             try:
                 log_queue: QueueLike[logging.LogRecord | None] = manager.Queue(_LOG_QUEUE_MAXSIZE)
                 chunk_queue: QueueLike[ChunkWorkItem | None] = manager.Queue()
                 event_queue: QueueLike[RunEvent] | None = (
                     manager.Queue() if (on_event is not None or progress is not None) else None
                 )
+                error_queue: QueueLike[WorkerErrorPayload] = manager.Queue()
 
                 with RunLogger(
                     plan.job_dir / "Auto3D.log",
@@ -371,6 +502,7 @@ class MultiprocessExecutor:
                             kwargs={
                                 "n_consumers": n_consumers,
                                 "event_queue": event_queue,
+                                "error_queue": error_queue,
                             },
                         )
                         consumers = [
@@ -389,6 +521,8 @@ class MultiprocessExecutor:
                                     "worker_id": f"consumer-{idx}-{device_str}",
                                     "conformer_filter": conformer_filter,
                                     "stepper_factory": stepper_factory,
+                                    "error_queue": error_queue,
+                                    "allow_unsafe_pickle": allow_unsafe_pickle,
                                 },
                             )
                             for idx, device_str in enumerate(plan.budget.devices, start=1)
@@ -404,6 +538,7 @@ class MultiprocessExecutor:
                             consumers,
                             chunk_queue,
                             event_queue=event_queue,
+                            error_queue=error_queue,
                             on_event=on_event,
                             progress=progress,
                         )
@@ -474,7 +609,20 @@ class ConformerPipeline:
                 )
             return True
 
-        return effective == "inprocess"
+        if effective == "inprocess":
+            return True
+
+        if mp.current_process().daemon:
+            if effective == "multiprocess":
+                raise ConfigurationError(
+                    "Cannot use execution='multiprocess' inside a daemonic process "
+                    "(daemonic processes are not allowed to spawn children); "
+                    "use execution='inprocess' or execution='auto'."
+                )
+            logger.info("Running inside a daemonic process; falling back to in-process execution.")
+            return True
+
+        return False
 
     def run_file(
         self,
@@ -491,6 +639,7 @@ class ConformerPipeline:
         mirror_stderr: bool = True,
         gpu_probe: GpuProbe | None = None,
         cpu_probe: CpuMemoryProbe | None = None,
+        allow_unsafe_pickle: bool = False,
     ) -> ConformerResult:
         """Run the full file-based conformer pipeline and return a :class:`ConformerResult`."""
         started = time.monotonic()
@@ -508,11 +657,11 @@ class ConformerPipeline:
             check_output_not_input(src, out)
             check_output_overwrite(out, overwrite=overwrite)
 
-        fmt = detect_input_format(src)
         if not src.exists():
             raise InputValidationError(f"Input file does not exist: {src}")
         if not src.is_file():
             raise InputValidationError(f"Input path is not a file: {src}")
+        fmt = detect_input_format(src)
         if self.config.tautomers.enabled and fmt != "smi":
             raise ConfigurationError(
                 f"Tautomer enumeration on files requires a '.smi' input file, got {src.suffix!r}."
@@ -532,6 +681,7 @@ class ConformerPipeline:
                 resolved = validate_environment(
                     self.config,
                     stepper_factory=stepper_factory,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
                 validate_file_for_potential(src, self.config, resolved, on_event=on_event)
             else:
@@ -567,14 +717,25 @@ class ConformerPipeline:
                 detail=src.name,
             ),
         )
+        budget_cfg, device_override = _budget_config_for_potential(self.config, potential)
         try:
-            plan = self.planner.plan_file(
-                src,
-                self.config,
-                output_path=out,
-                gpu_probe=gpu_probe,
-                cpu_probe=cpu_probe,
-            )
+            if device_override is not None and isinstance(self.planner, ChunkPlanner):
+                plan = self.planner.plan_file(
+                    src,
+                    budget_cfg,
+                    output_path=out,
+                    device_override=device_override,
+                    gpu_probe=gpu_probe,
+                    cpu_probe=cpu_probe,
+                )
+            else:
+                plan = self.planner.plan_file(
+                    src,
+                    budget_cfg,
+                    output_path=out,
+                    gpu_probe=gpu_probe,
+                    cpu_probe=cpu_probe,
+                )
         except BaseException as exc:
             emit_event(
                 on_event,
@@ -603,13 +764,14 @@ class ConformerPipeline:
             if opt_config.batch_atoms is not None
             else plan.budget.batch_atoms
         )
+        run_devices = (str(potential.device),) if potential is not None else plan.budget.devices
         emit_event(
             on_event,
             RunStartedEvent(
                 command="conformers",
                 input_label=src.name,
                 potential=self.config.potential,
-                devices=plan.budget.devices,
+                devices=run_devices,
                 memory_gb=plan.budget.memory_gb,
                 memory_source=plan.budget.memory_source,
                 n_inputs=len(plan.expected_ids),
@@ -631,9 +793,10 @@ class ConformerPipeline:
                     progress=progress,
                     on_event=on_event,
                     mirror_stderr=mirror_stderr,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
             else:
-                MultiprocessExecutor(supervisor=self.supervisor).run(
+                report = MultiprocessExecutor(supervisor=self.supervisor).run(
                     plan,
                     self.config,
                     conformer_filter=conformer_filter,
@@ -641,7 +804,9 @@ class ConformerPipeline:
                     progress=progress,
                     on_event=on_event,
                     mirror_stderr=mirror_stderr,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
+                _check_supervision_report(report, plan.job_dir)
 
             finalize_started = time.monotonic()
             emit_event(
@@ -706,6 +871,7 @@ class ConformerPipeline:
         mirror_stderr: bool = True,
         gpu_probe: GpuProbe | None = None,
         cpu_probe: CpuMemoryProbe | None = None,
+        allow_unsafe_pickle: bool = False,
     ) -> ConformerResult:
         """Run the true zero-disk in-memory conformer pipeline on RDKit :class:`MolRecord`s."""
         started = time.monotonic()
@@ -737,6 +903,7 @@ class ConformerPipeline:
                 resolved = validate_environment(
                     self.config,
                     stepper_factory=stepper_factory,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
                 spec = resolved.spec
             else:
@@ -777,9 +944,11 @@ class ConformerPipeline:
                 total=len(records),
             ),
         )
+        budget_cfg, device_override = _budget_config_for_potential(self.config, potential)
         try:
             budget = plan_compute_budget(
-                self.config,
+                budget_cfg,
+                device_override=device_override,
                 gpu_probe=gpu_probe,
                 cpu_probe=cpu_probe,
             )
@@ -809,13 +978,14 @@ class ConformerPipeline:
             ),
         )
 
+        run_devices = (str(potential.device),) if potential is not None else budget.devices
         emit_event(
             on_event,
             RunStartedEvent(
                 command="conformers",
                 input_label=f"<in-memory: {len(records)} molecule(s)>",
                 potential=self.config.potential,
-                devices=budget.devices,
+                devices=run_devices,
                 memory_gb=budget.memory_gb,
                 memory_source=budget.memory_source,
                 n_inputs=len(records),
@@ -832,16 +1002,17 @@ class ConformerPipeline:
             mirror_stderr=mirror_stderr,
             on_event=on_event,
         ):
-            _warn_multi_gpu_truncation(
-                budget.devices,
-                context="In-memory",
-                on_event=on_event,
-            )
             if potential is None:
+                _warn_multi_gpu_truncation(
+                    budget.devices,
+                    context="In-memory",
+                    on_event=on_event,
+                )
                 active_potential = load_potential_stage(
                     self.config,
                     budget.devices[0],
                     on_event=on_event,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
             else:
                 apply_torch_config(TorchConfig.from_compute_config(self.config.compute))

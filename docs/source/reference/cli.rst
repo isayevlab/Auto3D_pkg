@@ -55,7 +55,8 @@ Command Overview
      - Show detailed capabilities, cache path, notes, and ``--periodic-table``
        coverage.
    * - ``auto3d potentials fetch``
-     - Download and SHA-256 verify potential weights without loading PyTorch.
+     - Verify cached weights (zero PyTorch/CUDA on warm caches) and download
+       missing artifacts via ``aimnet`` / ``torchani``.
    * - ``auto3d potentials test``
      - Run a single-methane energy and force smoke test on a potential or custom
        model path.
@@ -180,8 +181,9 @@ Generate low-energy 3D conformers from ``INPUT_FILE`` (``.smi``, ``.sdf``, or
      - *auto*
      - Override spin multiplicity (:math:`2S + 1 \ge 1`) for all inputs.
    * - ``--offline``
-     - ``False``
-     - Disable network downloads; require verified local cache.
+     - ``False`` (or ``AUTO3D_OFFLINE``)
+     - Disable network downloads; require verified local cache (enabled by
+       default when ``AUTO3D_OFFLINE=1``).
    * - ``--isomer-backend TEXT``
      - ``rdkit``
      - 3D isomer/conformer backend (``rdkit``, ``omega``, or plugin).
@@ -263,8 +265,9 @@ for a 3D ``.sdf`` file or ``-`` stdin.
      - ``False``
      - Allow TF32 math on Ampere+ GPUs.
    * - ``--offline``
-     - ``False``
-     - Require verified local cache.
+     - ``False`` (or ``AUTO3D_OFFLINE``)
+     - Require verified local cache (enabled by default when
+       ``AUTO3D_OFFLINE=1``).
    * - ``--progress`` / ``--json`` / ``-v`` / ``-q``
      - ``auto`` / ``False``
      - Display and diagnostics options.
@@ -433,7 +436,11 @@ Exits ``0`` when valid and ``2`` when validation errors are found.
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - ``auto3d tui [PATH] [-v]``: launch the optional 4-tab Textual workbench
-  (requires ``Auto3D[tui]``), optionally opening an ``.sdf`` or ``.smi`` file.
+  (requires ``Auto3D[tui]``). When ``PATH`` is provided, routes ``.sdf`` files
+  to **Inspector**, ``.smi``/``.smiles`` and
+  ``.yaml``/``.yml``/``.json``/``.toml`` files to **Run Builder**,
+  ``.log``/``.txt`` files to **Logs**, and job directories to **Logs** (when
+  ``Auto3D.log`` is present) or **Inspector**.
 - ``auto3d doctor [--json] [-q] [-v]``: zero-torch, zero-RDKit environment,
   GPU, package, weight-cache, plugin, and environment-variable report.
 
@@ -447,8 +454,11 @@ Potentials, Plugins, and Config Commands
   AIMNet2 registry variants with ``--all``), capabilities, and cache badges.
 - ``auto3d potentials info NAME [--periodic-table] [--json]``: inspect
   capabilities, cache path, notes, and optional 18-column Periodic Table.
-- ``auto3d potentials fetch [NAMES...] [--all-featured] [--json]``: download
-  and SHA-256 verify weights without importing PyTorch.
+- ``auto3d potentials fetch [NAMES...] [--all-featured] [--json]``: verify
+  cached weights and download missing artifacts. Warm-cache checks and SHA-256
+  verification run with zero PyTorch/CUDA imports; cold AIMNet2 downloads
+  invoke ``aimnet`` (which imports PyTorch) and ``ani2x`` downloads via
+  ``torchani``.
 - ``auto3d potentials test NAME [-d DEVICE] [--dtype float32|float64] [--compile] [--offline] [--json]``:
   run a single-methane energy and force smoke check.
 
@@ -524,7 +534,9 @@ Environment Variables
      - Forces progress display ``on|1|true|yes`` or ``off|0|false|no`` when
        ``--progress auto`` is active.
    * - ``AUTO3D_OFFLINE``
-     - Set to ``1`` by the CLI while ``--offline`` is active.
+     - When set to ``1`` (or another truthy value), sets CLI ``--offline`` by
+       default across commands (and is exported as ``1`` while ``--offline`` is
+       active).
    * - ``OE_LICENSE``
      - Path to OpenEye license file required by ``omega`` and ``oechem`` backends.
    * - ``NO_COLOR`` / ``FORCE_COLOR``

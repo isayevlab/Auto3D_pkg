@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 from collections.abc import Iterator
@@ -180,7 +181,13 @@ def emit_json(payload: Any) -> None:
 
 def format_duration(seconds: float) -> str:
     """Format elapsed seconds into a compact human-readable duration."""
-    clamped = max(0.0, float(seconds))
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        return "--"
+    if not math.isfinite(val):
+        return "--"
+    clamped = max(0.0, val)
     if clamped < 10.0:
         return f"{clamped:.2f}s"
     if clamped < 60.0:

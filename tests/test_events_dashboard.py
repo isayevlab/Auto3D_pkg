@@ -11,12 +11,14 @@ from pathlib import Path
 import pytest
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, rdDistGeom
+from rdkit.Geometry import Point3D
 from rich.console import Console
 
 import Auto3D.cli.dashboard as dashboard_mod
 import Auto3D.cli.summaries as summaries_mod
 from Auto3D.cli.dashboard import PlainProgressReporter, RunDashboard
 from Auto3D.cli.mol_render import render_2d_braille, render_3d_braille
+from Auto3D.cli.output import format_duration
 from Auto3D.cli.periodic_table import format_element_summary, render_periodic_table
 from Auto3D.cli.summaries import (
     print_conformer_summary,
@@ -492,6 +494,63 @@ class TestPlainReporterAndLogCapture:
         assert "ts=1" in raw
         assert "watch [red]evil[/red]" in raw
 
+    def test_plain_reporter_preserves_job_brackets_and_dashboard_mixed_chunk_fail_complete(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # PlainProgressReporter preserves [job 1] and [COMPLETED] verbatim (no Rich markup stripping).
+        buf = io.StringIO()
+        plain_console = Console(file=buf, no_color=True, highlight=False, width=160)
+        monkeypatch.setattr(dashboard_mod, "error_console", plain_console)
+
+        reporter = PlainProgressReporter(min_interval_s=0.0)
+        reporter.on_event(
+            StageEvent(
+                stage=StageId.ISOMERS,
+                status=StageStatus.COMPLETED,
+                job=1,
+                detail="2 conformers",
+                elapsed_seconds=1.25,
+            )
+        )
+        raw = buf.getvalue()
+        assert "[COMPLETED] Isomers [job 1]" in raw
+
+        # RunDashboard transitions cleanly out of RUNNING on mixed chunk fail + complete (both orders).
+        for order in (
+            [(1, StageStatus.FAILED), (2, StageStatus.COMPLETED)],
+            [(1, StageStatus.COMPLETED), (2, StageStatus.FAILED)],
+        ):
+            dash = RunDashboard(command="run", input_label="mols.smi", potential="aimnet2")
+            dash.on_event(
+                RunStartedEvent(
+                    command="run",
+                    input_label="mols.smi",
+                    potential="aimnet2",
+                    devices=("cpu",),
+                    memory_gb=8,
+                    memory_source="host",
+                    n_inputs=4,
+                    n_chunks=2,
+                    stages=(StageId.ISOMERS,),
+                )
+            )
+            dash.on_event(StageEvent(stage=StageId.ISOMERS, status=StageStatus.RUNNING, job=1))
+            dash.on_event(StageEvent(stage=StageId.ISOMERS, status=StageStatus.RUNNING, job=2))
+            for job_id, st in order:
+                dash.on_event(StageEvent(stage=StageId.ISOMERS, status=st, job=job_id))
+            stage_state = dash._stages[StageId.ISOMERS]
+            assert stage_state.status is StageStatus.FAILED
+            assert stage_state.completed == 2
+            rec = Console(record=True, width=140, force_terminal=False)
+            rec.print(dash.render(width=140))
+            rendered = " ".join(rec.export_text().split())
+            assert "2/2 chunks (1 failed)" in rendered
+
+        # format_duration handles non-finite inputs cleanly without crashing.
+        assert format_duration(float("inf")) == "--"
+        assert format_duration(float("-inf")) == "--"
+        assert format_duration(float("nan")) == "--"
+
     def test_capture_logs_for_dashboard_intercepts_without_stderr_leak_and_restores(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -642,6 +701,24 @@ class TestSummaryCards:
         assert "grimme at 298.15 K" in out_th
         assert "1 transition state(s)" in out_th
 
+        # Thermo summary with temperature_k=None (per-molecule T) renders cleanly.
+        thermo_none_t = ThermoResult(
+            output_path=tmp_path / "thermo_varT.sdf",
+            molecules=(m1,),
+            records=(),
+            n_succeeded=1,
+            n_failed=0,
+            n_transition_states=0,
+            failures=(),
+            elapsed_seconds=1.0,
+            temperature_k=None,
+            model="truhlar",
+            potential="aimnet2",
+        )
+        print_thermo_summary(thermo_none_t)
+        out_th_none = rec.export_text(clear=True)
+        assert "truhlar (per-molecule T)" in out_th_none
+
         # 5. Tautomer summary
         taut_res = TautomerResult(
             output_path=tmp_path / "taut.sdf",
@@ -749,3 +826,22 @@ class TestPeriodicTableAndMolRender:
         rdDepictor.Compute2DCoords(mol_2d)
         assert not mol_2d.GetConformer().Is3D()
         assert "No 3D conformer" in render_3d_braille(mol_2d).plain
+
+        # NaN 3D coordinates and NaN angles return clean fallback text without crashing.
+        mol_nan = _make_3d_mol("CCO", "nan_eth", seed=42)
+        mol_nan.GetConformer().SetAtomPosition(0, Point3D(float("nan"), 0.0, 0.0))
+        assert "non-finite coordinates" in render_3d_braille(mol_nan).plain
+        assert (
+            "non-finite coordinates"
+            in render_3d_braille(mol_3d, yaw_deg=float("nan"), pitch_deg=0.0).plain
+        )
+
+        # Multi-fragment isolated carbons (C.C and C.O) render visible 'C' labels in 2D and 3D.
+        for smi in ("C.C", "C.O"):
+            m_2d = Chem.MolFromSmiles(smi)
+            assert m_2d is not None
+            assert "C" in render_2d_braille(m_2d, width=36, height=12).plain
+
+            m_3d = _make_3d_mol(smi, f"mol_{smi}", seed=42)
+            rendered_3d = render_3d_braille(m_3d, width=36, height=12, show_hydrogens=False).plain
+            assert "C" in rendered_3d

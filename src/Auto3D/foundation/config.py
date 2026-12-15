@@ -195,7 +195,7 @@ class _ConfigModel(BaseModel):
         try:
             raw = yaml_path.read_text(encoding="utf-8")
             data = yaml.safe_load(raw)
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             raise ConfigurationError(f"Failed to load YAML config {yaml_path}: {exc}") from exc
 
         if data is None:
@@ -220,7 +220,7 @@ class _ConfigModel(BaseModel):
         try:
             raw = json_path.read_text(encoding="utf-8")
             data = json.loads(raw)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ConfigurationError(f"Failed to load JSON config {json_path}: {exc}") from exc
 
         if not isinstance(data, dict):
@@ -240,7 +240,7 @@ class _ConfigModel(BaseModel):
         toml_path = Path(path)
         try:
             raw = toml_path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise ConfigurationError(f"Failed to read TOML config {toml_path}: {exc}") from exc
 
         if not raw.strip():
@@ -422,7 +422,9 @@ class ComputeConfig(_ConfigModel):
     allow_tf32: bool = False
     compile_model: bool = False
     deterministic: bool | None = None
-    random_seed: StrictInt | None = None
+    random_seed: (
+        Annotated[int, BeforeValidator(_validate_strict_int), Field(ge=0, lt=2**32)] | None
+    ) = None
     offline: bool = False
 
     @field_validator("device", mode="before")
@@ -502,7 +504,7 @@ class Auto3DConfig(_ConfigModel):
             part == ".." for part in value.replace("\\", "/").split("/")
         ):
             raise ValueError(f"job_name must not contain '..' traversal components, got {value!r}")
-        return value
+        return stripped
 
     @classmethod
     def preset(cls, name: Preset | str, /, **overrides: Any) -> Self:

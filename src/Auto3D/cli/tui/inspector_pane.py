@@ -10,7 +10,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from rich.console import Group, RenderableType
 from rich.markup import escape as escape_markup
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from Auto3D.domain.analysis import ConformerRecord, MoleculeGroup, SdfDataset
 
 _BAR_BLOCKS: Final[str] = " ▏▎▍▌▋▊▉█"
+_SELECT_NULL: Final[Any] = getattr(Select, "NULL", getattr(Select, "BLANK", None))
 
 BasisChoice = Literal["auto", "electronic", "gibbs"]
 SortChoice = Literal["energy", "boltzmann", "fmax", "index"]
@@ -201,7 +202,7 @@ class ExportModal(ModalScreen[Path | None]):
 
     @on(Select.Changed, "#export-format-select")
     def _on_format_changed(self, event: Select.Changed) -> None:
-        fmt = str(event.value) if event.value != Select.NULL else "sdf"
+        fmt = str(event.value) if event.value != _SELECT_NULL else "sdf"
         path_input = self.query_one("#export-path-input", Input)
         raw = path_input.value.strip()
         if raw:
@@ -228,11 +229,26 @@ class ExportModal(ModalScreen[Path | None]):
             error_widget.update("[red]Enter an output file path.[/red]")
             return
         fmt_select = self.query_one("#export-format-select", Select)
-        fmt = str(fmt_select.value) if fmt_select.value != Select.NULL else "sdf"
+        fmt = str(fmt_select.value) if fmt_select.value != _SELECT_NULL else "sdf"
         overwrite = self.query_one("#export-overwrite-switch", Switch).value
         target = Path(raw_path).expanduser()
+        try:
+            is_dir = target.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            error_widget.update(
+                f"[red]Output path is an existing directory: {escape_markup(str(target))}[/red]"
+            )
+            return
         if not target.suffix:
             target = target.with_suffix(f".{fmt}")
+        elif target.suffix.lower() != f".{fmt}":
+            error_widget.update(
+                f"[red]File extension {escape_markup(target.suffix)!r} does not match "
+                f"selected format '.{escape_markup(fmt)}'.[/red]"
+            )
+            return
         try:
             exported = _export_dataset_to_path(
                 self._dataset,
@@ -432,7 +448,7 @@ class InspectorPane(Container):
         props_table.add_columns("Property Key", "Value")
         self._update_angle_readout()
 
-        if self._initial_path is not None:
+        if self._initial_path is not None and self._initial_path.is_file():
             self.load_path(self._initial_path)
 
     def _emit_advisory(self, level: str, message: str) -> None:
@@ -520,7 +536,13 @@ class InspectorPane(Container):
         self._dataset = replace(dataset, source=source_label)
         self._selected_mol_id = None
         self._selected_record_idx = 0
-        self.query_one("#inspector-path-input", Input).value = source_label
+        self.query_one("#inspector-path-input", Input).value = ""
+        if self._temperature_k is None:
+            self._syncing_controls = True
+            try:
+                self.query_one("#inspector-temp-input", Input).value = f"{dataset.temperature_k:g}"
+            finally:
+                self._syncing_controls = False
         self._apply_filters_and_refresh()
         return True
 
@@ -544,6 +566,8 @@ class InspectorPane(Container):
 
         if self._source_path is not None:
             dataset = replace(dataset, source=self._source_path)
+        elif self._dataset is not None:
+            dataset = replace(dataset, source=self._dataset.source)
         self._dataset = dataset
         self._apply_filters_and_refresh()
 
@@ -589,6 +613,20 @@ class InspectorPane(Container):
         self._render_3d_only()
         return self.show_hydrogens
 
+    def _build_export_dataset(self) -> SdfDataset | None:
+        """Build an :class:`SdfDataset` honoring both switch filters and molecule search."""
+        base = self._filtered_dataset
+        if base is None:
+            return None
+        groups = tuple(self._displayed_groups)
+        n_confs = sum(len(g.records) for g in groups)
+        return replace(
+            base,
+            groups=groups,
+            n_molecules=len(groups),
+            n_conformers=n_confs,
+        )
+
     def export_filtered(
         self,
         path: Path | str,
@@ -597,10 +635,11 @@ class InspectorPane(Container):
         overwrite: bool = False,
     ) -> Path:
         """Export the currently filtered dataset directly to ``path`` (``.sdf`` or ``.csv``)."""
-        if self._filtered_dataset is None or self._filtered_dataset.n_conformers == 0:
+        export_ds = self._build_export_dataset()
+        if export_ds is None or export_ds.n_conformers == 0:
             raise ValueError("No conformers available to export.")
         return _export_dataset_to_path(
-            self._filtered_dataset,
+            export_ds,
             Path(path).expanduser(),
             fmt=fmt,
             overwrite=overwrite,
@@ -608,7 +647,8 @@ class InspectorPane(Container):
 
     def open_export_modal(self) -> None:
         """Open the interactive export modal dialog for the filtered dataset."""
-        if self._filtered_dataset is None or self._filtered_dataset.n_conformers == 0:
+        export_ds = self._build_export_dataset()
+        if export_ds is None or export_ds.n_conformers == 0:
             self.notify("Load an SDF with conformers before exporting.", severity="warning")
             return
         if self._source_path is not None:
@@ -618,15 +658,12 @@ class InspectorPane(Container):
 
         def _handle_dismiss(exported: Path | None) -> None:
             if exported is not None:
-                msg = (
-                    f"Exported {self._filtered_dataset.n_conformers if self._filtered_dataset else 0} "
-                    f"conformer(s) to {exported}"
-                )
+                msg = f"Exported {export_ds.n_conformers} conformer(s) to {exported}"
                 self.notify(msg, severity="information")
                 self._emit_advisory("INFO", msg)
 
         self.app.push_screen(
-            ExportModal(self._filtered_dataset, default_path=default_path),
+            ExportModal(export_ds, default_path=default_path),
             _handle_dismiss,
         )
 
@@ -815,14 +852,26 @@ class InspectorPane(Container):
         from Auto3D.cli.mol_render import render_3d_braille
 
         w, h = self._canvas_dimensions("#structure-3d-box")
-        braille_3d = render_3d_braille(
-            rec.mol,
-            yaw_deg=self.yaw_deg,
-            pitch_deg=self.pitch_deg,
-            width=w,
-            height=h,
-            show_hydrogens=self.show_hydrogens,
-        )
+        try:
+            braille_3d = render_3d_braille(
+                rec.mol,
+                yaw_deg=self.yaw_deg,
+                pitch_deg=self.pitch_deg,
+                width=w,
+                height=h,
+                show_hydrogens=self.show_hydrogens,
+            )
+        except Exception as exc:
+            self.last_3d_render = ""
+            view_3d.update(
+                Panel(
+                    Text(f"Unable to render 3D structure: {exc}", style="dim"),
+                    title=f"[bold]3D Projection ({escape_markup(rec.name)})[/bold]",
+                    border_style="cyan",
+                )
+            )
+            self._emit_advisory("WARNING", f"3D render failed for {rec.name}: {exc}")
+            return
         self.last_3d_render = braille_3d.plain
         title = f"3D Projection ({rec.name})  yaw={self.yaw_deg:.0f}° pitch={self.pitch_deg:.0f}°"
         view_3d.update(
@@ -849,17 +898,28 @@ class InspectorPane(Container):
         from Auto3D.cli.mol_render import render_2d_braille
 
         w2, h2 = self._canvas_dimensions("#structure-2d-box")
-        braille_2d = render_2d_braille(rec.mol, width=w2, height=h2)
-        self.last_2d_render = braille_2d.plain
-        subtitle = f"{rec.formula} · MW {rec.mol_weight:.2f} · q={rec.formal_charge:+d}"
-        view_2d.update(
-            Panel(
-                braille_2d,
-                title=f"[bold]2D Diagram ({escape_markup(rec.name)})[/bold]",
-                subtitle=f"[dim]{escape_markup(subtitle)}[/dim]",
-                border_style="blue",
+        try:
+            braille_2d = render_2d_braille(rec.mol, width=w2, height=h2)
+            self.last_2d_render = braille_2d.plain
+            subtitle = f"{rec.formula} · MW {rec.mol_weight:.2f} · q={rec.formal_charge:+d}"
+            view_2d.update(
+                Panel(
+                    braille_2d,
+                    title=f"[bold]2D Diagram ({escape_markup(rec.name)})[/bold]",
+                    subtitle=f"[dim]{escape_markup(subtitle)}[/dim]",
+                    border_style="blue",
+                )
             )
-        )
+        except Exception as exc:
+            self.last_2d_render = ""
+            view_2d.update(
+                Panel(
+                    Text(f"Unable to render 2D structure: {exc}", style="dim"),
+                    title=f"[bold]2D Diagram ({escape_markup(rec.name)})[/bold]",
+                    border_style="blue",
+                )
+            )
+            self._emit_advisory("WARNING", f"2D render failed for {rec.name}: {exc}")
         self._render_3d_only()
 
     def _render_energy_tab(self) -> None:
@@ -1088,7 +1148,7 @@ class InspectorPane(Container):
 
     @on(Select.Changed, "#inspector-basis-select")
     def _on_basis_changed(self, event: Select.Changed) -> None:
-        if event.value == Select.NULL:
+        if event.value == _SELECT_NULL:
             return
         val = str(event.value)
         if val in ("auto", "electronic", "gibbs"):
@@ -1101,7 +1161,7 @@ class InspectorPane(Container):
 
     @on(Select.Changed, "#inspector-sort-select")
     def _on_sort_changed(self, event: Select.Changed) -> None:
-        if event.value == Select.NULL:
+        if event.value == _SELECT_NULL:
             return
         val = str(event.value)
         if val in ("energy", "boltzmann", "fmax", "index"):
@@ -1121,24 +1181,43 @@ class InspectorPane(Container):
     def _on_temp_changed(self, event: Input.Changed) -> None:
         if self._syncing_controls:
             return
-        # Apply live when value parses cleanly as a positive float.
         raw = event.value.strip()
         if not raw:
+            if self._temperature_k is not None:
+                self._temperature_k = None
+                self._reanalyze_loaded()
+            else:
+                self._update_status_bar()
             return
+        status = self.query_one("#inspector-status", Static)
         try:
             temp = float(raw)
         except ValueError:
+            status.update(
+                f"[red]✗ Invalid temperature {escape_markup(raw)!r}: "
+                "must be a positive finite number (K).[/red]"
+            )
             return
-        if math.isfinite(temp) and temp > 0.0:
-            if (
-                self._temperature_k is None
-                and self._dataset is not None
-                and math.isclose(temp, self._dataset.temperature_k, rel_tol=1e-6, abs_tol=1e-6)
-            ):
-                return
-            if self._temperature_k is None or not math.isclose(temp, self._temperature_k):
-                self._temperature_k = temp
-                self._reanalyze_loaded()
+        if not (math.isfinite(temp) and temp > 0.0):
+            status.update(
+                f"[red]✗ Invalid temperature {escape_markup(raw)!r}: "
+                "must be > 0 and finite (K).[/red]"
+            )
+            return
+        if (
+            self._temperature_k is None
+            and self._dataset is not None
+            and math.isclose(temp, self._dataset.temperature_k, rel_tol=1e-6, abs_tol=1e-6)
+        ):
+            self._update_status_bar()
+            return
+        if self._temperature_k is None or not math.isclose(
+            temp, self._temperature_k, rel_tol=1e-9, abs_tol=0.0
+        ):
+            self._temperature_k = temp
+            self._reanalyze_loaded()
+        else:
+            self._update_status_bar()
 
     def _parse_and_apply_temperature(self, raw: str) -> None:
         text = raw.strip()

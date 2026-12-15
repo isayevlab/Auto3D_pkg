@@ -8,6 +8,7 @@ import numpy as np
 from numpy.typing import NDArray
 from rdkit import Chem
 from rdkit.Chem import rdForceFieldHelpers
+from rdkit.Geometry import Point3D
 
 from Auto3D.domain.stereo import stereo_descriptors_from_3d
 from Auto3D.foundation.logging import get_logger
@@ -18,6 +19,8 @@ MIN_ATOM_DISTANCE: Final[float] = 0.9
 MIN_BONDED_FRACTION: Final[float] = 0.6
 MAX_BONDED_FRACTION: Final[float] = 1.25
 MIN_NONBONDED_FRACTION: Final[float] = 1.1
+_INTERFRAG_SEPARATION_THRESHOLD: Final[float] = 0.5
+_INTERFRAG_OFFSET_ANGSTROM: Final[float] = 2.0
 
 #: UFF bond radii (Rappe et al., JACS 1992, Table 1) in Angstroms.
 #: Largest ordinary-organic type per element (H_ rather than bridging H_b).
@@ -83,11 +86,19 @@ def min_pairwise_distance(
 def check_connectivity(mol: Chem.Mol, conf_id: int = -1) -> bool:
     """Validate 3D interatomic distances against UFF covalent-radius bounds.
 
-    Flags non-finite coordinates, broken bonds (``> 1.25x`` reference length),
-    collapsed bonds (``< 0.6x`` reference length), and newly formed non-bonded
-    contacts (``< 1.1x`` reference length). Pairs involving elements outside
-    :data:`UFF_BOND_RADII` are skipped with a once-per-element warning.
+    Flags missing conformers, non-finite coordinates, broken bonds
+    (``> 1.25x`` reference length), collapsed bonds (``< 0.6x`` reference
+    length), and newly formed non-bonded contacts (``< 1.1x`` reference
+    length). Pairs involving elements outside :data:`UFF_BOND_RADII` are
+    skipped with a once-per-element warning.
     """
+    if mol.GetNumConformers() == 0:
+        return False
+
+    positions = np.asarray(mol.GetConformer(conf_id).GetPositions(), dtype=np.float64)
+    if not np.all(np.isfinite(positions)):
+        return False
+
     n = mol.GetNumAtoms()
     if n < 2:
         return True
@@ -108,10 +119,7 @@ def check_connectivity(mol: Chem.Mol, conf_id: int = -1) -> bool:
     if m < 2:
         return True
 
-    positions = np.asarray(mol.GetConformer(conf_id).GetPositions(), dtype=np.float64)
     tab_pos = positions[tabulated_indices]
-    if not np.all(np.isfinite(tab_pos)):
-        return False
 
     diff = tab_pos[:, np.newaxis, :] - tab_pos[np.newaxis, :, :]
     dist_matrix = np.sqrt(np.sum(diff * diff, axis=-1))
@@ -170,6 +178,52 @@ def _shortest_bonded_ratio(
     return min(ratios) if ratios else float("inf")
 
 
+def _separate_overlapping_fragments(
+    mol: Chem.Mol,
+    conf_id: int,
+    frags: tuple[tuple[int, ...], ...],
+    positions: NDArray[np.float64],
+) -> None:
+    """Apply a deterministic x-axis offset when multi-fragment atoms/centroids lie < 0.5 A apart."""
+    if len(frags) < 2 or not np.all(np.isfinite(positions)):
+        return
+
+    frag_indices = [list(frag) for frag in frags]
+    needs_offset = False
+    for i in range(len(frag_indices)):
+        pts_i = positions[frag_indices[i]]
+        centroid_i = pts_i.mean(axis=0)
+        for j in range(i + 1, len(frag_indices)):
+            pts_j = positions[frag_indices[j]]
+            centroid_j = pts_j.mean(axis=0)
+            if float(np.linalg.norm(centroid_i - centroid_j)) < _INTERFRAG_SEPARATION_THRESHOLD:
+                needs_offset = True
+                break
+            diff = pts_i[:, np.newaxis, :] - pts_j[np.newaxis, :, :]
+            min_dist = float(np.sqrt(np.min(np.sum(diff * diff, axis=-1))))
+            if min_dist < _INTERFRAG_SEPARATION_THRESHOLD:
+                needs_offset = True
+                break
+        if needs_offset:
+            break
+
+    if not needs_offset:
+        return
+
+    conf = mol.GetConformer(conf_id)
+    prev_max_x = float(np.max(positions[frag_indices[0], 0]))
+    for indices in frag_indices[1:]:
+        frag_xs = positions[indices, 0]
+        shift_x = (prev_max_x - float(np.min(frag_xs))) + _INTERFRAG_OFFSET_ANGSTROM
+        for atom_idx in indices:
+            pos = positions[atom_idx]
+            conf.SetAtomPosition(
+                atom_idx,
+                Point3D(float(pos[0] + shift_x), float(pos[1]), float(pos[2])),
+            )
+        prev_max_x = float(np.max(frag_xs)) + shift_x
+
+
 def relieve_clash(
     mol: Chem.Mol,
     conf_id: int,
@@ -196,10 +250,25 @@ def relieve_clash(
         return True
 
     before = stereo_descriptors_from_3d(mol, conf_id=conf_id)
+    frags: tuple[tuple[int, ...], ...] = tuple(Chem.GetMolFrags(mol))
+    multi_frag = len(frags) > 1
+    if multi_frag:
+        _separate_overlapping_fragments(mol, conf_id, frags, positions)
+
     if rdForceFieldHelpers.MMFFHasAllMoleculeParams(mol):
-        rdForceFieldHelpers.MMFFOptimizeMolecule(mol, confId=conf_id)
+        if multi_frag:
+            rdForceFieldHelpers.MMFFOptimizeMolecule(
+                mol, confId=conf_id, ignoreInterfragInteractions=False
+            )
+        else:
+            rdForceFieldHelpers.MMFFOptimizeMolecule(mol, confId=conf_id)
     else:
-        rdForceFieldHelpers.UFFOptimizeMolecule(mol, confId=conf_id)
+        if multi_frag:
+            rdForceFieldHelpers.UFFOptimizeMolecule(
+                mol, confId=conf_id, ignoreInterfragInteractions=False
+            )
+        else:
+            rdForceFieldHelpers.UFFOptimizeMolecule(mol, confId=conf_id)
 
     if stereo_descriptors_from_3d(mol, conf_id=conf_id) != before:
         logger.warning("Discarding a conformer whose stereochemistry changed during clash relief.")

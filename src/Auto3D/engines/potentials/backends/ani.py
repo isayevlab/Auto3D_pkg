@@ -7,8 +7,8 @@ status stay instant.
 
 from __future__ import annotations
 
-import functools
 import os
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -51,7 +51,7 @@ assert frozenset(ANI2XT_INDEX) == ANI_ELEMENTS
 ANI2XT_WEIGHTS_PATH: Final[Path] = Path(__file__).with_name("ani2xt_no_repulsion.pt")
 ANI_DEPENDENCY: Final[DependencySpec] = DependencySpec(
     package="torchani",
-    install_hint="pip install Auto3D[ani]",
+    install_hint="pip install 'Auto3D[ani]'",
 )
 
 # Per-element hidden widths in checkpoint ModuleList order: H, C, N, O, F, S, Cl.
@@ -168,16 +168,31 @@ def _cache_status_ani2xt(name: str) -> CacheStatus:
 
 
 def _preflight_ani2x(canonical: str, offline: bool) -> None:
-    if not offline:
-        return
     status = _cache_status_ani2x(canonical)
-    if status.cached is not True:
-        cache_dir = str(status.path.parent) if status.path is not None else None
+    if status.cached is True:
+        return
+    cache_dir = str(status.path.parent) if status.path is not None else None
+    if offline:
         raise PotentialLoadError(
             f"Offline mode is active and cached ANI2x weights were not found ({status.detail}).",
             potential_name=canonical,
             cache_dir=cache_dir,
         )
+    ANI_DEPENDENCY.require()
+    import torchani
+
+    fetch_fn = getattr(torchani.models, "_fetch_state_dict", None)
+    try:
+        if callable(fetch_fn):
+            fetch_fn(_ANI2X_STATE_DICT_FILE, private=False)
+        else:
+            torchani.models.ANI2x(periodic_table_index=True)
+    except Exception as exc:
+        raise PotentialLoadError(
+            f"Failed to download ANI2x weights into local cache: {type(exc).__name__}: {exc}",
+            potential_name=canonical,
+            cache_dir=cache_dir,
+        ) from exc
 
 
 def _preflight_ani2xt(canonical: str, offline: bool) -> None:
@@ -213,7 +228,7 @@ def element_indices(
     import torch
 
     flat = species_idx.reshape(-1)
-    bucket = (flat + 1).clamp(0, num_elements + 1)
+    bucket = (flat + 1).clamp(0, num_elements + 1).to(torch.long)
     order = torch.argsort(bucket, stable=True)
     counts = torch.zeros(num_elements + 2, dtype=torch.long, device=flat.device)
     counts.scatter_add_(0, bucket, torch.ones_like(bucket))
@@ -291,143 +306,157 @@ def _quantize_index_shapes(
     return padded
 
 
-@functools.lru_cache(maxsize=1)
+_ANI_CLS_LOCK: Final[threading.Lock] = threading.Lock()
+_ANI_CLASSES: tuple[type[Any], _ANIPotentialCtor, _ANIPotentialCtor] | None = None
+
+
 def _build_ani_classes() -> tuple[type[Any], _ANIPotentialCtor, _ANIPotentialCtor]:
     """Lazily construct Torch-dependent ANI runtime classes on first use."""
-    import torch
-    import torch.nn as nn
+    global _ANI_CLASSES
+    if _ANI_CLASSES is not None:
+        return _ANI_CLASSES
+    with _ANI_CLS_LOCK:
+        if _ANI_CLASSES is not None:
+            return _ANI_CLASSES
+        import torch
+        import torch.nn as nn
 
-    from Auto3D.engines.potentials.protocol import BaseAutogradPotential, compile_callable
+        from Auto3D.engines.potentials.protocol import BaseAutogradPotential, compile_callable
 
-    class ANI2xt(nn.Module):
-        """ANI-2xt potential with float64 self-atomic energy accumulation."""
+        class ANI2xt(nn.Module):
+            """ANI-2xt potential with float64 self-atomic energy accumulation."""
 
-        energy_shifts: torch.Tensor
+            energy_shifts: torch.Tensor
 
-        def __init__(
-            self,
-            device: torch.device,
-            weights_path: Path | str | None = None,
-        ) -> None:
-            super().__init__()
-            ANI_DEPENDENCY.require()
-            import torchani
+            def __init__(
+                self,
+                device: torch.device,
+                weights_path: Path | str | None = None,
+            ) -> None:
+                super().__init__()
+                ANI_DEPENDENCY.require()
+                import torchani
 
-            resolved_weights = ANI2XT_WEIGHTS_PATH if weights_path is None else Path(weights_path)
-            radial = torchani.aev.ANIRadial(eta=16.0, shifts=_SHF_R, cutoff=5.2)
-            angular = torchani.aev.ANIAngular(
-                eta=8.0,
-                zeta=32.0,
-                shifts=_SHF_A,
-                sections=_SHF_Z,
-                cutoff=3.5,
-            )
-            aev_computer = torchani.AEVComputer(radial, angular, NUM_ELEMENTS)
-            aev_dim = int(aev_computer.out_dim)
+                resolved_weights = (
+                    ANI2XT_WEIGHTS_PATH if weights_path is None else Path(weights_path)
+                )
+                radial = torchani.aev.ANIRadial(eta=16.0, shifts=_SHF_R, cutoff=5.2)
+                angular = torchani.aev.ANIAngular(
+                    eta=8.0,
+                    zeta=32.0,
+                    shifts=_SHF_A,
+                    sections=_SHF_Z,
+                    cutoff=3.5,
+                )
+                aev_computer = torchani.AEVComputer(radial, angular, NUM_ELEMENTS)
+                aev_dim = int(aev_computer.out_dim)
 
-            self.networks = nn.ModuleList([_atomic_mlp(aev_dim, widths) for widths in WIDTHS])
-            checkpoint = torch.load(str(resolved_weights), map_location=device, weights_only=True)
-            self.networks.load_state_dict(checkpoint)
-            self.networks = self.networks.to(device)
+                self.networks = nn.ModuleList([_atomic_mlp(aev_dim, widths) for widths in WIDTHS])
+                checkpoint = torch.load(
+                    str(resolved_weights), map_location=device, weights_only=True
+                )
+                self.networks.load_state_dict(checkpoint)
+                self.networks = self.networks.to(device)
 
-            self.register_buffer(
-                "energy_shifts",
-                torch.tensor(_ANI2XT_SHIFTS, device=device, dtype=torch.float64),
-            )
-            self.aev_computer = aev_computer.to(device)
-            self._atom_energies_fn: Callable[..., torch.Tensor] = _atom_energies
+                self.register_buffer(
+                    "energy_shifts",
+                    torch.tensor(_ANI2XT_SHIFTS, device=device, dtype=torch.float64),
+                )
+                self.aev_computer = aev_computer.to(device)
+                self._atom_energies_fn: Callable[..., torch.Tensor] = _atom_energies
 
-        def forward(
-            self,
-            species: torch.Tensor,
-            coords: torch.Tensor,
-            elem_index: list[torch.Tensor] | None = None,
-            self_energies: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            aev: torch.Tensor = self.aev_computer(species, coords)
-            batch_size, num_atoms = int(species.shape[0]), int(species.shape[1])
-            n_rows = batch_size * num_atoms
-            if elem_index is None:
-                elem_index = element_indices(species, NUM_ELEMENTS)
-            if self_energies is None:
-                self_energies = self_atomic_energies(species, self.energy_shifts, NUM_ELEMENTS)
-            atom_e = self._atom_energies_fn(
-                self.networks,
-                aev.reshape(n_rows, int(aev.shape[-1])),
-                elem_index,
-                n_rows,
-            )
-            atomic_energies = atom_e.reshape(batch_size, num_atoms).sum(dim=1)
-            return (atomic_energies + self_energies) * HARTREE_TO_EV
+            def forward(
+                self,
+                species: torch.Tensor,
+                coords: torch.Tensor,
+                elem_index: list[torch.Tensor] | None = None,
+                self_energies: torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                aev: torch.Tensor = self.aev_computer(species, coords)
+                batch_size, num_atoms = int(species.shape[0]), int(species.shape[1])
+                n_rows = batch_size * num_atoms
+                if elem_index is None:
+                    elem_index = element_indices(species, NUM_ELEMENTS)
+                if self_energies is None:
+                    self_energies = self_atomic_energies(species, self.energy_shifts, NUM_ELEMENTS)
+                atom_e = self._atom_energies_fn(
+                    self.networks,
+                    aev.reshape(n_rows, int(aev.shape[-1])),
+                    elem_index,
+                    n_rows,
+                )
+                atomic_energies = atom_e.reshape(batch_size, num_atoms).sum(dim=1)
+                return (atomic_energies + self_energies) * HARTREE_TO_EV
 
-    class ANI2xtPotential(BaseAutogradPotential):
-        """ANI-2xt backend with indexed species and selective MLP compilation."""
+        class ANI2xtPotential(BaseAutogradPotential):
+            """ANI-2xt backend with indexed species and selective MLP compilation."""
 
-        def __init__(
-            self,
-            device: torch.device,
-            *,
-            compile_model: bool = False,
-            weights_path: Path | str | None = None,
-        ) -> None:
-            self._ani_model = ANI2xt(device, weights_path=weights_path)
-            super().__init__(ANI2XT_SPEC, self._ani_model, device, compile_model=compile_model)
+            def __init__(
+                self,
+                device: torch.device,
+                *,
+                compile_model: bool = False,
+                weights_path: Path | str | None = None,
+            ) -> None:
+                self._ani_model = ANI2xt(device, weights_path=weights_path)
+                super().__init__(ANI2XT_SPEC, self._ani_model, device, compile_model=compile_model)
 
-        def _compile(self, model: nn.Module) -> nn.Module:
-            # Compile only the per-element MLPs; compiling torchani's AEVComputer corrupts energies.
-            compiled = compile_callable(self._ani_model._atom_energies_fn)
-            self._ani_model._atom_energies_fn = _quantize_index_shapes(compiled)
-            return model
+            def _compile(self, model: nn.Module) -> nn.Module:
+                # Compile only the per-element MLPs; compiling torchani's AEVComputer corrupts energies.
+                compiled = compile_callable(self._ani_model._atom_energies_fn)
+                self._ani_model._atom_energies_fn = _quantize_index_shapes(compiled)
+                return model
 
-        def encode_species(self, atomic_numbers: Sequence[int]) -> list[int]:
-            return to_ani2xt_species(atomic_numbers)
+            def encode_species(self, atomic_numbers: Sequence[int]) -> list[int]:
+                return to_ani2xt_species(atomic_numbers)
 
-        def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
-            elem_index = element_indices(batch.species, NUM_ELEMENTS)
-            self_energies = self_atomic_energies(
-                batch.species,
-                self._ani_model.energy_shifts,
-                NUM_ELEMENTS,
-            )
-            out: torch.Tensor = self._ani_model(
-                batch.species,
-                batch.coords,
-                elem_index=elem_index,
-                self_energies=self_energies,
-            )
-            return out
+            def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
+                elem_index = element_indices(batch.species, NUM_ELEMENTS)
+                self_energies = self_atomic_energies(
+                    batch.species,
+                    self._ani_model.energy_shifts,
+                    NUM_ELEMENTS,
+                )
+                out: torch.Tensor = self._ani_model(
+                    batch.species,
+                    batch.coords,
+                    elem_index=elem_index,
+                    self_energies=self_energies,
+                )
+                return out
 
-    class ANI2xPotential(BaseAutogradPotential):
-        """ANI-2x 8-model ensemble backend from TorchANI with float64 SAE accumulation."""
+        class ANI2xPotential(BaseAutogradPotential):
+            """ANI-2x 8-model ensemble backend from TorchANI with float64 SAE accumulation."""
 
-        def __init__(self, device: torch.device, *, compile_model: bool = False) -> None:
-            ANI_DEPENDENCY.require()
-            import torchani
+            def __init__(self, device: torch.device, *, compile_model: bool = False) -> None:
+                ANI_DEPENDENCY.require()
+                import torchani
 
-            model: nn.Module = torchani.models.ANI2x(periodic_table_index=True).to(device)
-            shifter = getattr(model, "energy_shifter", None)
-            if isinstance(shifter, nn.Module):
-                shifter.double()
-            super().__init__(ANI2X_SPEC, model, device, compile_model=compile_model)
+                model: nn.Module = torchani.models.ANI2x(periodic_table_index=True).to(device)
+                shifter = getattr(model, "energy_shifter", None)
+                if isinstance(shifter, nn.Module):
+                    shifter.double()
+                super().__init__(ANI2X_SPEC, model, device, compile_model=compile_model)
 
-        def _compile(self, model: nn.Module) -> nn.Module:
-            logger.warning(
-                "compile_model=True is not supported for ani2x (torch.compile of torchani's AEV "
-                "path produces inaccurate energies); running eager."
-            )
-            self._compiled = False
-            return model
+            def _compile(self, model: nn.Module) -> nn.Module:
+                logger.warning(
+                    "compile_model=True is not supported for ani2x (torch.compile of torchani's AEV "
+                    "path produces inaccurate energies); running eager."
+                )
+                self._compiled = False
+                return model
 
-        def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
-            energies: torch.Tensor = (
-                self._model((batch.species, batch.coords)).energies * HARTREE_TO_EV
-            )
-            return energies
+            def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
+                energies: torch.Tensor = (
+                    self._model((batch.species, batch.coords)).energies * HARTREE_TO_EV
+                )
+                return energies
 
-    ANI2xt.__qualname__ = "ANI2xt"
-    ANI2xtPotential.__qualname__ = "ANI2xtPotential"
-    ANI2xPotential.__qualname__ = "ANI2xPotential"
-    return ANI2xt, ANI2xtPotential, ANI2xPotential
+        ANI2xt.__qualname__ = "ANI2xt"
+        ANI2xtPotential.__qualname__ = "ANI2xtPotential"
+        ANI2xPotential.__qualname__ = "ANI2xPotential"
+        _ANI_CLASSES = (ANI2xt, ANI2xtPotential, ANI2xPotential)
+        return _ANI_CLASSES
 
 
 def _load_ani2x(
@@ -484,7 +513,7 @@ ANI2X_SPEC: Final[PotentialSpec] = PotentialSpec(
         accuracy="Excellent for covered neutral closed-shell elements",
         reference="https://github.com/aiqm/torchani",
         notes=(
-            "Requires optional dependency: pip install Auto3D[ani]",
+            "Requires optional dependency: pip install 'Auto3D[ani]'",
             "Covers neutral closed-shell molecules with H, C, N, O, F, S, Cl.",
         ),
     ),
@@ -504,7 +533,7 @@ ANI2XT_SPEC: Final[PotentialSpec] = PotentialSpec(
         accuracy="Fast single model for conformer search",
         reference="https://github.com/aiqm/torchani",
         notes=(
-            "Requires optional dependency: pip install Auto3D[ani]",
+            "Requires optional dependency: pip install 'Auto3D[ani]'",
             "Uses bundled weights (ani2xt_no_repulsion.pt); no standalone repulsion term.",
         ),
     ),

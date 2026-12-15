@@ -11,6 +11,7 @@ import os
 import platform
 import shutil
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from rich.markup import escape as escape_markup
@@ -20,8 +21,10 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.dom import NoActiveAppError
 from textual.message import Message
 from textual.widgets import Button, DataTable, Static
+from textual.worker import NoActiveWorker, get_current_worker
 
 from Auto3D.api.potentials import list_potentials
 from Auto3D.cli.commands.plugins import ENTRY_POINT_GROUPS, collect_plugin_inventory
@@ -35,6 +38,7 @@ from Auto3D.orchestration.resources import (
     GpuProbe,
     NvidiaSmiGpuProbe,
     SystemCpuMemoryProbe,
+    _translate_cuda_visible_device,
 )
 
 
@@ -82,6 +86,55 @@ def _probe_gpus(gpu_probe: GpuProbe, *, custom_probe: bool) -> list[dict[str, An
     if not custom_probe:
         exe = shutil.which("nvidia-smi")
         if exe is not None:
+            if os.environ.get("CUDA_VISIBLE_DEVICES") is not None:
+                visible_idx = 0
+                while True:
+                    smi_id = _translate_cuda_visible_device(visible_idx)
+                    if smi_id is None:
+                        break
+                    try:
+                        proc = subprocess.run(
+                            [
+                                exe,
+                                "-i",
+                                smi_id,
+                                "--query-gpu=index,name,memory.total,memory.free",
+                                "--format=csv,noheader,nounits",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=True,
+                        )
+                        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+                        if lines:
+                            parts = [p.strip() for p in lines[0].split(",")]
+                            if len(parts) >= 4:
+                                free_gb = gpu_probe.free_memory_gb(visible_idx)
+                                gpus.append(
+                                    {
+                                        "index": parts[0],
+                                        "name": parts[1],
+                                        "memory_total_mib": parts[2],
+                                        "memory_free_mib": parts[3],
+                                        "free_gb": free_gb,
+                                    }
+                                )
+                    except (OSError, subprocess.SubprocessError):
+                        free_gb = gpu_probe.free_memory_gb(visible_idx)
+                        if free_gb is not None:
+                            gpus.append(
+                                {
+                                    "index": smi_id,
+                                    "name": f"GPU {smi_id}",
+                                    "memory_total_mib": None,
+                                    "memory_free_mib": None,
+                                    "free_gb": free_gb,
+                                }
+                            )
+                    visible_idx += 1
+                return gpus
+
             try:
                 proc = subprocess.run(
                     [
@@ -157,6 +210,7 @@ class ModelsHardwarePane(Container):
         self._busy: bool = False
         self._last_ptable_potential: str = ""
         self._last_hardware_snapshot: dict[str, Any] = {}
+        self._hw_probe_cached: bool = False
 
     @property
     def selected_spec(self) -> PotentialSpec | None:
@@ -221,7 +275,7 @@ class ModelsHardwarePane(Container):
         self._load_potentials_table()
         self._render_plugins_summary()
         self._render_selected_potential()
-        self._render_hardware_card()
+        self._render_hardware_card(refresh_probe=True)
 
     def select_potential(self, name: str) -> bool:
         """Highlight potential ``name`` in the table and update Periodic Table + cache views."""
@@ -232,7 +286,7 @@ class ModelsHardwarePane(Container):
                 table = self.query_one("#models-potentials-table", DataTable)
                 table.move_cursor(row=idx)
                 self._render_selected_potential()
-                self._render_hardware_card()
+                self._render_hardware_card(refresh_probe=False)
                 return True
         return False
 
@@ -345,7 +399,7 @@ class ModelsHardwarePane(Container):
 
         self.query_one("#models-plugins-view", Static).update(table)
 
-    def _render_hardware_card(self) -> None:
+    def _probe_hardware_snapshot(self) -> dict[str, Any]:
         ram_gb, ram_source = self._cpu_probe.available_gb()
         gpus = _probe_gpus(self._gpu_probe, custom_probe=self._custom_gpu_probe)
         cpu_count = os.cpu_count()
@@ -354,15 +408,34 @@ class ModelsHardwarePane(Container):
         plat = platform.system() + " " + platform.machine()
         cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
 
-        self._last_hardware_snapshot = {
+        snapshot: dict[str, Any] = {
             "auto3d_version": auto3d_ver,
             "python_version": py_ver,
             "platform": plat,
             "cpu_count": cpu_count,
             "memory_gb": ram_gb,
             "memory_source": ram_source,
+            "cuda_visible_devices": cuda_vis,
             "gpus": gpus,
         }
+        self._last_hardware_snapshot = snapshot
+        self._hw_probe_cached = True
+        return snapshot
+
+    def _render_hardware_card(self, *, refresh_probe: bool = False) -> None:
+        snapshot = (
+            self._probe_hardware_snapshot()
+            if (refresh_probe or not self._hw_probe_cached)
+            else self._last_hardware_snapshot
+        )
+        ram_gb = snapshot["memory_gb"]
+        ram_source = str(snapshot["memory_source"])
+        gpus = snapshot["gpus"]
+        cpu_count = snapshot["cpu_count"]
+        auto3d_ver = str(snapshot["auto3d_version"])
+        py_ver = str(snapshot["python_version"])
+        plat = str(snapshot["platform"])
+        cuda_vis = snapshot.get("cuda_visible_devices")
 
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="bold", no_wrap=True)
@@ -391,7 +464,7 @@ class ModelsHardwarePane(Container):
             grid.add_row("GPUs:", "[dim]None detected (CPU mode; zero-CUDA probe)[/dim]")
 
         if cuda_vis is not None:
-            grid.add_row("CUDA_VISIBLE_DEVICES:", escape_markup(cuda_vis))
+            grid.add_row("CUDA_VISIBLE_DEVICES:", escape_markup(str(cuda_vis)))
 
         spec = self.selected_spec
         if spec is not None:
@@ -420,49 +493,91 @@ class ModelsHardwarePane(Container):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
+        if not self.is_mounted:
+            return
         self.query_one("#models-fetch-btn", Button).disabled = busy
         self.query_one("#models-test-btn", Button).disabled = busy
 
-    @work(thread=True, exclusive=True)
+    def _post_to_ui(self, fn: Callable[..., Any], *args: Any) -> bool:
+        """Safely dispatch ``fn(*args)`` onto the UI thread from a background worker."""
+        try:
+            if get_current_worker().is_cancelled:
+                return False
+        except NoActiveWorker:
+            pass
+        if not self.is_mounted:
+            return False
+        try:
+            self.app.call_from_thread(fn, *args)
+            return True
+        except (NoActiveAppError, RuntimeError):
+            return False
+
+    @work(thread=True, exclusive=True, group="models-io")
     def _fetch_weights_worker(self, potential_name: str) -> None:
         from Auto3D.api.potentials import fetch_potential
 
+        delivered = False
         try:
             cache_status = fetch_potential(potential_name)
         except Exception as exc:
-            self.app.call_from_thread(self._on_fetch_failed, potential_name, exc)
+            delivered = self._post_to_ui(self._on_fetch_failed, potential_name, exc)
             return
-        self.app.call_from_thread(self._on_fetch_done, potential_name, cache_status)
+        else:
+            delivered = self._post_to_ui(self._on_fetch_done, potential_name, cache_status)
+        finally:
+            if not delivered:
+                self._busy = False
 
     def _on_fetch_done(self, potential_name: str, status: CacheStatus) -> None:
         self._set_busy(False)
+        if not self.is_mounted:
+            return
         path_suffix = f" ({status.path})" if status.path is not None else ""
-        msg = f"Fetched {potential_name}: {status.detail}{path_suffix}"
-        self.query_one("#models-action-status", Static).update(
-            f"[green]✓ {escape_markup(msg)}[/green]"
-        )
-        self._emit_advisory("INFO", msg)
+        if status.cached is False:
+            msg = (
+                f"Weights for {potential_name} are not locally cached: {status.detail}{path_suffix}"
+            )
+            self.query_one("#models-action-status", Static).update(
+                f"[yellow]⚠ {escape_markup(msg)}[/yellow]"
+            )
+            self._emit_advisory("WARNING", msg)
+        else:
+            msg = f"Fetched {potential_name}: {status.detail}{path_suffix}"
+            self.query_one("#models-action-status", Static).update(
+                f"[green]✓ {escape_markup(msg)}[/green]"
+            )
+            self._emit_advisory("INFO", msg)
         self.refresh_all()
 
     def _on_fetch_failed(self, potential_name: str, exc: Exception) -> None:
         self._set_busy(False)
+        if not self.is_mounted:
+            return
         msg = f"Fetch failed for {potential_name}: {exc}"
         self.query_one("#models-action-status", Static).update(f"[red]✗ {escape_markup(msg)}[/red]")
         self._emit_advisory("ERROR", msg)
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True, exclusive=True, group="models-io")
     def _smoke_test_worker(self, potential_name: str) -> None:
         from Auto3D.api.potentials import test_potential
 
+        delivered = False
         try:
             report = test_potential(potential_name)
         except Exception as exc:
-            self.app.call_from_thread(self._on_smoke_failed, potential_name, exc)
+            delivered = self._post_to_ui(self._on_smoke_failed, potential_name, exc)
             return
-        self.app.call_from_thread(self._on_smoke_done, report)
+        else:
+            delivered = self._post_to_ui(self._on_smoke_done, report)
+        finally:
+            if not delivered:
+                self._busy = False
 
     def _on_smoke_done(self, report: dict[str, Any]) -> None:
         self._set_busy(False)
+        if not self.is_mounted:
+            return
         canon = str(report["canonical_name"])
         device = str(report["device"])
         dtype = str(report["dtype"])
@@ -482,6 +597,8 @@ class ModelsHardwarePane(Container):
 
     def _on_smoke_failed(self, potential_name: str, exc: Exception) -> None:
         self._set_busy(False)
+        if not self.is_mounted:
+            return
         msg = f"CH₄ smoke test failed for {potential_name}: {exc}"
         self.query_one("#models-action-status", Static).update(f"[red]✗ {escape_markup(msg)}[/red]")
         self._emit_advisory("ERROR", msg)
@@ -495,7 +612,7 @@ class ModelsHardwarePane(Container):
         if 0 <= event.cursor_row < len(self._specs):
             self._selected_index = event.cursor_row
             self._render_selected_potential()
-            self._render_hardware_card()
+            self._render_hardware_card(refresh_probe=False)
 
     @on(DataTable.RowSelected, "#models-potentials-table")
     def _on_potential_selected(self, event: DataTable.RowSelected) -> None:
@@ -504,7 +621,7 @@ class ModelsHardwarePane(Container):
         if 0 <= event.cursor_row < len(self._specs):
             self._selected_index = event.cursor_row
             self._render_selected_potential()
-            self._render_hardware_card()
+            self._render_hardware_card(refresh_probe=False)
 
     @on(Button.Pressed, "#models-fetch-btn")
     def _on_fetch_pressed(self) -> None:

@@ -59,8 +59,10 @@ def _explicit_valid_multiplicity(mol: Chem.Mol) -> int | None:
 
 
 def is_open_shell(mol: Chem.Mol) -> bool:
-    """Return True if ``mol`` has radical electrons or a valid explicit multiplicity > 1."""
+    """Return True if ``mol`` has radical electrons, odd electron count, or explicit multiplicity > 1."""
     if any(atom.GetNumRadicalElectrons() > 0 for atom in mol.GetAtoms()):
+        return True
+    if electron_count(mol) % 2 != 0:
         return True
     explicit = _explicit_valid_multiplicity(mol)
     return explicit is not None and explicit > 1

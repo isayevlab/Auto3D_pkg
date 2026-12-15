@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ from Auto3D.api._io import (
 )
 from Auto3D.domain.filtering import ConformerFilter
 from Auto3D.domain.ranking import rank_conformers as _domain_rank_conformers
+from Auto3D.domain.stereo import formula_key
 from Auto3D.foundation.config import SelectionConfig
 from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
 from Auto3D.foundation.events import StageId
@@ -25,7 +27,7 @@ from Auto3D.foundation.exceptions import (
     FileFormatError,
     InputValidationError,
 )
-from Auto3D.foundation.properties import EnergyBasis
+from Auto3D.foundation.properties import EnergyBasis, PropertyKey
 from Auto3D.io.records import detect_input_format, record_name, species_id
 from Auto3D.io.results import (
     ConformerResult,
@@ -36,6 +38,61 @@ from Auto3D.io.results import (
 from Auto3D.io.sdf import open_sdf
 
 __all__ = ["rank_conformers"]
+
+_INTERNAL_CONF_RE = re.compile(r"^(.+)_(\d+)_(\d+)$")
+
+
+def _should_strip_suffixes(
+    inputs: Input3D | ConformerResult | OptimizeResult | ThermoResult,
+    source_mols: Sequence[Chem.Mol | None],
+) -> bool:
+    """Return True only when ``source_mols`` looks like raw internal ``<id>_<iso>_<conf>`` records."""
+    if isinstance(inputs, (ConformerResult, OptimizeResult, ThermoResult)):
+        return False
+
+    seen_full_names: set[str] = set()
+    groups: dict[str, tuple[set[tuple[int, int]], set[tuple[str, int]]]] = {}
+    n_named = 0
+
+    for mol in source_mols:
+        if mol is None:
+            continue
+        raw_name = record_name(mol)
+        if not raw_name:
+            continue
+        n_named += 1
+
+        if mol.HasProp(PropertyKey.ID):
+            prop_id = str(mol.GetProp(PropertyKey.ID)).strip()
+            if prop_id and prop_id != raw_name:
+                return False
+
+        if raw_name in seen_full_names:
+            return False
+        seen_full_names.add(raw_name)
+
+        match = _INTERNAL_CONF_RE.fullmatch(raw_name)
+        if match is None:
+            return False
+        base_id, iso_s, conf_s = match.group(1), match.group(2), match.group(3)
+        pair = (int(iso_s), int(conf_s))
+        chem_sig = (formula_key(mol), int(Chem.GetFormalCharge(mol)))
+        if base_id not in groups:
+            groups[base_id] = ({pair}, {chem_sig})
+        else:
+            groups[base_id][0].add(pair)
+            groups[base_id][1].add(chem_sig)
+
+    if n_named < 2 or not groups:
+        return False
+
+    has_multi = False
+    for pairs, chem_sigs in groups.values():
+        if len(chem_sigs) > 1 or (0, 0) not in pairs:
+            return False
+        if len(pairs) >= 2:
+            has_multi = True
+    return has_multi
 
 
 def _build_ranking_selection(
@@ -155,10 +212,13 @@ def rank_conformers(
         overwrite=overwrite,
     )
 
+    strip_suffixes = _should_strip_suffixes(inputs, source_mols)
+
     input_ids: list[str] = []
     for mol in source_mols:
         if mol is not None:
-            name = species_id(record_name(mol))
+            raw_name = record_name(mol)
+            name = species_id(raw_name) if strip_suffixes else raw_name
             if name:
                 input_ids.append(name)
 
@@ -168,6 +228,7 @@ def rank_conformers(
         basis=resolved_basis,
         conformer_filter=conformer_filter,
         rmsd_tol=selection.rmsd_tol,
+        strip_suffixes=strip_suffixes,
     )
     finalize_sdf_output(out_path, ranking.selected)
 

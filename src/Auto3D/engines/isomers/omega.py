@@ -6,6 +6,7 @@ import contextlib
 import os
 import re
 import tempfile
+import threading
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -33,6 +34,7 @@ OMEGA_MODES: Final[frozenset[str]] = frozenset(
 _ALLOWED_OMEGA_OPTIONS: Final[frozenset[str]] = frozenset({"omega_mode"})
 _DEFAULT_MAX_CONFS: Final[int] = 1000
 _TRAILING_ISOMER_INDEX_RE = re.compile(r"_\d+$")
+_CHDIR_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 def _import_openeye() -> tuple[Any, Any]:
@@ -160,8 +162,11 @@ def _run_flipper(oechem: Any, oeomega: Any, input_abs: str, output_abs: str) -> 
     """Enumerate stereoisomers with OpenEye Flipper, preserving ``<title>_<iso>`` naming."""
     ifs = oechem.oemolistream()
     ofs = oechem.oemolostream()
-    ifs.open(input_abs)
-    ofs.open(output_abs)
+    if not ifs.open(input_abs):
+        raise OSError(f"OpenEye failed to open input stream {input_abs!r}.")
+    if not ofs.open(output_abs):
+        ifs.close()
+        raise OSError(f"OpenEye failed to open output stream {output_abs!r}.")
 
     flipper_opts = oeomega.OEFlipperOptions()
     flipper_opts.SetWarts(True)
@@ -227,15 +232,25 @@ class OmegaIsomerBackend:
     name: str = "omega"
 
     def preflight(self, config: IsomerConfig) -> None:
-        """Verify Omega options, OpenEye toolkit import, and ``OE_LICENSE`` availability."""
+        """Verify Omega options, OpenEye toolkit import, and license availability."""
         _resolve_omega_mode(config)
-        _import_openeye()
+        _oechem, oeomega = _import_openeye()
         if not os.environ.get("OE_LICENSE", "").strip():
             raise DependencyError(
                 "Omega isomer backend requires the OE_LICENSE environment variable.",
                 package="openeye",
                 install_hint=(
                     "Set OE_LICENSE to your OpenEye license file path, or use backend='rdkit'."
+                ),
+            )
+        is_licensed = getattr(oeomega, "OEOmegaIsLicensed", None)
+        if callable(is_licensed) and not is_licensed():
+            raise DependencyError(
+                "OpenEye Omega is not licensed (OEOmegaIsLicensed() returned False).",
+                package="openeye",
+                install_hint=(
+                    "Verify that OE_LICENSE points to a valid, unexpired OpenEye Omega license, "
+                    "or use backend='rdkit'."
                 ),
             )
 
@@ -260,7 +275,7 @@ class OmegaIsomerBackend:
         work_dir = os.path.dirname(dst_abs) or "."
         os.makedirs(work_dir, exist_ok=True)
 
-        with contextlib.chdir(work_dir):
+        with _CHDIR_LOCK, contextlib.chdir(work_dir):
             self._run_in_owned_cwd(
                 oechem=oechem,
                 oeomega=oeomega,
@@ -324,8 +339,11 @@ class OmegaIsomerBackend:
             with atomic_write_path(dst_abs, suffix=".sdf") as tmp_out:
                 ifs = oechem.oemolistream()
                 ofs = oechem.oemolostream()
-                ifs.open(omega_source)
-                ofs.open(str(tmp_out))
+                if not ifs.open(omega_source):
+                    raise OSError(f"OpenEye failed to open input stream {omega_source!r}.")
+                if not ofs.open(str(tmp_out)):
+                    ifs.close()
+                    raise OSError(f"OpenEye failed to open output stream {str(tmp_out)!r}.")
                 try:
                     for mol in ifs.GetOEMols():
                         title = str(mol.GetTitle())

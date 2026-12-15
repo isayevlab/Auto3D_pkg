@@ -16,7 +16,7 @@ from rich.table import Table
 from rich.text import Text
 
 from Auto3D.cli._runtime import exit_code_for_workflow, run_cli_command
-from Auto3D.cli.errors import EXIT_MODEL
+from Auto3D.cli.errors import EXIT_CONFIG, EXIT_DEPENDENCY, EXIT_MODEL
 from Auto3D.cli.options import (
     CompileOption,
     DeviceOption,
@@ -25,10 +25,22 @@ from Auto3D.cli.options import (
     QuietOption,
     VerboseOption,
     potential_autocomplete,
+    resolve_offline_flag,
 )
-from Auto3D.cli.output import console, emit_json, error_console, format_duration, print_success
+from Auto3D.cli.output import (
+    console,
+    emit_json,
+    error_console,
+    format_duration,
+    print_success,
+    print_warning,
+)
 from Auto3D.cli.periodic_table import format_element_summary, render_periodic_table
-from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.exceptions import (
+    ConfigurationError,
+    DependencyError,
+    InputValidationError,
+)
 
 if TYPE_CHECKING:
     from Auto3D.engines.potentials.spec import CacheStatus, PotentialSpec
@@ -336,6 +348,12 @@ def potentials_fetch_command(
                     targets.append(spec.name)
 
         if not targets:
+            if all_featured:
+                raise DependencyError(
+                    "No featured potentials have their required dependencies installed.",
+                    package="aimnet",
+                    install_hint="Install 'aimnet' (Python <3.15) or 'Auto3D[ani]'.",
+                )
             raise ConfigurationError("Specify one or more potential names or pass --all-featured.")
 
         # Single target: let domain exceptions surface directly with exact exit code.
@@ -348,23 +366,36 @@ def potentials_fetch_command(
             )
             with spinner:
                 status = fetch_potential(target)
+            is_cached = status.cached is not False
+            exit_code = 0 if is_cached else EXIT_MODEL
             if json_output:
                 emit_json(
                     {
                         "command": "potentials fetch",
-                        "success": True,
-                        "results": [{"potential": target, "success": True, **status.to_dict()}],
+                        "success": is_cached,
+                        "exit_code": exit_code,
+                        "results": [
+                            {"potential": target, "success": is_cached, **status.to_dict()}
+                        ],
                     }
                 )
                 ctx.json_emitted = True
             elif not quiet:
                 path_suffix = f" ({status.path})" if status.path is not None else ""
-                print_success(f"{target}: {status.detail}{path_suffix}")
+                if is_cached:
+                    print_success(f"{target}: {status.detail}{path_suffix}")
+                else:
+                    print_warning(
+                        f"{target}: weights are not locally cached ({status.detail}){path_suffix}"
+                    )
+            if exit_code != 0:
+                raise SystemExit(exit_code)
             return
 
         results: list[dict[str, Any]] = []
         n_ok = 0
         n_fail = 0
+        failure_excs: list[Exception] = []
         for target in targets:
             spinner = (
                 contextlib.nullcontext()
@@ -374,10 +405,22 @@ def potentials_fetch_command(
             try:
                 with spinner:
                     status = fetch_potential(target)
-                n_ok += 1
-                results.append({"potential": target, "success": True, **status.to_dict()})
+                if status.cached is False:
+                    n_fail += 1
+                    results.append(
+                        {
+                            "potential": target,
+                            "success": False,
+                            "uncached": True,
+                            **status.to_dict(),
+                        }
+                    )
+                else:
+                    n_ok += 1
+                    results.append({"potential": target, "success": True, **status.to_dict()})
             except Exception as exc:
                 n_fail += 1
+                failure_excs.append(exc)
                 results.append(
                     {
                         "potential": target,
@@ -389,7 +432,16 @@ def potentials_fetch_command(
                     }
                 )
 
-        exit_code = exit_code_for_workflow(n_ok, n_fail, total_failure_code=EXIT_MODEL)
+        total_failure_code = EXIT_MODEL
+        if n_ok == 0 and failure_excs and len(failure_excs) == n_fail:
+            if all(isinstance(exc, DependencyError) for exc in failure_excs):
+                total_failure_code = EXIT_DEPENDENCY
+            elif all(
+                isinstance(exc, (ConfigurationError, InputValidationError)) for exc in failure_excs
+            ):
+                total_failure_code = EXIT_CONFIG
+
+        exit_code = exit_code_for_workflow(n_ok, n_fail, total_failure_code=total_failure_code)
 
         if json_output:
             emit_json(
@@ -408,7 +460,12 @@ def potentials_fetch_command(
             table.add_column("Detail")
             table.add_column("Path", style="dim")
             for row in results:
-                st = "[green]ready[/green]" if row["success"] else "[red]failed[/red]"
+                if row["success"]:
+                    st = "[green]ready[/green]"
+                elif row.get("uncached"):
+                    st = "[yellow]not cached[/yellow]"
+                else:
+                    st = "[red]failed[/red]"
                 table.add_row(
                     escape_markup(str(row["potential"])),
                     st,
@@ -451,8 +508,8 @@ def potentials_test_command(
         verbose=verbose,
         quiet=quiet,
         json_output=json_output,
-        offline=offline,
     ) as ctx:
+        effective_offline = resolve_offline_flag(offline)
         from Auto3D.api.potentials import test_potential
 
         spinner = (
@@ -468,7 +525,7 @@ def potentials_test_command(
                 device=device,
                 dtype=dtype.value if dtype is not None else None,
                 compile_model=compile_model,
-                offline=offline,
+                offline=effective_offline,
             )
 
         if json_output:

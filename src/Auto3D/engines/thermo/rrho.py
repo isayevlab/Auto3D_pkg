@@ -13,7 +13,7 @@ from Auto3D.foundation.constants import (
     ANGSTROM_M,
     BOLTZMANN_K,
     DEFAULT_LOW_FREQ_CUTOFF_CM,
-    ELECTRON_CHARGE_C,
+    EV_PER_WAVENUMBER,
     EV_TO_HARTREE,
     GAS_CONSTANT_EV_PER_K,
     PLANCK_H,
@@ -30,9 +30,10 @@ if TYPE_CHECKING:
 DEFAULT_GRIMME_ALPHA: Final[float] = 4.0
 DEFAULT_GRIMME_B_AV_KG_M2: Final[float] = 1e-44
 
-# Exact CODATA 2018 conversion h * c / e (eV per cm^-1).
-_WAVENUMBER_TO_EV: Final[float] = PLANCK_H * SPEED_OF_LIGHT_CM / ELECTRON_CHARGE_C
+# Exact CODATA 2018 / 2019 SI conversion h * c / e (eV per cm^-1).
+_WAVENUMBER_TO_EV: Final[float] = EV_PER_WAVENUMBER
 _EXP_OVERFLOW_GUARD: Final[float] = 700.0
+_SMALL_X_GUARD: Final[float] = 1e-8
 _VALID_ROTORS: Final[frozenset[str]] = frozenset({"monatomic", "linear", "nonlinear"})
 
 __all__ = [
@@ -209,6 +210,14 @@ def _rotational_enthalpy_and_entropy(
     return h_rot, s_rot
 
 
+def _validate_wavenumbers(wavenumbers_cm: tuple[float, ...]) -> None:
+    for nu in wavenumbers_cm:
+        if isinstance(nu, bool) or not isinstance(nu, (int, float)) or not math.isfinite(nu):
+            raise NumericalError(
+                f"Vibrational wavenumbers must be finite real numbers, got {nu!r}."
+            )
+
+
 def _harmonic_zpe_and_thermal_enthalpy(
     wavenumbers_cm: tuple[float, ...],
     temperature_k: float,
@@ -223,7 +232,11 @@ def _harmonic_zpe_and_thermal_enthalpy(
         energy_ev = nu * _WAVENUMBER_TO_EV
         zpe_ev += 0.5 * energy_ev
         x = energy_ev / k_t
-        if x <= _EXP_OVERFLOW_GUARD:
+        if x > _EXP_OVERFLOW_GUARD:
+            continue
+        if x < _SMALL_X_GUARD or math.expm1(x) == 0.0:
+            d_h_vib_ev += k_t * (1.0 - 0.5 * x)
+        else:
             d_h_vib_ev += energy_ev / math.expm1(x)
     return zpe_ev, d_h_vib_ev
 
@@ -232,9 +245,13 @@ def _harmonic_mode_entropy(nu_cm: float, temperature_k: float) -> float:
     """Return harmonic vibrational entropy ``S_V(nu, T)`` in eV/K."""
     if nu_cm <= 0.0:
         return 0.0
-    x = (nu_cm * _WAVENUMBER_TO_EV) / (GAS_CONSTANT_EV_PER_K * temperature_k)
+    k_t = GAS_CONSTANT_EV_PER_K * temperature_k
+    x = (nu_cm * _WAVENUMBER_TO_EV) / k_t
     if x > _EXP_OVERFLOW_GUARD:
         return 0.0
+    if x < _SMALL_X_GUARD or math.expm1(x) == 0.0:
+        log_x = math.log(nu_cm) + math.log(_WAVENUMBER_TO_EV / k_t)
+        return GAS_CONSTANT_EV_PER_K * max(0.0, 1.0 - log_x)
     return GAS_CONSTANT_EV_PER_K * (x / math.expm1(x) - math.log(-math.expm1(-x)))
 
 
@@ -255,7 +272,7 @@ def _grimme_mode_entropy(
         one_minus_weight = 1.0
         mu_prime = b_av_kg_m2
     else:
-        log_ratio_pow = alpha * math.log(cutoff_cm / nu_cm)
+        log_ratio_pow = alpha * (math.log(cutoff_cm) - math.log(nu_cm))
         if log_ratio_pow > _EXP_OVERFLOW_GUARD:
             weight = 0.0
             one_minus_weight = 1.0
@@ -296,6 +313,7 @@ def _assemble_terms(
     e_ev, temp, pres = _validate_eval_inputs(
         electronic_energy_ev, temperature_k, pressure_pa, rotor_geometry
     )
+    _validate_wavenumbers(spectrum.real_wavenumbers_cm)
     h_trans, s_trans = _translational_enthalpy_and_entropy(geometry.total_mass_amu, temp, pres)
     h_rot, s_rot = _rotational_enthalpy_and_entropy(geometry, rotor_geometry, temp)
     s_elec = GAS_CONSTANT_EV_PER_K * math.log(geometry.multiplicity)
@@ -336,6 +354,7 @@ class RRHOModel:
         pressure_pa: float = STANDARD_PRESSURE_PA,
     ) -> ThermoTerms:
         temp = _validate_finite_float(temperature_k, "temperature_k", positive=True)
+        _validate_wavenumbers(spectrum.real_wavenumbers_cm)
         s_vib = sum(_harmonic_mode_entropy(nu, temp) for nu in spectrum.real_wavenumbers_cm)
         return _assemble_terms(
             geometry=geometry,
@@ -374,6 +393,7 @@ class TruhlarQRRHOModel:
         pressure_pa: float = STANDARD_PRESSURE_PA,
     ) -> ThermoTerms:
         temp = _validate_finite_float(temperature_k, "temperature_k", positive=True)
+        _validate_wavenumbers(spectrum.real_wavenumbers_cm)
         cutoff = float(self.cutoff_cm)
         s_vib = 0.0
         n_raised = 0
@@ -425,6 +445,7 @@ class GrimmeQRRHOModel:
         pressure_pa: float = STANDARD_PRESSURE_PA,
     ) -> ThermoTerms:
         temp = _validate_finite_float(temperature_k, "temperature_k", positive=True)
+        _validate_wavenumbers(spectrum.real_wavenumbers_cm)
         cutoff = float(self.cutoff_cm)
         s_vib = sum(
             _grimme_mode_entropy(

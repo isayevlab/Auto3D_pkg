@@ -31,6 +31,7 @@ from Auto3D.cli.options import (
     optimizer_autocomplete,
     parse_patience_option,
     read_stdin_input,
+    resolve_offline_flag,
     stamp_multiplicity_mols,
     thermo_model_autocomplete,
     validate_multiplicity,
@@ -90,6 +91,11 @@ def _prepare_3d_cli_input(
     if not input_file.is_file():
         raise InputValidationError(f"Input path is not a file: {input_file}")
 
+    if effective_output is not None:
+        from Auto3D.foundation.fs import check_output_not_input
+
+        check_output_not_input(input_file, effective_output)
+
     if multiplicity is None and not stdout_sdf:
         return input_file, input_file.name, effective_output
 
@@ -103,6 +109,8 @@ def _prepare_3d_cli_input(
         )
     with open_sdf(input_file, remove_hs=False) as supplier:
         raw_mols = list(supplier)
+    if not raw_mols:
+        raise InputValidationError(f"No usable record in {input_file}: file contains no molecules.")
     if multiplicity is not None:
         from rdkit import Chem
 
@@ -153,8 +161,8 @@ def energy_command(
         verbose=verbose,
         quiet=quiet,
         json_output=json_output,
-        offline=offline,
     ) as ctx:
+        effective_offline = resolve_offline_flag(offline)
         stdout_sdf = is_stdio_path(output)
         if stdout_sdf and json_output:
             raise ConfigurationError("Cannot combine '--output -' (stdout SDF) with '--json'.")
@@ -189,7 +197,7 @@ def energy_command(
                 batch_atoms=batch_atoms,
                 compile_model=compile_model,
                 allow_tf32=allow_tf32,
-                offline=offline,
+                offline=effective_offline,
                 output=effective_output,
                 overwrite=force,
                 on_event=on_event,
@@ -276,8 +284,8 @@ def optimize_command(
         verbose=verbose,
         quiet=quiet,
         json_output=json_output,
-        offline=offline,
     ) as ctx:
+        effective_offline = resolve_offline_flag(offline)
         stdout_sdf = is_stdio_path(output)
         if stdout_sdf and json_output:
             raise ConfigurationError("Cannot combine '--output -' (stdout SDF) with '--json'.")
@@ -306,7 +314,7 @@ def optimize_command(
             "batch_atoms": batch_atoms,
             "compile_model": compile_model,
             "allow_tf32": allow_tf32,
-            "offline": offline,
+            "offline": effective_offline,
             "output": effective_output,
             "overwrite": force,
         }
@@ -454,8 +462,8 @@ def thermo_command(
         verbose=verbose,
         quiet=quiet,
         json_output=json_output,
-        offline=offline,
     ) as ctx:
+        effective_offline = resolve_offline_flag(offline)
         stdout_sdf = is_stdio_path(output)
         if stdout_sdf and json_output:
             raise ConfigurationError("Cannot combine '--output -' (stdout SDF) with '--json'.")
@@ -510,7 +518,7 @@ def thermo_command(
                 relative_gibbs=relative_gibbs,
                 relaxer=resolved_relaxer,
                 allow_tf32=allow_tf32,
-                offline=offline,
+                offline=effective_offline,
                 output=effective_output,
                 overwrite=force,
                 on_event=on_event,

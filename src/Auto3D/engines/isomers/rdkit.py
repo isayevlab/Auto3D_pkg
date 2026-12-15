@@ -19,12 +19,11 @@ from Auto3D.domain.stereo import (
 )
 from Auto3D.foundation.config import IsomerConfig
 from Auto3D.foundation.constants import DEFAULT_RMSD_TOL
-from Auto3D.foundation.events import EventSink
+from Auto3D.foundation.events import EventSink, ItemProgressEvent, RunEvent, StageId
 from Auto3D.foundation.exceptions import ConfigurationError
 from Auto3D.foundation.logging import get_logger
 from Auto3D.io.records import MolRecord, detect_input_format, has_dummy_atoms, record_name
 from Auto3D.io.sdf import classify_sdf, write_sdf_atomic
-from Auto3D.io.smi import iter_smi_records
 
 logger = get_logger(__name__)
 
@@ -72,34 +71,85 @@ def _extract_conformer(mol: Chem.Mol, conf_id: int, conf_name: str) -> Chem.Mol:
     return single
 
 
-def _read_input_records(path: Path) -> list[MolRecord]:
-    """Read a ``.smi`` or ``.sdf`` input file into :class:`MolRecord` entries."""
-    fmt = detect_input_format(path)
-    if fmt == "smi":
-        records: list[MolRecord] = []
-        for idx, rec in enumerate(iter_smi_records(path, on_malformed="skip")):
-            mol = Chem.MolFromSmiles(rec.smiles)
-            if mol is None:
-                logger.warning(
-                    "Skipping molecule %r (line %d): failed to parse %r.",
-                    rec.name,
-                    rec.line_no,
-                    rec.smiles,
-                )
-                continue
-            mol.SetProp("_Name", rec.name)
-            records.append(MolRecord(mol=mol, name=rec.name, index=idx))
-        return records
+def _emit_isomer_event(on_event: EventSink | None, event: RunEvent) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(event)
+    except Exception:
+        logger.debug("RDKit isomer event sink raised; ignoring.", exc_info=True)
 
-    classified = classify_sdf(path, keep=("implicit_hydrogens", "no_conformer"))
-    for skipped in classified.skipped:
-        logger.warning(
-            "Skipping SDF record %d (%r): %s.",
-            skipped.index,
-            skipped.name,
-            skipped.reason,
-        )
-    return classified.kept
+
+def _read_input_records(
+    path: Path,
+    *,
+    on_event: EventSink | None = None,
+) -> tuple[list[MolRecord], int]:
+    """Read a ``.smi`` or ``.sdf`` input file into :class:`MolRecord` entries and skipped count."""
+    fmt = detect_input_format(path)
+    skipped_items: list[tuple[str, str]] = []
+    records: list[MolRecord] = []
+
+    if fmt == "smi":
+        idx = 0
+        with path.open(encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split()
+                if len(parts) < 2:
+                    logger.warning(
+                        "Skipping malformed SMILES line %d (expected 'SMILES ID'): %r",
+                        line_no,
+                        stripped,
+                    )
+                    skipped_items.append((f"line_{line_no}", "malformed SMILES line"))
+                    continue
+                smiles, rec_name = parts[0], parts[1]
+                mol = Chem.MolFromSmiles(smiles)
+                if mol is None:
+                    logger.warning(
+                        "Skipping molecule %r (line %d): failed to parse %r.",
+                        rec_name,
+                        line_no,
+                        smiles,
+                    )
+                    skipped_items.append((rec_name, "failed to parse SMILES"))
+                    continue
+                mol.SetProp("_Name", rec_name)
+                records.append(MolRecord(mol=mol, name=rec_name, index=idx))
+                idx += 1
+    else:
+        classified = classify_sdf(path, keep=("implicit_hydrogens", "no_conformer"))
+        for skipped in classified.skipped:
+            logger.warning(
+                "Skipping SDF record %d (%r): %s.",
+                skipped.index,
+                skipped.name,
+                skipped.reason,
+            )
+            skipped_items.append((skipped.name or f"record_{skipped.index}", skipped.reason))
+        records = classified.kept
+
+    n_skipped = len(skipped_items)
+    if on_event is not None and n_skipped > 0:
+        total_read = len(records) + n_skipped
+        for done_skipped, (item_id, reason) in enumerate(skipped_items, start=1):
+            _emit_isomer_event(
+                on_event,
+                ItemProgressEvent(
+                    stage=StageId.ISOMERS,
+                    completed=done_skipped,
+                    total=total_read,
+                    succeeded=0,
+                    failed=0,
+                    skipped=done_skipped,
+                    current_id=item_id,
+                    detail=reason,
+                ),
+            )
+    return records, n_skipped
 
 
 class RDKitIsomerBackend:
@@ -208,12 +258,36 @@ class RDKitIsomerBackend:
         src = Path(input_path)
         dst = Path(output_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        records = _read_input_records(src)
+        records, n_read_skipped = _read_input_records(src, on_event=on_event)
+        forwarded_event: EventSink | None = on_event
+        if on_event is not None and n_read_skipped > 0:
+
+            def _offset_event(ev: RunEvent) -> None:
+                if isinstance(ev, ItemProgressEvent) and ev.stage is StageId.ISOMERS:
+                    on_event(
+                        ItemProgressEvent(
+                            stage=ev.stage,
+                            completed=ev.completed + n_read_skipped,
+                            total=ev.total + n_read_skipped,
+                            succeeded=ev.succeeded,
+                            failed=ev.failed,
+                            skipped=ev.skipped + n_read_skipped,
+                            n_transition_states=ev.n_transition_states,
+                            current_id=ev.current_id,
+                            detail=ev.detail,
+                        )
+                    )
+                else:
+                    on_event(ev)
+
+            forwarded_event = _offset_event
         return write_sdf_atomic(
             dst,
             (
                 rec.mol
-                for rec in self.generate(records, config, rmsd_tol=rmsd_tol, on_event=on_event)
+                for rec in self.generate(
+                    records, config, rmsd_tol=rmsd_tol, on_event=forwarded_event
+                )
             ),
         )
 

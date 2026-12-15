@@ -3,6 +3,10 @@ recursive-include src/Auto3D/engines/potentials/backends *.pt
 recursive-include src/Auto3D/cli/tui *.tcss
 include src/Auto3D/py.typed
 
+# Exclude tests from PyPI sdists (prevents shipping partial test_*.py without
+# helpers.py, conftest.py, or tests/files/).
+prune tests
+
 # Exclude Python bytecode and cache directories from source and wheel builds.
 global-exclude *.py[cod]
 global-exclude __pycache__/*

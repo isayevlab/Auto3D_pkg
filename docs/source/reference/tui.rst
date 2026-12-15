@@ -145,17 +145,22 @@ elements, accompanied by a compact element count and IUPAC symbol list.
 Interactive Textual TUI Workbench (``Auto3D[tui]``)
 ---------------------------------------------------
 
-Install the optional Textual extra to unlock the full-screen terminal
-workbench:
+Install the optional Textual extra (``textual>=8.0.0``) to unlock the
+full-screen terminal workbench:
 
 .. code-block:: console
 
    pip install "Auto3D[tui]>=4.0"
 
-   # Launch directly or open an SDF/SMILES file
+   # Launch directly or route a file / job directory to the matching tab
    auto3d tui
    auto3d tui conformers.sdf
    auto3d inspect conformers.sdf -i
+
+When ``PATH`` is provided, ``auto3d tui`` routes ``.sdf`` files to
+**Inspector**, ``.smi``/``.smiles`` and ``.yaml``/``.yml``/``.json``/``.toml``
+files to **Run Builder**, ``.log``/``.txt`` files to **Logs**, and job
+directories to **Logs** (when ``Auto3D.log`` is present) or **Inspector**.
 
 The Textual workbench is organized into four tabs:
 

@@ -59,6 +59,7 @@ from Auto3D.engines.thermo.vibrations import (
     CLASSICAL_ROTOR_FLOOR_AMU_A2_K,
     Projection,
     VibrationSpectrum,
+    _external_mode_basis,
     analyze_spectrum,
     project_hessian,
 )
@@ -72,7 +73,7 @@ from Auto3D.foundation.constants import (
     STANDARD_TEMPERATURE_K,
 )
 from Auto3D.foundation.events import ItemProgressEvent, RunEvent, StageId
-from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.exceptions import ConfigurationError, NumericalError
 from Auto3D.foundation.properties import PropertyKey
 from Auto3D.foundation.registry import Registry
 from Auto3D.io.results import ThermoRecordProtocol
@@ -212,6 +213,18 @@ class TestVibrations:
         assert proj_h2o.projection_warning is False
         assert proj_h2o.max_discarded_cm < 1e-3
 
+        # Non-invariant Hessian H = 10*I_9 triggers projection_warning=True on nonlinear H2O,
+        # and _external_mode_basis keeps the 3 translations and 3 rotations cleanly orthonormal.
+        basis, rot_sv = _external_mode_basis(h2o_xyz, h2o_m)
+        assert basis.shape == (9, 6)
+        np.testing.assert_allclose(basis.T @ basis, np.eye(6), atol=1e-12)
+        assert np.all(rot_sv > 0.0)
+        proj_noninv = project_hessian(
+            10.0 * np.eye(9, dtype=np.float64), h2o_xyz, h2o_m, name="noninv"
+        )
+        assert proj_noninv.projection_warning is True
+        assert proj_noninv.max_discarded_cm > 100.0
+
     def test_bent_reclassification_and_quasilinear_rotor_floor_g_continuity(self) -> None:
         masses = np.array([12.0, 15.99491461957, 15.99491461957], dtype=np.float64)
         temp = STANDARD_TEMPERATURE_K
@@ -304,6 +317,59 @@ class TestVibrations:
         assert sp_ho.n_removed == 2
         assert sp_ho.is_transition_state is True
         assert sp_ho.is_higher_order_saddle is True
+
+    def test_rrho_subnormal_wavenumber_and_nan_rejection(self) -> None:
+        h2o_xyz = np.array(
+            [[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+            dtype=np.float64,
+        )
+        h2o_m = np.array([15.99491461957, 1.00782503223, 1.00782503223], dtype=np.float64)
+        geom = MolecularGeometry(h2o_xyz, (8, 1, 1), h2o_m, 0, 1, 2, MOST_ABUNDANT_MASSES)
+
+        # Subnormal positive wavenumber nu = 1e-320 must not raise ZeroDivisionError.
+        spec_subnormal = VibrationSpectrum(
+            raw_wavenumbers_cm=(1e-320, 1594.7, 3657.1),
+            real_wavenumbers_cm=(1e-320, 1594.7, 3657.1),
+            n_imaginary=0,
+            n_inverted=0,
+            n_removed=0,
+            max_imag_cm=0.0,
+            is_transition_state=False,
+            is_higher_order_saddle=False,
+        )
+        for model in (RRHOModel(), TruhlarQRRHOModel(), GrimmeQRRHOModel()):
+            terms = model.evaluate(
+                geometry=geom,
+                spectrum=spec_subnormal,
+                rotor_geometry="nonlinear",
+                electronic_energy_ev=-100.0,
+                temperature_k=298.15,
+            )
+            assert math.isfinite(terms.gibbs_ev)
+            assert math.isfinite(terms.enthalpy_ev)
+            assert math.isfinite(terms.entropy_ev_per_k)
+            assert math.isfinite(terms.zpe_ev)
+
+        # NaN wavenumber rejected with NumericalError.
+        spec_nan = VibrationSpectrum(
+            raw_wavenumbers_cm=(float("nan"), 1594.7, 3657.1),
+            real_wavenumbers_cm=(float("nan"), 1594.7, 3657.1),
+            n_imaginary=0,
+            n_inverted=0,
+            n_removed=0,
+            max_imag_cm=0.0,
+            is_transition_state=False,
+            is_higher_order_saddle=False,
+        )
+        for model in (RRHOModel(), TruhlarQRRHOModel(), GrimmeQRRHOModel()):
+            with pytest.raises(NumericalError, match="finite real numbers"):
+                model.evaluate(
+                    geometry=geom,
+                    spectrum=spec_nan,
+                    rotor_geometry="nonlinear",
+                    electronic_energy_ev=-100.0,
+                    temperature_k=298.15,
+                )
 
 
 # ===========================================================================
@@ -724,6 +790,17 @@ class TestRelaxerAndRunner:
         assert noop_res.fmax > 0.0
         np.testing.assert_array_equal(noop_res.coords, start)
 
+        # NativeBFGSRelaxer converges a soft harmonic mode (k=0.01 eV/A^2, fmax=5e-4) in <= 10 steps.
+        soft_eq = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+        soft_start = soft_eq + np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+        pot_soft = DummyPotential(spring_k=0.01, target_coords=soft_eq, dtype=torch.float64)
+        soft_res = NativeBFGSRelaxer().relax(
+            soft_start, (6, 6), 0, 1, pot_soft, force_tol=5e-4, max_steps=100
+        )
+        assert soft_res.converged is True
+        assert soft_res.steps <= 10
+        assert soft_res.fmax <= 5e-4
+
         # ThermoConfig(max_steps=0) selects NoOpRelaxer automatically, preserves coordinates,
         # satisfies ThermoRecordProtocol, and round-trips symmetry_number through SDF.
         h2_xyz = np.array([[0.0, 0.0, 0.0], [0.76, 0.0, 0.0]], dtype=np.float64)
@@ -927,6 +1004,83 @@ class TestRelaxerAndRunner:
         assert item_evs[-1].failed == 2
         assert item_evs[-1].skipped == 1
 
+    def test_runner_none_temp_callable_stale_key_cleanup_opt_failed_and_stereo_flag(self) -> None:
+        cfg = ThermoConfig(temperature_k=298.15, max_steps=0)
+        h2_eq = np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]], dtype=np.float64)
+        pot = DummyPotential(
+            spring_k=40.0,
+            target_coords=h2_eq,
+            provide_analytic_hessian=True,
+            dtype=torch.float64,
+        )
+
+        # 1. Temperature callable returning None is isolated as ConfigurationError failure.
+        h2_none = make_mol_with_coords(
+            "[H][H]", h2_eq, name="h2_none", add_hs=False, props={PropertyKey.SYMMETRY_NUMBER: "2"}
+        )
+
+        def _return_none(_m: Chem.Mol) -> Any:
+            return None
+
+        none_res = compute_thermo_mols([h2_none], pot, cfg, temperature=_return_none)
+        assert none_res[0].failed_reason == "ConfigurationError"
+        assert none_res[0].mol.GetProp(PropertyKey.THERMO_FAILED) == "ConfigurationError"
+
+        # 2. Failure clears ALL stale thermo keys (G, H, S, ZPE, TS, n_imag, temp, model, etc.).
+        stale_keys = (
+            PropertyKey.G_HARTREE,
+            PropertyKey.H_HARTREE,
+            PropertyKey.S_HARTREE_PER_K,
+            PropertyKey.ZPE_HARTREE,
+            PropertyKey.IS_TRANSITION_STATE,
+            PropertyKey.N_IMAGINARY_MODES,
+            PropertyKey.N_INVERTED_IMAGINARY_MODES,
+            PropertyKey.MAX_IMAGINARY_CM,
+            PropertyKey.N_RAISED_MODES,
+            PropertyKey.TEMPERATURE_K,
+            PropertyKey.PRESSURE_PA,
+            PropertyKey.THERMO_MODEL,
+            PropertyKey.THERMO_CONVENTION,
+            PropertyKey.THERMO_STANDARD_STATE,
+            PropertyKey.THERMO_LINEARITY,
+            PropertyKey.THERMO_VIB_MODES,
+            PropertyKey.G_REL_KCAL_MOL,
+            PropertyKey.E_REL_KCAL_MOL,
+        )
+        stale_mol = make_mol_with_coords(
+            "[H][H]",
+            h2_eq,
+            name="stale",
+            add_hs=False,
+            props=dict.fromkeys(stale_keys, "1") | {PropertyKey.SYMMETRY_NUMBER: "2"},
+        )
+        fail_res = compute_mol_thermo(
+            stale_mol,
+            pot,
+            ThermoConfig(temperature_k=298.15),
+            relaxer=_FixedOutcomeRelaxer(h2_eq, converged=False, fmax=0.5),
+        )
+        assert fail_res.failed_reason == "not_converged"
+        for k in stale_keys:
+            assert not fail_res.mol.HasProp(k), f"Stale key {k} was not cleared on failure"
+
+        # 3. Convergence clears stale opt_failed and preserves pre-existing stereo_changed=True.
+        flagged_mol = make_mol_with_coords(
+            "[H][H]",
+            h2_eq,
+            name="flagged",
+            add_hs=False,
+            props={
+                PropertyKey.SYMMETRY_NUMBER: "2",
+                PropertyKey.OPT_FAILED: "non_finite_energy",
+                PropertyKey.STEREO_CHANGED: "True",
+            },
+        )
+        ok_res = compute_mol_thermo(flagged_mol, pot, cfg)
+        assert ok_res.failed_reason is None
+        assert not ok_res.mol.HasProp(PropertyKey.OPT_FAILED)
+        assert ok_res.mol.GetProp(PropertyKey.STEREO_CHANGED) == "True"
+
 
 # ===========================================================================
 # 5. ASE interoperability bridge: Auto3DCalculator cache invalidation & ASEBFGSRelaxer
@@ -950,22 +1104,31 @@ class TestASEBridge:
         atoms.calc = calc
 
         e_q0_m1 = float(atoms.get_potential_energy())
-        calls_1 = pot.energy_and_forces_calls
-        # Repeated call on identical state hits ASE cache (0 new potential calls).
+        assert pot.energy_calls == 1
+        assert pot.energy_and_forces_calls == 0
+        # Repeated energy-only call on identical state hits ASE cache (0 new potential calls).
         assert float(atoms.get_potential_energy()) == pytest.approx(e_q0_m1)
-        assert pot.energy_and_forces_calls == calls_1
+        assert pot.energy_calls == 1
+        assert pot.energy_and_forces_calls == 0
 
-        # Changing charge invalidates cache and triggers recomputation (+2.0 eV).
+        # Changing charge invalidates cache and triggers energy-only recomputation (+2.0 eV).
         calc.set_charge(1)
         e_q1_m1 = float(atoms.get_potential_energy())
-        assert pot.energy_and_forces_calls == calls_1 + 1
+        assert pot.energy_calls == 2
+        assert pot.energy_and_forces_calls == 0
         assert e_q1_m1 == pytest.approx(e_q0_m1 + 2.0)
 
-        # Changing spin multiplicity invalidates cache and triggers recomputation (+2 * 1.25 eV).
+        # Changing spin multiplicity invalidates cache and triggers energy-only recomputation (+2 * 1.25 eV).
         calc.multiplicity = 3
         e_q1_m3 = float(atoms.get_potential_energy())
-        assert pot.energy_and_forces_calls == calls_1 + 2
+        assert pot.energy_calls == 3
+        assert pot.energy_and_forces_calls == 0
         assert e_q1_m3 == pytest.approx(e_q1_m1 + 2.5)
+
+        # Requesting forces delegates to energy_and_forces() (incrementing energy_and_forces_calls).
+        forces = np.asarray(atoms.get_forces(), dtype=np.float64)
+        assert forces.shape == (len(atoms), 3)
+        assert pot.energy_and_forces_calls == 1
 
         with pytest.raises(ValueError):
             calc.set_charge(True)
@@ -985,6 +1148,56 @@ class TestASEBridge:
         assert res_ase.converged is True and res_nat.converged is True
         np.testing.assert_allclose(res_ase.coords, eq, atol=1e-6)
         np.testing.assert_allclose(res_ase.coords, res_nat.coords, atol=1e-5)
+
+    def test_ase_relaxer_single_atom_max_steps_zero_unconverged_and_non_finite(self) -> None:
+        # 1. Single-atom (n_atoms == 1) uses energy() only, converges at step 0 with zero fmax.
+        pot_ar = DummyPotential(spring_k=5.0, base_energy_ev=-3.5, dtype=torch.float64)
+        ar_xyz = np.array([[0.2, -0.1, 0.3]], dtype=np.float64)
+        res_ar = ASEBFGSRelaxer().relax(ar_xyz, (18,), 0, 1, pot_ar, force_tol=1e-6, max_steps=50)
+        assert res_ar.converged is True
+        assert res_ar.steps == 0
+        assert res_ar.fmax == 0.0
+        assert pot_ar.energy_calls == 1
+        assert pot_ar.energy_and_forces_calls == 0
+        np.testing.assert_allclose(res_ar.coords, ar_xyz)
+
+        # 2. max_steps == 0 performs single-point evaluation without moving coordinates.
+        eq = np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]], dtype=np.float64)
+        start = eq + np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]], dtype=np.float64)
+        pot_h2 = DummyPotential(spring_k=10.0, target_coords=eq, dtype=torch.float64)
+        res_zero = ASEBFGSRelaxer().relax(start, (1, 1), 0, 1, pot_h2, force_tol=1e-6, max_steps=0)
+        assert res_zero.converged is True
+        assert res_zero.steps == 0
+        assert res_zero.fmax > 0.0
+        np.testing.assert_allclose(res_zero.coords, start)
+
+        # 3. Unconverged run (max_steps=1, tight force_tol) returns converged=False.
+        res_unconv = ASEBFGSRelaxer().relax(
+            start, (1, 1), 0, 1, pot_h2, force_tol=1e-12, max_steps=1
+        )
+        assert res_unconv.converged is False
+        assert res_unconv.steps == 1
+
+        # 4. NaN or Inf energy/forces raise NumericalError cleanly.
+        pot_nan = DummyPotential(
+            energy_and_forces_hook=lambda b: (
+                torch.full((b.batch_size,), float("nan"), dtype=torch.float64),
+                torch.zeros_like(b.coords),
+            ),
+            dtype=torch.float64,
+        )
+        with pytest.raises(NumericalError, match="Non-finite"):
+            ASEBFGSRelaxer().relax(start, (1, 1), 0, 1, pot_nan, force_tol=1e-4, max_steps=5)
+
+        pot_inf = DummyPotential(
+            energy_and_forces_hook=lambda b: (
+                torch.full((b.batch_size,), -1.0, dtype=torch.float64),
+                torch.full_like(b.coords, float("inf")),
+            ),
+            dtype=torch.float64,
+        )
+        with pytest.raises(NumericalError, match="Non-finite"):
+            ASEBFGSRelaxer().relax(start, (1, 1), 0, 1, pot_inf, force_tol=1e-4, max_steps=5)
 
 
 # ===========================================================================

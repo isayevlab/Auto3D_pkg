@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import os
+import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
@@ -154,6 +156,78 @@ def parse_parallel_embedding(value: str | None) -> bool | Literal["auto"] | None
     )
 
 
+_OFFLINE_TRUTHY_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+
+
+def resolve_offline_flag(
+    offline: bool | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Resolve effective offline mode from CLI ``--offline`` and ``AUTO3D_OFFLINE`` env var."""
+    if offline:
+        return True
+    environ = os.environ if env is None else env
+    return environ.get("AUTO3D_OFFLINE", "").strip().lower() in _OFFLINE_TRUTHY_VALUES
+
+
+def _build_set_value_loader() -> type[Any]:
+    import yaml
+
+    class _SetValueLoader(yaml.SafeLoader):
+        """YAML SafeLoader without YAML 1.1 timestamp or yes/no/on/off bool coercions."""
+
+    _SetValueLoader.yaml_implicit_resolvers = {
+        key: [
+            (tag, regexp)
+            for tag, regexp in resolvers
+            if tag not in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp")
+        ]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    _SetValueLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool",
+        re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+        list("tTfF"),
+    )
+    return _SetValueLoader
+
+
+def _deep_merge_override_dicts(
+    target: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    path: str,
+) -> None:
+    """Recursively merge ``incoming`` into ``target``, rejecting scalar/mapping conflicts."""
+    for key, val in incoming.items():
+        if not isinstance(key, str):
+            raise ConfigurationError(
+                f"Invalid --set mapping key {key!r} under {path!r}: keys must be strings."
+            )
+        child_path = f"{path}.{key}"
+        if key in target:
+            existing = target[key]
+            if isinstance(existing, dict) and isinstance(val, dict):
+                _deep_merge_override_dicts(existing, val, path=child_path)
+            elif isinstance(existing, dict) and not isinstance(val, dict):
+                raise ConfigurationError(
+                    f"Conflicting --set overrides at {child_path!r}: nested mapping cannot become scalar."
+                )
+            elif not isinstance(existing, dict) and isinstance(val, dict):
+                raise ConfigurationError(
+                    f"Conflicting --set overrides at {child_path!r}: scalar cannot hold nested keys."
+                )
+            else:
+                target[key] = val
+        elif isinstance(val, dict):
+            child: dict[str, Any] = {}
+            _deep_merge_override_dicts(child, val, path=child_path)
+            target[key] = child
+        else:
+            target[key] = val
+
+
 def parse_set_overrides(items: Sequence[str] | None) -> dict[str, Any]:
     """Parse repeatable ``--set key.subkey=val`` overrides into nested config dicts."""
     if not items:
@@ -161,6 +235,7 @@ def parse_set_overrides(items: Sequence[str] | None) -> dict[str, Any]:
 
     import yaml
 
+    loader_cls = _build_set_value_loader()
     root: dict[str, Any] = {}
     for raw in items:
         if "=" not in raw:
@@ -174,7 +249,7 @@ def parse_set_overrides(items: Sequence[str] | None) -> dict[str, Any]:
                 f"Invalid --set key {key_path!r}; dotted key segments must be non-empty."
             )
         try:
-            parsed_val = yaml.safe_load(raw_val)
+            parsed_val = yaml.load(raw_val, Loader=loader_cls)
         except yaml.YAMLError as exc:
             raise ConfigurationError(
                 f"Failed to parse --set value for {key_path!r} ({raw_val!r}): {exc}"
@@ -195,11 +270,25 @@ def parse_set_overrides(items: Sequence[str] | None) -> dict[str, Any]:
                 )
 
         leaf = parts[-1]
-        if leaf in cursor and isinstance(cursor[leaf], dict) and not isinstance(parsed_val, dict):
-            raise ConfigurationError(
-                f"Conflicting --set overrides at {key_path!r}: nested mapping cannot become scalar."
-            )
-        cursor[leaf] = parsed_val
+        if leaf in cursor:
+            existing = cursor[leaf]
+            if isinstance(existing, dict) and isinstance(parsed_val, dict):
+                _deep_merge_override_dicts(existing, parsed_val, path=key_path)
+                continue
+            if isinstance(existing, dict) and not isinstance(parsed_val, dict):
+                raise ConfigurationError(
+                    f"Conflicting --set overrides at {key_path!r}: nested mapping cannot become scalar."
+                )
+            if not isinstance(existing, dict) and isinstance(parsed_val, dict):
+                raise ConfigurationError(
+                    f"Conflicting --set overrides at {key_path!r}: scalar cannot hold nested keys."
+                )
+        if isinstance(parsed_val, dict):
+            nested: dict[str, Any] = {}
+            _deep_merge_override_dicts(nested, parsed_val, path=key_path)
+            cursor[leaf] = nested
+        else:
+            cursor[leaf] = parsed_val
 
     return root
 
@@ -425,7 +514,7 @@ OfflineOption = Annotated[
     bool,
     typer.Option(
         "--offline",
-        help="Disable network downloads; require verified local weight cache.",
+        help="Disable network downloads; require verified local weight cache (also via AUTO3D_OFFLINE=1).",
         rich_help_panel="Potential & Compute",
     ),
 ]
@@ -496,6 +585,7 @@ __all__ = [
     "parse_set_overrides",
     "potential_autocomplete",
     "read_stdin_input",
+    "resolve_offline_flag",
     "stamp_multiplicity_mols",
     "tautomer_backend_autocomplete",
     "thermo_model_autocomplete",

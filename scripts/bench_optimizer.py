@@ -25,10 +25,15 @@ so steps/sec is a relative regression signal across runs on the same machine.
 from __future__ import annotations
 
 import argparse
-import resource
 import sys
 import time
 from typing import TYPE_CHECKING, Any
+
+resource: Any
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module
+    resource = None
 
 if TYPE_CHECKING:
     from rdkit import Chem
@@ -81,9 +86,15 @@ def _build_conformers(n: int, seed: int) -> list[Chem.Mol]:
     return mols
 
 
-def _peak_rss_mb() -> float:
-    """Peak resident set size of this process in MiB (Linux: ru_maxrss is KiB)."""
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+def _peak_rss_mb() -> float | None:
+    """Peak resident set size of this process in MiB, or None if unavailable."""
+    if resource is None:
+        return None
+    max_rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # macOS reports ru_maxrss in bytes; Linux reports KiB.
+    if sys.platform == "darwin":
+        return max_rss / (1024.0 * 1024.0)
+    return max_rss / 1024.0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -202,7 +213,11 @@ def main(argv: list[str] | None = None) -> int:
     if is_cuda:
         peak_mb = torch.cuda.max_memory_allocated(device) / (1024 * 1024)
         print(f"peak GPU memory   : {peak_mb:.1f} MiB")
-    print(f"peak process RSS  : {_peak_rss_mb():.1f} MiB")
+    peak_rss = _peak_rss_mb()
+    if peak_rss is not None:
+        print(f"peak process RSS  : {peak_rss:.1f} MiB")
+    else:
+        print("peak process RSS  : n/a")
     return 0
 
 

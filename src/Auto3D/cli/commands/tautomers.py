@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 from rich.markup import escape as escape_markup
@@ -36,6 +37,7 @@ from Auto3D.cli.options import (
     parse_patience_option,
     parse_set_overrides,
     read_stdin_input,
+    resolve_offline_flag,
     stamp_multiplicity_mols,
     tautomer_backend_autocomplete,
     validate_multiplicity,
@@ -46,12 +48,17 @@ from Auto3D.cli.summaries import print_tautomer_summary
 from Auto3D.cli.ui_mode import ProgressOptionMode, resolve_ui_mode
 from Auto3D.foundation.config import Preset
 from Auto3D.foundation.constants import (
+    DEFAULT_BATCH_ATOMS,
     DEFAULT_FORCE_TOL,
     DEFAULT_MAX_STEPS,
     DEFAULT_PATIENCE,
     DEFAULT_RMSD_TOL,
 )
+from Auto3D.foundation.events import StageId
 from Auto3D.foundation.exceptions import ConfigurationError, FileFormatError, InputValidationError
+
+if TYPE_CHECKING:
+    from Auto3D.io.results import FailedRecord
 
 
 class BasisChoice(StrEnum):
@@ -166,6 +173,14 @@ def tautomers_generate_command(
         ),
     ] = None,
     batch_atoms: BatchAtomsOption = None,
+    batch_atoms_per_gb: Annotated[
+        int | None,
+        typer.Option(
+            "--batch-atoms-per-gb",
+            help=f"Atoms per optimization batch per GB of memory (default: {DEFAULT_BATCH_ATOMS}).",
+            rich_help_panel="Potential & Compute",
+        ),
+    ] = None,
     execution: Annotated[
         str | None,
         typer.Option(
@@ -288,8 +303,8 @@ def tautomers_generate_command(
         verbose=verbose,
         quiet=quiet,
         json_output=json_output,
-        offline=offline,
     ) as ctx:
+        effective_offline = resolve_offline_flag(offline)
         stdout_sdf = is_stdio_path(output)
         if stdout_sdf and json_output:
             raise ConfigurationError("Cannot combine '--output -' (stdout SDF) with '--json'.")
@@ -352,10 +367,11 @@ def tautomers_generate_command(
             {
                 "device": parse_device_option(device) if device is not None else None,
                 "memory_gb": memory_gb,
+                "batch_atoms_per_gb": batch_atoms_per_gb,
                 "execution": execution,
                 "compile_model": compile_model,
                 "allow_tf32": allow_tf32,
-                "offline": True if offline else None,
+                "offline": True if effective_offline else None,
             }
         )
         top_ov = _drop_none(
@@ -383,14 +399,25 @@ def tautomers_generate_command(
         effective_output: Path | None = None if stdout_sdf else output
         workflow_input: Any
         input_label: str
+        preflight_failures: tuple[FailedRecord, ...] = ()
 
         if has_smiles:
             assert smiles is not None
             input_label = f"{len(smiles)} inline SMILES"
             if multiplicity is not None:
-                from Auto3D.api._io import classify_conformer_input
+                from Auto3D.api._io import (
+                    classify_conformer_input,
+                    log_skipped_records,
+                    require_usable_records,
+                    skipped_to_failures,
+                )
 
                 _, classified = classify_conformer_input(smiles)
+                log_skipped_records(classified.skipped)
+                require_usable_records(classified, None)
+                preflight_failures = skipped_to_failures(
+                    classified.skipped, stage=StageId.PREFLIGHT
+                )
                 workflow_input = stamp_multiplicity_mols(
                     [rec.mol for rec in classified.kept], multiplicity
                 )
@@ -411,14 +438,28 @@ def tautomers_generate_command(
             if not input_file.is_file():
                 raise InputValidationError(f"Input path is not a file: {input_file}")
             input_label = input_file.name
+            if effective_output is not None:
+                from Auto3D.foundation.fs import check_output_not_input
+
+                check_output_not_input(input_file, effective_output)
             if multiplicity is None and not stdout_sdf:
                 workflow_input = input_file
                 ctx.job_hint = job_directory_hint(input_file, cfg.job_name)
             else:
-                from Auto3D.api._io import classify_conformer_input
-                from Auto3D.foundation.fs import derive_output_path
+                from Auto3D.api._io import (
+                    classify_conformer_input,
+                    log_skipped_records,
+                    require_usable_records,
+                    skipped_to_failures,
+                )
+                from Auto3D.foundation.fs import check_output_not_input, derive_output_path
 
                 _, classified = classify_conformer_input(input_file)
+                log_skipped_records(classified.skipped)
+                require_usable_records(classified, input_file)
+                preflight_failures = skipped_to_failures(
+                    classified.skipped, stage=StageId.PREFLIGHT
+                )
                 mols = [rec.mol for rec in classified.kept]
                 workflow_input = (
                     stamp_multiplicity_mols(mols, multiplicity)
@@ -427,6 +468,8 @@ def tautomers_generate_command(
                 )
                 if not stdout_sdf and effective_output is None:
                     effective_output = derive_output_path(input_file, "top_tautomers", ".sdf")
+                if effective_output is not None:
+                    check_output_not_input(input_file, effective_output)
 
         ui_mode = resolve_ui_mode(json_output=json_output, quiet=quiet, progress=progress)
 
@@ -452,6 +495,9 @@ def tautomers_generate_command(
                 on_event=on_event,
                 mirror_stderr=mirror_stderr,
             )
+
+        if preflight_failures:
+            result = replace(result, failures=preflight_failures + result.failures)
 
         exit_code = exit_code_for_workflow(result.n_molecules, len(result.failures))
 

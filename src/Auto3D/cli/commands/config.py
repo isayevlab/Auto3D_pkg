@@ -15,10 +15,20 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from Auto3D.cli._runtime import run_cli_command
-from Auto3D.cli.options import ForceOption, JsonOption, QuietOption, VerboseOption
+from Auto3D.cli.options import (
+    ForceOption,
+    JsonOption,
+    QuietOption,
+    VerboseOption,
+    is_stdio_path,
+)
 from Auto3D.cli.output import console, emit_json, print_success
 from Auto3D.foundation.config import Preset
-from Auto3D.foundation.exceptions import ConfigurationError, OutputExistsError
+from Auto3D.foundation.exceptions import (
+    ConfigurationError,
+    InputValidationError,
+    OutputExistsError,
+)
 from Auto3D.foundation.fs import atomic_write_path
 
 
@@ -109,6 +119,8 @@ def config_init_command(
             else Path("auto3d.json" if resolved_fmt is ConfigFormat.JSON else "auto3d.yaml")
         )
 
+        if target.is_dir():
+            raise InputValidationError(f"Output path is an existing directory: {target}")
         if (target.exists() or target.is_symlink()) and not force:
             raise OutputExistsError(target)
 
@@ -211,7 +223,7 @@ def config_show_command(
             return
 
         default_path = Path("auto3d.yaml")
-        if path is None and not default_path.is_file() and (resolved or json_output):
+        if path is None and not default_path.is_file() and resolved:
             cfg = Auto3DConfig()
             if json_output:
                 emit_json(
@@ -263,7 +275,10 @@ def config_show_command(
         if quiet:
             return
 
-        content = target.read_text(encoding="utf-8")
+        try:
+            content = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigurationError(f"Failed to read config file {target}: {exc}") from exc
         lexer = _syntax_lexer_for(target)
         console.print(
             Panel(
@@ -378,7 +393,7 @@ def config_schema_command(
         typer.Option(
             "-o",
             "--output",
-            help="Write the JSON Schema to a file instead of stdout.",
+            help="Write the JSON Schema to a file (or '-' for stdout).",
         ),
     ] = None,
     force: ForceOption = False,
@@ -386,17 +401,21 @@ def config_schema_command(
     verbose: VerboseOption = False,
 ) -> None:
     """Emit the JSON Schema for Auto3DConfig (zero torch/RDKit)."""
+    stdout_schema = output is None or is_stdio_path(output)
     with run_cli_command(
         "config schema",
         verbose=verbose,
         quiet=quiet,
-        json_output=(output is None),
+        json_output=stdout_schema,
     ) as ctx:
         from Auto3D.foundation.config import Auto3DConfig
 
         schema: dict[str, Any] = Auto3DConfig.json_schema()
 
-        if output is not None:
+        if not stdout_schema:
+            assert output is not None
+            if output.is_dir():
+                raise InputValidationError(f"Output path is an existing directory: {output}")
             if (output.exists() or output.is_symlink()) and not force:
                 raise OutputExistsError(output)
             content = json.dumps(schema, indent=2, allow_nan=False) + "\n"

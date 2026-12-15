@@ -24,6 +24,7 @@ from Auto3D.domain.ranking import select_tautomers_mols, selector_from_config
 from Auto3D.engines.isomers.registry import create_tautomer_backend
 from Auto3D.foundation.config import Auto3DConfig, SelectionConfig, TautomerConfig
 from Auto3D.foundation.events import (
+    AdvisoryEvent,
     EventSink,
     ItemProgressEvent,
     ProgressEvent,
@@ -36,10 +37,13 @@ from Auto3D.foundation.exceptions import (
     FileFormatError,
     InputValidationError,
 )
+from Auto3D.foundation.fs import is_same_path
+from Auto3D.foundation.logging import get_logger
 from Auto3D.foundation.properties import EnergyBasis
 from Auto3D.io.records import (
     MolRecord,
     detect_input_format,
+    has_dummy_atoms,
     record_name,
     strip_taut_suffix,
 )
@@ -55,6 +59,8 @@ if TYPE_CHECKING:
     import torch
 
     from Auto3D.engines.potentials.protocol import Potential
+
+logger = get_logger(__name__)
 
 __all__ = [
     "enumerate_tautomers",
@@ -123,6 +129,16 @@ def _load_tautomer_inputs(
         )
         with open_sdf(inputs, remove_hs=False) as supplier:
             mols = list(supplier)
+        if not any(m is not None and not has_dummy_atoms(m) for m in mols):
+            n_unparseable = sum(1 for m in mols if m is None)
+            n_dummy = sum(1 for m in mols if m is not None and has_dummy_atoms(m))
+            reasons: list[str] = []
+            if n_unparseable:
+                reasons.append(f"{n_unparseable} unparseable")
+            if n_dummy:
+                reasons.append(f"{n_dummy} dummy_atoms")
+            detail = ", ".join(reasons) or "file contains no molecules"
+            raise InputValidationError(f"No usable record in {inputs}: {detail}.")
         return out_path, mols, (), None, None
 
     if isinstance(inputs, Chem.Mol):
@@ -187,12 +203,19 @@ def enumerate_tautomers(
     taut_backend = create_tautomer_backend(taut_cfg.backend)
     taut_backend.preflight(taut_cfg)
 
-    _, records, _ = normalize_conformer_input(
+    _, records, skipped = normalize_conformer_input(
         inputs,
         keep=("no_conformer", "implicit_hydrogens"),
         check_duplicate_ids=True,
         stage=StageId.PREFLIGHT,
     )
+    if skipped:
+        preview = ", ".join(f"{f.id!r} ({f.reason})" for f in skipped[:5])
+        if len(skipped) > 5:
+            preview += f", ... ({len(skipped) - 5} more)"
+        msg = f"Skipped {len(skipped)} record(s) during tautomer enumeration: {preview}."
+        logger.warning("%s", msg)
+        emit_event(on_event, AdvisoryEvent(level="WARNING", message=msg, source=__name__))
 
     total = len(records)
     started = time.monotonic()
@@ -374,6 +397,15 @@ def generate_tautomers(
 
     guard_output_path(inputs, output, overwrite=overwrite)
 
+    # Prevent self-collision if `output` points at the default `<job_dir>/<stem>_out.sdf`.
+    conf_output: Path | None = None
+    if isinstance(inputs, Path) and output is not None and taut_cfg.job_name is not None:
+        src_resolved = inputs.resolve()
+        predicted_job_dir = src_resolved.parent / f"{src_resolved.stem}_{taut_cfg.job_name}"
+        default_conf_out = predicted_job_dir / f"{src_resolved.stem}_out.sdf"
+        if is_same_path(Path(output), default_conf_out):
+            conf_output = predicted_job_dir / f"{src_resolved.stem}_tautomer_conformers.sdf"
+
     from Auto3D.api.conformers import generate_conformers
 
     conf_result = generate_conformers(
@@ -382,19 +414,40 @@ def generate_tautomers(
         potential=potential,
         device=device,
         execution=execution,
-        output=None,
+        output=conf_output,
         overwrite=overwrite,
         progress=progress,
         on_event=on_event,
         mirror_stderr=mirror_stderr,
     )
+
+    select_input = conf_result
+    select_overwrite = overwrite
+    if (
+        output is not None
+        and conf_result.output_path is not None
+        and is_same_path(conf_result.output_path, Path(output))
+    ):
+        # Fallback if a timestamp/symlink still resolved `conf_result.output_path` to `output`.
+        select_input = ConformerResult(
+            output_path=None,
+            molecules=tuple(conf_result.to_mols()),
+            n_molecules=conf_result.n_molecules,
+            n_conformers=conf_result.n_conformers,
+            failures=conf_result.failures,
+            elapsed_seconds=conf_result.elapsed_seconds,
+            job_dir=conf_result.job_dir,
+            potential=conf_result.potential,
+        )
+        select_overwrite = True
+
     taut_result = select_tautomers(
-        conf_result,
+        select_input,
         top_k=top_k,
         window_kcal_mol=window_kcal_mol,
         basis=EnergyBasis.ELECTRONIC,
         output=output,
-        overwrite=overwrite,
+        overwrite=select_overwrite,
     )
     return TautomerResult(
         output_path=taut_result.output_path,

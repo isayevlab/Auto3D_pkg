@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import pickle
 from pathlib import Path
 
 import numpy as np
@@ -117,6 +118,12 @@ class TestFireAndSteppers:
         assert "fire" in list_optimizers()
         assert callable(create_stepper("fire", preset="bitzek2006"))
 
+        # FIRE.factory(...) must be pickleable for spawned worker configs.
+        pickled_factory = pickle.dumps(FIRE.factory("bitzek2006"))
+        restored_factory = pickle.loads(pickled_factory)
+        restored_stepper = restored_factory(torch.zeros((1, 2, 3), dtype=torch.float32))
+        assert isinstance(restored_stepper, FIRE)
+
         # Register, replace, and unregister custom StepOptimizer plugin on an isolated registry.
         isolated: Registry[object, str] = Registry("optimizer", case_insensitive=True)
         monkeypatch.setattr(steppers_mod, "STEPPER_REGISTRY", isolated)
@@ -185,11 +192,30 @@ class TestBatchedEvaluator:
         e, f = ev.energy_and_forces(batch)
         assert e.shape == (5,) and f.shape == (5, 1, 3)
         assert ev._bsize_by_n[1] == 2
+        # Immediate sub-batch halving from actual sub_len (5 -> 2), not stalling from bsize=100.
+        assert seen_sizes[0] == 5
+        assert seen_sizes[1] == 2
 
         # Second call reuses memorized bsize=2 without trying 5 again.
         seen_sizes.clear()
         ev.energy_and_forces(batch)
         assert all(sz <= 2 for sz in seen_sizes)
+
+        # energies() also performs immediate OOM sub-batch halving.
+        e_seen: list[int] = []
+
+        def _e_oom_above_2(sub: MolecularBatch) -> torch.Tensor:
+            e_seen.append(sub.batch_size)
+            if sub.batch_size > 2:
+                raise RuntimeError("CUDA out of memory")
+            return base_pot.energy(sub)
+
+        ev_e = BatchedEvaluator(DummyPotential(energy_hook=_e_oom_above_2), batch_atoms=100)
+        e_only = ev_e.energies(batch)
+        assert e_only.shape == (5,)
+        assert e_seen[0] == 5
+        assert e_seen[1] == 2
+        assert ev_e._bsize_by_n[1] == 2
 
         # OOM at batch_size == 1 escalates to OptimizationError.
         def _always_oom(_sub: MolecularBatch) -> tuple[torch.Tensor, torch.Tensor]:
@@ -298,6 +324,24 @@ class TestOptimizeBatch:
         assert final_ev.stage == StageId.OPTIMIZE.value
         assert final_ev.median_fmax is not None and math.isfinite(final_ev.median_fmax)
         assert final_ev.median_fmax > 0.0
+
+        # Regression: optimize_batch(max_steps=1) marks final-step convergence converged=True.
+        pot_exact = DummyPotential(spring_k=2.0)
+        batch_one = MolecularBatch.unpadded(
+            torch.tensor([[[1.0, 0.0, 0.0]]], dtype=torch.float32),
+            torch.ones((1, 1), dtype=torch.long),
+            torch.zeros(1, dtype=torch.float32),
+        )
+        res_final = optimize_batch(
+            batch_one,
+            BatchedEvaluator(pot_exact),
+            OptimizationConfig(max_steps=1, force_tol=0.01),
+            stepper_factory=lambda c: _SteepestDescentStepper(c, step_size=0.5),
+        )
+        assert res_final.steps_run == 1
+        assert bool(res_final.converged[0].item()) is True
+        assert int(res_final.converged_step[0].item()) == 1
+        assert float(res_final.fmax[0].item()) <= 0.01
 
     def test_post_step_non_finite_retirement_disjoint_masks_and_progress_counts(self) -> None:
         # 3 molecules:
@@ -433,6 +477,32 @@ class TestDrivers:
         assert cb_events[-1].converged == 2
         assert cb_events[-1].non_finite == 1
         assert cb_events[-1].active == 0
+
+        # Regression: cumulative active reaches 0 at completion even when an earlier bucket
+        # finishes with unconverged (neither converged nor dropped) molecules.
+        def _bucket1_unconverged_ef(sub: MolecularBatch) -> tuple[torch.Tensor, torch.Tensor]:
+            atom_counts = sub.atom_mask.sum(dim=1)
+            e = -atom_counts.to(torch.float64) * HARTREE_TO_EV
+            f = torch.zeros_like(sub.coords)
+            # Water (3 atoms, bucket 1) has constant force 1.0 so it hits max_steps unconverged;
+            # octane (26 atoms, bucket 2) has zero force so it converges cleanly.
+            for row_i in range(sub.batch_size):
+                if int(atom_counts[row_i].item()) == 3:
+                    f[row_i, 0, 0] = 1.0
+            return e, f
+
+        unconv_events: list[ProgressEvent] = []
+        optimize_mols(
+            [small, big],
+            DummyPotential(energy_and_forces_hook=_bucket1_unconverged_ef),
+            OptimizationConfig(max_steps=2, force_tol=0.01, patience=100),
+            copy=True,
+            progress_cb=unconv_events.append,
+        )
+        assert unconv_events
+        assert unconv_events[-1].converged == 1
+        assert unconv_events[-1].dropped == 0
+        assert unconv_events[-1].active == 0
 
     def test_single_point_mols_energy_only_order_and_item_progress_events(self) -> None:
         pot = DummyPotential(spring_k=0.0, base_energy_ev=-5.0 * HARTREE_TO_EV)

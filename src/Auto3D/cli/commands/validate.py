@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import sys
+import tempfile
 from collections.abc import Iterator
-from typing import Annotated, Any
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from rich.markup import escape as escape_markup
@@ -20,9 +24,11 @@ from Auto3D.cli.options import (
     QuietOption,
     VerboseOption,
     is_stdio_path,
-    read_stdin_input,
 )
 from Auto3D.cli.output import console, emit_json, error_console
+
+if TYPE_CHECKING:
+    from Auto3D.io.results import ValidationResult
 
 
 @contextlib.contextmanager
@@ -44,6 +50,41 @@ def _silence_rdkit_logs(*, enabled: bool) -> Iterator[None]:
         if callable(enable_log):
             enable_log("rdApp.error")
             enable_log("rdApp.warning")
+
+
+def _validate_stdin_text(
+    text: str,
+    *,
+    potential: str | None,
+    require_3d: bool,
+) -> ValidationResult:
+    """Validate raw stdin text (.smi or .sdf) via the tolerant multi-record file validator."""
+    from Auto3D.api.validation import validate_input
+
+    is_sdf = "M  END" in text or "$$$$" in text
+    suffix = ".sdf" if is_sdf else ".smi"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=suffix,
+            encoding="utf-8",
+            delete=False,
+        ) as fh:
+            fh.write(text)
+            tmp_path = Path(fh.name)
+        result = validate_input(
+            tmp_path,
+            potential=potential,
+            require_3d=require_3d,
+        )
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return replace(result, source="<stdin>")
 
 
 def validate_command(
@@ -70,12 +111,8 @@ def validate_command(
     ) as ctx:
         from Auto3D.api.validation import validate_input
 
-        source_input: Any
-        if is_stdio_path(input_file):
-            with _silence_rdkit_logs(enabled=not verbose):
-                source_input = read_stdin_input("auto")
-        else:
-            source_input = input_file
+        is_stdin = is_stdio_path(input_file)
+        stdin_text = sys.stdin.read() if is_stdin else None
 
         spinner = (
             contextlib.nullcontext()
@@ -83,11 +120,19 @@ def validate_command(
             else error_console.status("[bold]Validating input...")
         )
         with spinner, _silence_rdkit_logs(enabled=not verbose):
-            result = validate_input(
-                source_input,
-                potential=potential,
-                require_3d=require_3d,
-            )
+            if is_stdin:
+                assert stdin_text is not None
+                result = _validate_stdin_text(
+                    stdin_text,
+                    potential=potential,
+                    require_3d=require_3d,
+                )
+            else:
+                result = validate_input(
+                    input_file,
+                    potential=potential,
+                    require_3d=require_3d,
+                )
 
         exit_code = 0 if result.valid else EXIT_CONFIG
 

@@ -28,7 +28,7 @@ from Auto3D.io.records import record_name
 
 _ASE_DEPENDENCY: Final[DependencySpec] = DependencySpec(
     package="ase",
-    install_hint="pip install Auto3D[ase]",
+    install_hint="pip install 'Auto3D[ase]'",
 )
 
 if TYPE_CHECKING:
@@ -165,15 +165,31 @@ class _Auto3DCalculatorImpl(_ASECalculatorBase):
         )
         batch = MolecularBatch.unpadded(coords_t, species_t, charges_t, mults=mults_t)
 
+        n_atoms = len(self.atoms)
+        if n_atoms == 1 or "forces" not in req_props:
+            with torch.no_grad():
+                energies = self._potential.energy(batch)
+            energy_val = float(energies.reshape(-1)[0].item())
+            if not math.isfinite(energy_val):
+                raise NumericalError(f"Non-finite energy returned by potential: {energy_val!r}.")
+            self.results["energy"] = energy_val
+            if n_atoms == 1:
+                self.results["forces"] = np.zeros((1, 3), dtype=np.float64)
+            return
+
         with torch.enable_grad():
             energies, forces = self._potential.energy_and_forces(batch)
 
-        self.results["energy"] = float(energies.reshape(-1)[0].item())
-        self.results["forces"] = np.array(
+        energy_val = float(energies.reshape(-1)[0].item())
+        forces_arr = np.array(
             forces.squeeze(0).detach().cpu().numpy(),
             dtype=np.float64,
             copy=True,
         )
+        if not math.isfinite(energy_val) or not np.all(np.isfinite(forces_arr)):
+            raise NumericalError("Non-finite energy or forces returned by potential.")
+        self.results["energy"] = energy_val
+        self.results["forces"] = forces_arr
 
 
 if TYPE_CHECKING:
@@ -275,11 +291,14 @@ class ASEBFGSRelaxer:
             )
 
         initial_forces = np.asarray(atoms.get_forces(), dtype=np.float64)
+        initial_energy = float(atoms.get_potential_energy())
+        if not math.isfinite(initial_energy) or not np.all(np.isfinite(initial_forces)):
+            raise NumericalError("Non-finite energy or forces during ASE BFGS relaxation.")
         initial_fmax = float(np.max(np.linalg.norm(initial_forces, axis=1)))
         if initial_fmax <= tol or limit == 0:
             return RelaxResult(
                 coords=np.array(atoms.get_positions(), dtype=np.float64, copy=True),
-                energy_ev=float(atoms.get_potential_energy()),
+                energy_ev=initial_energy,
                 fmax=initial_fmax,
                 steps=0,
                 converged=True,
@@ -288,10 +307,19 @@ class ASEBFGSRelaxer:
         optimizer = BFGS(atoms, alpha=self.alpha, maxstep=self.maxstep, logfile=None)
         converged = bool(optimizer.run(fmax=tol, steps=limit))
         final_forces = np.asarray(atoms.get_forces(), dtype=np.float64)
-        final_fmax = float(np.max(np.linalg.norm(final_forces, axis=1)))
         final_energy = float(atoms.get_potential_energy())
+        final_pos = np.array(atoms.get_positions(), dtype=np.float64, copy=True)
+        if (
+            not math.isfinite(final_energy)
+            or not np.all(np.isfinite(final_forces))
+            or not np.all(np.isfinite(final_pos))
+        ):
+            raise NumericalError(
+                "Non-finite energy, forces, or coordinates during ASE BFGS relaxation."
+            )
+        final_fmax = float(np.max(np.linalg.norm(final_forces, axis=1)))
         return RelaxResult(
-            coords=np.array(atoms.get_positions(), dtype=np.float64, copy=True),
+            coords=final_pos,
             energy_ev=final_energy,
             fmax=final_fmax,
             steps=int(optimizer.nsteps),

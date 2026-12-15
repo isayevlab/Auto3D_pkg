@@ -129,29 +129,60 @@ def _validate_positive_temperature(temperature_k: float, context: str) -> float:
 def _external_mode_basis(
     coords: NDArray[np.float64],
     masses: NDArray[np.float64],
-) -> NDArray[np.float64]:
-    """Build mass-weighted translation and infinitesimal-rotation columns ``(3N, 6)``."""
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Build orthonormal external subspace ``(3N, 6)`` and rotational singular values ``(3,)``.
+
+    Constructs the 3 orthonormal translation columns ``T / sqrt(M)`` separately and
+    runs SVD exclusively on the 3 COM-shifted rotational columns ``R`` (orthogonal to
+    ``T``, consistent units ``amu^(1/2) * A``), ensuring columns ``0..2`` are
+    translations, columns ``3..5`` are rotations ordered by decreasing principal
+    moment ``sqrt(I_2) >= sqrt(I_1) >= sqrt(I_0)``, and column ``5`` is always the
+    smallest-moment axis rotation.
+    """
+    n_atoms = coords.shape[0]
+    total_mass = float(masses.sum())
     sqrt_m = np.sqrt(masses)
-    com = (masses[:, np.newaxis] * coords).sum(axis=0) / float(masses.sum())
-    offsets = coords - com
-    columns: list[NDArray[np.float64]] = []
+    norm_sqrt_m = sqrt_m / math.sqrt(total_mass)
+
+    trans_cols: list[NDArray[np.float64]] = []
     for axis in range(3):
-        translation = np.zeros_like(coords, dtype=np.float64)
-        translation[:, axis] = sqrt_m
-        columns.append(translation.reshape(-1))
+        translation = np.zeros((n_atoms, 3), dtype=np.float64)
+        translation[:, axis] = norm_sqrt_m
+        trans_cols.append(translation.reshape(-1))
+    trans_basis = np.column_stack(trans_cols)
+
+    com = (masses[:, np.newaxis] * coords).sum(axis=0) / total_mass
+    offsets = coords - com
+    rot_cols: list[NDArray[np.float64]] = []
     for axis in range(3):
         unit = np.zeros(3, dtype=np.float64)
         unit[axis] = 1.0
         rotation = np.cross(unit, offsets) * sqrt_m[:, np.newaxis]
-        columns.append(rotation.reshape(-1))
-    return np.column_stack(columns)
+        rot_cols.append(rotation.reshape(-1))
+    rot_raw = np.column_stack(rot_cols)
+    rot_perp = rot_raw - trans_basis @ (trans_basis.T @ rot_raw)
+    rot_u, rot_singular, _ = np.linalg.svd(rot_perp, full_matrices=False)
+
+    # Re-orthogonalize rotational left singular vectors against translations and each other
+    # while preserving column order (decreasing principal moment).
+    rot_basis = np.empty_like(rot_u)
+    for col_idx in range(rot_u.shape[1]):
+        vec = rot_u[:, col_idx] - trans_basis @ (trans_basis.T @ rot_u[:, col_idx])
+        for prev_idx in range(col_idx):
+            prev = rot_basis[:, prev_idx]
+            vec = vec - float(np.dot(prev, vec)) * prev
+        norm = float(np.linalg.norm(vec))
+        rot_basis[:, col_idx] = vec / norm if norm > 0.0 else 0.0
+
+    basis = np.column_stack((trans_basis, rot_basis))
+    return basis, np.asarray(rot_singular, dtype=np.float64)
 
 
 def _projected_spectrum(
     mass_weighted: NDArray[np.float64],
     external_basis: NDArray[np.float64],
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Return ``(kept, discarded)`` eigenvalues of ``P H P`` with ``P = I - V V^T``."""
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
+    """Return ``(kept, ext_evals, coupling_norm)`` for ``P H P`` and unprojected ``H``."""
     n_external = external_basis.shape[1]
     projector = np.eye(mass_weighted.shape[0], dtype=np.float64) - external_basis @ external_basis.T
     projected = projector @ mass_weighted @ projector
@@ -159,8 +190,14 @@ def _projected_spectrum(
     eigenvalues = np.asarray(np.linalg.eigvalsh(projected), dtype=np.float64)
     by_magnitude = np.argsort(np.abs(eigenvalues))
     kept = np.sort(eigenvalues[by_magnitude[n_external:]])
-    discarded = eigenvalues[by_magnitude[:n_external]]
-    return kept, discarded
+
+    # Measure true external-subspace residual on the UNPROJECTED mass-weighted Hessian.
+    ext_block = external_basis.T @ mass_weighted @ external_basis
+    ext_block = 0.5 * (ext_block + ext_block.T)
+    ext_evals = np.asarray(np.linalg.eigvalsh(ext_block), dtype=np.float64)
+    coupling = projector @ mass_weighted @ external_basis
+    coupling_norm = float(np.linalg.norm(coupling, ord=2)) if coupling.size else 0.0
+    return kept, ext_evals, coupling_norm
 
 
 def _eigenvalue_to_signed_cm(eigenvalue: float) -> float:
@@ -231,28 +268,28 @@ def project_hessian(
     inv_sqrt_m = np.repeat(masses**-0.5, 3)
     mass_weighted = inv_sqrt_m[:, np.newaxis] * hessian_2d * inv_sqrt_m[np.newaxis, :]
 
-    left_singular, singular, _ = np.linalg.svd(
-        _external_mode_basis(coords, masses), full_matrices=False
-    )
+    external_basis, rot_singular = _external_mode_basis(coords, masses)
     n_external = _EXTERNAL_DOF[initial_geometry]
     mode_geometry: GeometryClass = initial_geometry
     rotor_geometry: GeometryClass = initial_geometry
     linearity_verdict: str = initial_geometry
-    kept, discarded = _projected_spectrum(mass_weighted, left_singular[:, :n_external])
+    kept, ext_evals, coupling_norm = _projected_spectrum(
+        mass_weighted, external_basis[:, :n_external]
+    )
 
     if (
         initial_geometry == "linear"
         and n_atoms > 2
-        and float(singular[5]) >= LINEAR_AXIS_ROTATION_GATE * float(singular[0])
+        and float(rot_singular[2]) >= LINEAR_AXIS_ROTATION_GATE * float(rot_singular[0])
     ):
-        axis_rotation = left_singular[:, 5]
+        axis_rotation = external_basis[:, 5]
         curvature = float(axis_rotation @ mass_weighted @ axis_rotation)
-        kept_nonlinear, discarded_nonlinear = _projected_spectrum(
-            mass_weighted, left_singular[:, :6]
+        kept_nonlinear, ext_evals_nl, coupling_nl = _projected_spectrum(
+            mass_weighted, external_basis[:, :6]
         )
         smallest_nonlinear = float(np.min(np.abs(kept_nonlinear)))
         ratio = abs(curvature) / smallest_nonlinear if smallest_nonlinear > 0.0 else float("inf")
-        i_min = float(singular[5] ** 2)
+        i_min = float(rot_singular[2] ** 2)
         classical_floor = CLASSICAL_ROTOR_FLOOR_AMU_A2_K / temp
         theta_a_over_t = math.pi * CLASSICAL_ROTOR_FLOOR_AMU_A2_K / (i_min * temp)
         curvature_cm = math.sqrt(abs(curvature)) * _EIGENVALUE_TO_WAVENUMBER_CM
@@ -260,7 +297,7 @@ def project_hessian(
 
         if abs(curvature) < PROJECTION_RESIDUAL_FRACTION * smallest_nonlinear:
             mode_geometry = "nonlinear"
-            kept, discarded = kept_nonlinear, discarded_nonlinear
+            kept, ext_evals, coupling_norm = kept_nonlinear, ext_evals_nl, coupling_nl
             if i_min >= classical_floor:
                 rotor_geometry = "nonlinear"
                 linearity_verdict = BENT_RECLASSIFIED
@@ -309,7 +346,7 @@ def project_hessian(
                 LINEARITY_MARGINAL_RATIO,
             )
 
-    largest_discarded = float(np.max(np.abs(discarded)))
+    largest_discarded = max(float(np.max(np.abs(ext_evals))), coupling_norm)
     smallest_kept = float(np.min(np.abs(kept)))
     max_discarded_cm = math.sqrt(largest_discarded) * _EIGENVALUE_TO_WAVENUMBER_CM
     min_kept_cm = math.sqrt(smallest_kept) * _EIGENVALUE_TO_WAVENUMBER_CM

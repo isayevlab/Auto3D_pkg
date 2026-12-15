@@ -40,6 +40,17 @@ class TorchConfig:
     deterministic_warn_only: bool = True
     random_seed: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.random_seed is not None:
+            if (
+                isinstance(self.random_seed, bool)
+                or not isinstance(self.random_seed, int)
+                or not (0 <= self.random_seed < 2**32)
+            ):
+                raise ConfigurationError(
+                    f"random_seed must be an integer in [0, 2**32 - 1], got {self.random_seed!r}."
+                )
+
     @classmethod
     def from_compute_config(cls, compute: ComputeConfig) -> TorchConfig:
         """Build a :class:`TorchConfig` from a validated :class:`ComputeConfig`."""
@@ -137,6 +148,11 @@ def resolve_devices(device: str | Sequence[str] = "auto") -> list[torch.device]:
             )
         return [_validate_cuda_index(int(match.group(1)))]
 
+    if isinstance(device, (bytes, bytearray)) or not isinstance(device, Sequence):
+        raise ConfigurationError(
+            f"Invalid device specification {device!r}; expected 'auto', 'cpu', "
+            "'cuda', 'cuda:N', or a sequence of 'cuda:N' strings."
+        )
     entries = list(device)
     if not entries:
         raise ConfigurationError("Device sequence must not be empty.")

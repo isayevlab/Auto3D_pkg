@@ -201,6 +201,9 @@ def symmetry_number_from_mol(
             return 1
         return value
 
+    if mol.GetNumAtoms() == 1 and mol.GetAtomWithIdx(0).GetTotalNumHs() == 0:
+        return 1
+
     if warning_state is None or not warning_state.warned:
         logger.warning(
             "No %r property on %s; using sigma=1 (Gibbs energy is biased low "

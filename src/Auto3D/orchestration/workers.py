@@ -18,6 +18,8 @@ from Auto3D.foundation.exceptions import (
     DependencyError,
     FileFormatError,
     GPUError,
+    NumericalError,
+    PotentialError,
     PotentialLoadError,
 )
 from Auto3D.foundation.logging import get_logger
@@ -30,6 +32,7 @@ from Auto3D.orchestration.stages import (
     run_optimize_rank_file_stage,
     run_tautomer_file_stage,
 )
+from Auto3D.orchestration.supervisor import WorkerErrorPayload, serialize_worker_error
 from Auto3D.orchestration.workspace import ChunkPaths
 
 logger = get_logger(__name__)
@@ -39,7 +42,9 @@ _FATAL_WORKER_ERRORS = (
     DependencyError,
     GPUError,
     FileFormatError,
+    PotentialError,
     PotentialLoadError,
+    NumericalError,
 )
 
 __all__ = [
@@ -81,6 +86,18 @@ def _make_queue_event_sink(event_queue: QueueLike[RunEvent] | None) -> EventSink
     return _forward
 
 
+def _report_worker_error(
+    error_queue: QueueLike[WorkerErrorPayload] | None,
+    exc: BaseException,
+) -> None:
+    if error_queue is None:
+        return
+    try:
+        error_queue.put_nowait(serialize_worker_error(exc))
+    except Exception:
+        pass
+
+
 def producer_worker(
     chunks: Sequence[ChunkPaths],
     config: Auto3DConfig,
@@ -90,6 +107,7 @@ def producer_worker(
     *,
     n_consumers: int | None = None,
     event_queue: QueueLike[RunEvent] | None = None,
+    error_queue: QueueLike[WorkerErrorPayload] | None = None,
 ) -> None:
     """Generate tautomers and 3D isomers per chunk and enqueue :class:`ChunkWorkItem`s."""
     saved_stdout = sys.stdout
@@ -112,6 +130,7 @@ def producer_worker(
         )
 
         sentinel_count = _default_consumer_count(config) if n_consumers is None else n_consumers
+        error_reported = False
         try:
             for job_index, chunk in enumerate(chunks, start=1):
                 emit_event(
@@ -157,6 +176,8 @@ def producer_worker(
                         "error; stopping producer.",
                         job_index,
                     )
+                    _report_worker_error(error_queue, exc)
+                    error_reported = True
                     raise
                 except Exception:
                     logger.exception(
@@ -178,6 +199,21 @@ def producer_worker(
             )
         except KeyboardInterrupt:
             raise SystemExit(130)
+        except Exception as exc:
+            if not error_reported:
+                emit_event(
+                    on_event,
+                    WorkerStatusEvent(
+                        worker_id=worker_id,
+                        role="producer",
+                        device="cpu",
+                        state="failed",
+                        detail=f"{type(exc).__name__}: {exc}",
+                    ),
+                )
+                logger.exception("Producer worker failed unexpectedly; stopping producer.")
+                _report_worker_error(error_queue, exc)
+            raise
         finally:
             with contextlib.suppress(OSError, EOFError, BrokenPipeError):
                 for _ in range(sentinel_count):
@@ -198,6 +234,8 @@ def consumer_worker(
     worker_id: str | None = None,
     conformer_filter: ConformerFilter | None = None,
     stepper_factory: StepperFactory | None = None,
+    error_queue: QueueLike[WorkerErrorPayload] | None = None,
+    allow_unsafe_pickle: bool = False,
 ) -> None:
     """Build one ``Potential`` + persistent ``BatchedEvaluator`` and optimize/rank queued chunks."""
     saved_stdout = sys.stdout
@@ -219,12 +257,15 @@ def consumer_worker(
             ),
         )
 
+        error_reported = False
+        resolved_device = device_str
         try:
             try:
                 potential = load_potential_stage(
                     config,
                     device_str,
                     on_event=on_event,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
                 evaluator = BatchedEvaluator(potential, batch_atoms=batch_atoms)
             except Exception as exc:
@@ -243,6 +284,8 @@ def consumer_worker(
                     config.potential,
                     device_str,
                 )
+                _report_worker_error(error_queue, exc)
+                error_reported = True
                 raise
 
             resolved_device = str(potential.device)
@@ -320,6 +363,8 @@ def consumer_worker(
                         "error; stopping consumer.",
                         item.job_index,
                     )
+                    _report_worker_error(error_queue, exc)
+                    error_reported = True
                     raise
                 except Exception:
                     logger.exception(
@@ -329,5 +374,23 @@ def consumer_worker(
                     continue
         except KeyboardInterrupt:
             raise SystemExit(130)
+        except Exception as exc:
+            if not error_reported:
+                emit_event(
+                    on_event,
+                    WorkerStatusEvent(
+                        worker_id=effective_worker_id,
+                        role="consumer",
+                        device=resolved_device,
+                        state="failed",
+                        detail=f"{type(exc).__name__}: {exc}",
+                    ),
+                )
+                logger.exception(
+                    "Consumer worker %s failed unexpectedly; stopping consumer.",
+                    effective_worker_id,
+                )
+                _report_worker_error(error_queue, exc)
+            raise
     finally:
         sys.stdout = saved_stdout

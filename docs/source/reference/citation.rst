@@ -87,7 +87,7 @@ Interatomic Potential for Pd-Catalyzed Cross-Coupling Reactions*, ChemRxiv,
 
    @article{anstine2025aimnet2pd,
      title={Transferable Machine Learning Interatomic Potential for {Pd}-Catalyzed Cross-Coupling Reactions},
-     author={Anstine, Dylan M. and Zubatyuk, Roman and Gallegos, Liliana and Paton, Robert and Wiest, Olaf and Nebgen, Benjamin and Jones, T. and Gomes, Gabriel and Tretiak, Sergei and Isayev, Olexandr},
+     author={Anstine, Dylan M. and Zubatyuk, Roman and Gallegos, Liliana and Paton, Robert and Wiest, Olaf and Nebgen, Benjamin and Jones, Travis and Gomes, Gabriel and Tretiak, Sergei and Isayev, Olexandr},
      journal={ChemRxiv},
      year={2025},
      doi={10.26434/chemrxiv-2025-n36r6}

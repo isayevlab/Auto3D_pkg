@@ -127,6 +127,7 @@ def validate_environment(
     *,
     offline: bool | None = None,
     stepper_factory: StepperFactory | None = None,
+    allow_unsafe_pickle: bool = False,
 ) -> ResolvedPotential:
     """Validate potential, isomer, tautomer, optimizer, and explicit CUDA prerequisites.
 
@@ -147,7 +148,11 @@ def validate_environment(
 
         from Auto3D.engines.potentials.backends.custom import load_custom_module
 
-        load_custom_module(model_path, torch.device("cpu"))
+        load_custom_module(
+            model_path,
+            torch.device("cpu"),
+            allow_unsafe_pickle=allow_unsafe_pickle,
+        )
 
     validate_backends(config, stepper_factory=stepper_factory)
 

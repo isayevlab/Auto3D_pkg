@@ -7,12 +7,14 @@ import logging
 import os
 import warnings
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
+import torch.nn as nn
 from helpers import (
     DummyPotential,
     LegacyTransposedModule,
@@ -384,6 +386,62 @@ class TestMolecularBatchAndPolicy:
 # ===========================================================================
 
 
+class _RequiredKwOnlyModule(nn.Module):
+    coord_pad: float = 0.0
+    species_pad: int = -1
+
+    def forward(
+        self,
+        coords: torch.Tensor,
+        species: torch.Tensor,
+        charges: torch.Tensor,
+        *,
+        required_flag: bool,
+    ) -> torch.Tensor:
+        del species, required_flag
+        return coords.sum(dim=(1, 2)) + 0.0 * charges
+
+
+class _VarArgsTransposedModule(nn.Module):
+    coord_pad: float = 0.0
+    species_pad: int = -1
+
+    def forward(self, species: torch.Tensor, coords: torch.Tensor, *args: Any) -> torch.Tensor:
+        del species, args
+        return coords.sum(dim=(1, 2))
+
+
+class _NanCoordPadModule(nn.Module):
+    coord_pad: float = float("nan")
+    species_pad: int = -1
+
+    def forward(
+        self, coords: torch.Tensor, species: torch.Tensor, charges: torch.Tensor
+    ) -> torch.Tensor:
+        del species
+        return coords.sum(dim=(1, 2)) + 0.0 * charges
+
+
+class _BoolSpeciesPadModule(nn.Module):
+    coord_pad: float = 0.0
+    species_pad: Any = True
+
+    def forward(
+        self, coords: torch.Tensor, species: torch.Tensor, charges: torch.Tensor
+    ) -> torch.Tensor:
+        del species
+        return coords.sum(dim=(1, 2)) + 0.0 * charges
+
+
+class _NonTensorOutputModule(nn.Module):
+    coord_pad: float = 0.0
+    species_pad: int = -1
+
+    def forward(self, coords: torch.Tensor, species: torch.Tensor, charges: torch.Tensor) -> Any:
+        del coords, species, charges
+        return [1.0, 2.0]
+
+
 class TestCustomModule:
     def test_custom_v4_contract_torchscript_and_eager_warning(self, tmp_path: Path) -> None:
         mod = LinearCustomModule(scale=1.5, charge_weight=0.5)
@@ -411,23 +469,35 @@ class TestCustomModule:
         assert torch.allclose(f[0, :3], expected_f0, atol=1e-5)
         assert torch.equal(f[0, 3:], torch.zeros((2, 3)))
 
-        # Eager nn.Module emits explicit UserWarning about weights_only=False.
+        # energy_and_forces() succeeds even when invoked inside torch.no_grad().
+        with torch.no_grad():
+            e_ng, f_ng = pot_ts.energy_and_forces(batch)
+        assert torch.allclose(e_ng, e, atol=1e-6)
+        assert torch.allclose(f_ng, f, atol=1e-6)
+
+        # Pickled eager nn.Module is refused by default (closes pickle RCE).
         eager_path = tmp_path / "linear_eager.pt"
         torch.save(LinearCustomModule(scale=2.0), eager_path)
+        with pytest.raises(PotentialLoadError, match="allow_unsafe_pickle=True"):
+            create_potential(str(eager_path), device="cpu")
+
+        # Explicit opt-in allow_unsafe_pickle=True emits UserWarning and loads cleanly.
         with pytest.warns(UserWarning, match="weights_only=False"):
-            pot_eager = create_potential(str(eager_path), device="cpu")
+            pot_eager = create_potential(str(eager_path), device="cpu", allow_unsafe_pickle=True)
         e2, _ = pot_eager.energy_and_forces(batch)
         assert torch.isfinite(e2).all()
 
     def test_legacy_3x_signature_and_invalid_modules_rejected(self, tmp_path: Path) -> None:
         legacy_path = tmp_path / "legacy_3x.pt"
         torch.save(LegacyTransposedModule(), legacy_path)
+        with pytest.raises(PotentialLoadError, match="allow_unsafe_pickle=True"):
+            create_potential(str(legacy_path), device="cpu")
         with (
             warnings.catch_warnings(),
             pytest.raises(PotentialLoadError, match="coords first"),
         ):
             warnings.simplefilter("ignore", UserWarning)
-            create_potential(str(legacy_path), device="cpu")
+            create_potential(str(legacy_path), device="cpu", allow_unsafe_pickle=True)
 
         # TorchScript archive does not expose Python inspect.signature at load time, but calling
         # it with (coords, species, charges) fails cleanly due to transposed tensor inputs.
@@ -447,7 +517,7 @@ class TestCustomModule:
             pytest.raises(PotentialLoadError, match="coord_pad"),
         ):
             warnings.simplefilter("ignore", UserWarning)
-            create_potential(str(missing_pad), device="cpu")
+            create_potential(str(missing_pad), device="cpu", allow_unsafe_pickle=True)
 
         wrong_arity = tmp_path / "wrong_arity.pt"
         torch.save(WrongArityModule(), wrong_arity)
@@ -456,7 +526,58 @@ class TestCustomModule:
             pytest.raises(PotentialLoadError, match="three positional arguments"),
         ):
             warnings.simplefilter("ignore", UserWarning)
-            create_potential(str(wrong_arity), device="cpu")
+            create_potential(str(wrong_arity), device="cpu", allow_unsafe_pickle=True)
+
+        # Required keyword-only arg, *args transposed bypass, coord_pad=nan, species_pad=True,
+        # and non-Tensor output are all rejected cleanly even with allow_unsafe_pickle=True.
+        kwonly_path = tmp_path / "kwonly.pt"
+        torch.save(_RequiredKwOnlyModule(), kwonly_path)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(PotentialLoadError, match="required keyword-only"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(kwonly_path), device="cpu", allow_unsafe_pickle=True)
+
+        varargs_path = tmp_path / "varargs_transposed.pt"
+        torch.save(_VarArgsTransposedModule(), varargs_path)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(PotentialLoadError, match="coords first"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(varargs_path), device="cpu", allow_unsafe_pickle=True)
+
+        nan_pad_path = tmp_path / "nan_pad.pt"
+        torch.save(_NanCoordPadModule(), nan_pad_path)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(PotentialLoadError, match="coord_pad"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(nan_pad_path), device="cpu", allow_unsafe_pickle=True)
+
+        bool_pad_path = tmp_path / "bool_pad.pt"
+        torch.save(_BoolSpeciesPadModule(), bool_pad_path)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(PotentialLoadError, match="species_pad"),
+        ):
+            warnings.simplefilter("ignore", UserWarning)
+            create_potential(str(bool_pad_path), device="cpu", allow_unsafe_pickle=True)
+
+        non_tensor_path = tmp_path / "non_tensor.pt"
+        torch.save(_NonTensorOutputModule(), non_tensor_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            pot_non_tensor = create_potential(
+                str(non_tensor_path), device="cpu", allow_unsafe_pickle=True
+            )
+        batch_one = MolecularBatch.from_mols(
+            [make_3d_mol("O", name="w")], pot_non_tensor, torch.device("cpu")
+        )
+        with pytest.raises(PotentialLoadError, match="floating-point torch.Tensor"):
+            pot_non_tensor.energy_and_forces(batch_one)
 
     def test_custom_cache_stamp_eviction_on_file_replace(self, tmp_path: Path) -> None:
         model_path = tmp_path / "evolving.pt"
@@ -517,6 +638,22 @@ class TestCustomModule:
         assert e64.dtype == torch.float64
         hess = compute_hessian(coords, (8, 1, 1), 0, 1, pot_fp64)
         np.testing.assert_allclose(hess, (2.0 * scale) * np.eye(9), rtol=1e-12, atol=1e-12)
+
+        # MolecularBatch.from_mols honors potential.dtype == torch.float64 without fp32 truncation.
+        batch_from_mols_64 = MolecularBatch.from_mols(
+            [make_3d_mol("O", name="w"), make_3d_mol("C", name="m")],
+            pot_fp64,
+            torch.device("cpu"),
+        )
+        assert batch_from_mols_64.coords.dtype == torch.float64
+        assert batch_from_mols_64.charges.dtype == torch.float64
+        e_from_mols, f_from_mols = pot_fp64.energy_and_forces(batch_from_mols_64)
+        assert e_from_mols.dtype == torch.float64
+        assert f_from_mols.dtype == torch.float64
+
+        # MolecularBatch.select rejects boolean mask tensors with ValueError.
+        with pytest.raises(ValueError, match="integer index"):
+            batch_from_mols_64.select(torch.tensor([True, False]))
 
 
 # ===========================================================================
@@ -601,6 +738,35 @@ class TestPluginRegistration:
         assert "acme-pro" in [s.name for s in list_potentials()]
         assert isolated.unregister_family("acme") is True
         assert isolated.unregister_family("acme") is False
+
+    def test_registry_thread_safety_family_cache_eviction_and_to_double_cache_hit_safety(
+        self,
+    ) -> None:
+        # 1. Concurrent first-call initialization on a fresh PotentialRegistry is thread-safe.
+        fresh = PotentialRegistry(load_builtins=True, load_plugins=False)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(lambda: fresh.resolve("aimnet2").canonical) for _ in range(16)]
+            results = [f.result() for f in futs]
+        assert results == ["aimnet2"] * 16
+
+        # 2. register() shadowing a dynamic family member evicts stale family cache entry.
+        reg = PotentialRegistry(load_builtins=False, load_plugins=False)
+        reg.register_family(_PluginFamily("acme-fast"))
+        pot_fam = reg.create("acme-fast", device="cpu", use_cache=True)
+        reg.register(make_dummy_spec("acme-fast"))
+        pot_shadow = reg.create("acme-fast", device="cpu", use_cache=True)
+        assert pot_shadow is not pot_fam
+
+        # 3. Mutating a cached fp32 potential via to_double() never poisons future fp32 lookups.
+        reg.register(make_dummy_spec("dtype-pot"))
+        pot_f32 = reg.create("dtype-pot", device="cpu", use_cache=True, dtype="float32")
+        assert pot_f32.dtype == torch.float32
+        pot_f32.to_double()
+        assert pot_f32.dtype == torch.float64
+
+        pot_f32_next = reg.create("dtype-pot", device="cpu", use_cache=True, dtype="float32")
+        assert pot_f32_next is not pot_f32
+        assert pot_f32_next.dtype == torch.float32
 
 
 # ===========================================================================

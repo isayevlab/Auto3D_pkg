@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TypeAlias
 
+import numpy as np
 from rdkit import Chem
 
 from Auto3D.domain.multiplicity import is_open_shell
@@ -61,15 +62,27 @@ def _validate_mol(
                     severity="error",
                 )
             )
-        elif not mol.GetConformer().Is3D():
-            issues.append(
-                ValidationIssue(
-                    line=line,
-                    id=mol_id,
-                    reason="Conformer coordinates are 2D rather than 3D (require_3d=True)",
-                    severity="error",
+        else:
+            conf = mol.GetConformer()
+            if not conf.Is3D():
+                issues.append(
+                    ValidationIssue(
+                        line=line,
+                        id=mol_id,
+                        reason="Conformer coordinates are 2D rather than 3D (require_3d=True)",
+                        severity="error",
+                    )
                 )
-            )
+            positions = np.asarray(conf.GetPositions(), dtype=np.float64)
+            if not np.all(np.isfinite(positions)):
+                issues.append(
+                    ValidationIssue(
+                        line=line,
+                        id=mol_id,
+                        reason="Conformer contains non-finite coordinates (NaN or Inf)",
+                        severity="error",
+                    )
+                )
         if any(atom.GetTotalNumHs() > 0 for atom in mol.GetAtoms()):
             issues.append(
                 ValidationIssue(
@@ -550,13 +563,18 @@ def validate_input(
             )
 
         first_non_none = next((item for item in inputs if item is not None), None)
+        expected_kind: type[Chem.Mol] | type[str] | None
         if isinstance(first_non_none, Chem.Mol):
             source_label = "<molecules>"
+            expected_kind = Chem.Mol
         elif isinstance(first_non_none, str):
             source_label = "<smiles>"
+            expected_kind = str
         else:
             source_label = "<sequence>"
+            expected_kind = None
 
+        seen_mol_ids: dict[str, int] = {}
         for idx, item in enumerate(inputs, start=1):
             if item is None:
                 issues.append(
@@ -569,6 +587,31 @@ def validate_input(
                 )
             elif isinstance(item, Chem.Mol):
                 mol_id = record_name(item) or None
+                if expected_kind is str:
+                    issues.append(
+                        ValidationIssue(
+                            line=idx,
+                            id=mol_id,
+                            reason="Mixed input types in sequence: expected str, got Mol",
+                            severity="error",
+                        )
+                    )
+                    continue
+                if mol_id is not None and not allow_duplicate_names:
+                    if mol_id in seen_mol_ids:
+                        issues.append(
+                            ValidationIssue(
+                                line=idx,
+                                id=mol_id,
+                                reason=(
+                                    "Duplicate molecule name "
+                                    f"(first seen at record #{seen_mol_ids[mol_id]})"
+                                ),
+                                severity="error",
+                            )
+                        )
+                    else:
+                        seen_mol_ids[mol_id] = idx
                 _validate_mol(
                     item,
                     line=idx,
@@ -580,6 +623,16 @@ def validate_input(
                     supports_open_shell=supports_open_shell,
                 )
             elif isinstance(item, str):
+                if expected_kind is Chem.Mol:
+                    issues.append(
+                        ValidationIssue(
+                            line=idx,
+                            id=None,
+                            reason="Mixed input types in sequence: expected Mol, got str",
+                            severity="error",
+                        )
+                    )
+                    continue
                 stripped = item.strip()
                 if not stripped:
                     issues.append(
