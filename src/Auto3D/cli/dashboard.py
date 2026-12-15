@@ -595,8 +595,8 @@ class PlainProgressReporter:
     def __init__(self, *, min_interval_s: float = 5.0) -> None:
         self._lock = threading.Lock()
         self._min_interval_s = max(0.0, float(min_interval_s))
-        self._last_progress_ts: float = 0.0
-        self._last_item_ts: float = 0.0
+        self._last_progress_ts: float = float("-inf")
+        self._last_item_ts: float = float("-inf")
 
     def on_event(self, event: RunEvent) -> None:
         """Emit concise, un-animated status milestones to ``error_console``."""
