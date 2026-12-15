@@ -7,11 +7,10 @@ from collections.abc import Iterable
 from rdkit import Chem
 from rdkit.Chem import rdmolops
 
-from Auto3D.domain.multiplicity import electron_count
+from Auto3D.domain.multiplicity import is_open_shell
 from Auto3D.engines.potentials.spec import PotentialSpec, format_elements
 from Auto3D.foundation.exceptions import ConfigurationError
 from Auto3D.foundation.logging import get_logger
-from Auto3D.foundation.properties import PropertyKey
 from Auto3D.io.records import record_name
 from Auto3D.io.results import ValidationIssue
 
@@ -23,28 +22,6 @@ __all__ = [
     "is_zwitterion",
     "validate_molecules",
 ]
-
-
-def _explicit_valid_multiplicity(mol: Chem.Mol) -> int | None:
-    """Return a valid explicit ``multiplicity`` property without mutating ``mol``."""
-    if not mol.HasProp(PropertyKey.MULTIPLICITY):
-        return None
-    try:
-        value = int(mol.GetProp(PropertyKey.MULTIPLICITY))
-    except (ValueError, TypeError):
-        return None
-    n_electrons = electron_count(mol)
-    if value < 1 or value > n_electrons + 1 or value % 2 == n_electrons % 2:
-        return None
-    return value
-
-
-def is_open_shell(mol: Chem.Mol) -> bool:
-    """Return True if ``mol`` has radical electrons or a valid explicit ``multiplicity > 1``."""
-    if any(atom.GetNumRadicalElectrons() > 0 for atom in mol.GetAtoms()):
-        return True
-    explicit = _explicit_valid_multiplicity(mol)
-    return explicit is not None and explicit > 1
 
 
 def is_zwitterion(mol: Chem.Mol) -> bool:

@@ -7,9 +7,11 @@ Pure stdlib + ``foundation`` + ``spec`` at module import time (zero top-level ``
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import os
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from Auto3D.engines.potentials.spec import (
     CacheStatus,
@@ -108,10 +110,53 @@ def _resolve_double_flag(
     )
 
 
+def _invoke_loader(
+    resolved: ResolvedPotential,
+    device: torch.device,
+    *,
+    compile_model: bool,
+    allow_unsafe_pickle: bool,
+) -> Potential:
+    loader = resolved.spec.loader
+    if resolved.is_custom_path:
+        return cast(
+            "Potential",
+            cast(Any, loader)(
+                resolved.canonical,
+                device,
+                compile_model=compile_model,
+                allow_unsafe_pickle=allow_unsafe_pickle,
+            ),
+        )
+    if allow_unsafe_pickle:
+        try:
+            sig = inspect.signature(loader)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "allow_unsafe_pickle" in sig.parameters
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        ):
+            return cast(
+                "Potential",
+                cast(Any, loader)(
+                    resolved.canonical,
+                    device,
+                    compile_model=compile_model,
+                    allow_unsafe_pickle=True,
+                ),
+            )
+    return cast(
+        "Potential",
+        loader(resolved.canonical, device, compile_model=compile_model),
+    )
+
+
 class PotentialRegistry:
     """Registry of built-in, family, plugin, and local-file neural network potentials."""
 
     def __init__(self, *, load_builtins: bool = True, load_plugins: bool = True) -> None:
+        self._lock = threading.RLock()
         self._registry: Registry[PotentialSpec, PotentialDisplay] = Registry(
             kind="potential",
             case_insensitive=True,
@@ -122,27 +167,29 @@ class PotentialRegistry:
         self._load_plugins = load_plugins
         self._builtins_loaded = False
         self._plugins_loaded = False
-        self._initializing = False
+        self._initializing_tid: int | None = None
 
     def _ensure_initialized(self) -> None:
-        if self._initializing:
-            return
-        if (not self._load_builtins or self._builtins_loaded) and (
-            not self._load_plugins or self._plugins_loaded
-        ):
-            return
-        self._initializing = True
-        try:
-            if self._load_builtins and not self._builtins_loaded:
-                self._builtins_loaded = True
-                from Auto3D.engines.potentials.backends import register_builtins
+        with self._lock:
+            tid = threading.get_ident()
+            if self._initializing_tid == tid:
+                return
+            if (not self._load_builtins or self._builtins_loaded) and (
+                not self._load_plugins or self._plugins_loaded
+            ):
+                return
+            self._initializing_tid = tid
+            try:
+                if self._load_builtins and not self._builtins_loaded:
+                    from Auto3D.engines.potentials.backends import register_builtins
 
-                register_builtins(self)
-            if self._load_plugins and not self._plugins_loaded:
-                self._plugins_loaded = True
-                self._discover_entry_points()
-        finally:
-            self._initializing = False
+                    register_builtins(self)
+                    self._builtins_loaded = True
+                if self._load_plugins and not self._plugins_loaded:
+                    self._discover_entry_points()
+                    self._plugins_loaded = True
+            finally:
+                self._initializing_tid = None
 
     def _discover_entry_points(self) -> None:
         for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP):
@@ -181,18 +228,18 @@ class PotentialRegistry:
 
     def register(self, spec: PotentialSpec, *, replace: bool = False) -> None:
         """Register a single :class:`PotentialSpec` (optionally replacing an existing entry)."""
-        self._ensure_initialized()
-        replaced_canonical: str | None = None
-        if replace and spec.name in self._registry:
-            replaced_canonical = self._registry.entry(spec.name).name
-        self._registry.register(
-            spec.name,
-            spec,
-            spec.display,
-            aliases=spec.aliases,
-            replace=replace,
-        )
-        if replace:
+        with self._lock:
+            self._ensure_initialized()
+            replaced_canonical: str | None = None
+            if replace and spec.name in self._registry:
+                replaced_canonical = self._registry.entry(spec.name).name
+            self._registry.register(
+                spec.name,
+                spec,
+                spec.display,
+                aliases=spec.aliases,
+                replace=replace,
+            )
             self._evict_builtin_cache(spec.name)
             if replaced_canonical is not None and replaced_canonical != spec.name:
                 self._evict_builtin_cache(replaced_canonical)
@@ -202,72 +249,76 @@ class PotentialRegistry:
 
         Returns True if an entry was removed, False if ``name`` was not registered.
         """
-        self._ensure_initialized()
-        canonical = self._registry.entry(name).name if name in self._registry else None
-        removed = self._registry.unregister(name)
-        if removed and canonical is not None:
-            self._evict_builtin_cache(canonical)
-        return removed
+        with self._lock:
+            self._ensure_initialized()
+            canonical = self._registry.entry(name).name if name in self._registry else None
+            removed = self._registry.unregister(name)
+            if removed and canonical is not None:
+                self._evict_builtin_cache(canonical)
+            return removed
 
     def register_family(self, family: PotentialFamily, *, replace: bool = False) -> None:
         """Register a dynamic :class:`PotentialFamily` (e.g. AIMNet2)."""
-        self._ensure_initialized()
-        prefix_key = family.prefix.casefold()
-        for idx, existing in enumerate(self._families):
-            if existing.prefix.casefold() == prefix_key:
-                if not replace:
-                    raise ConfigurationError(
-                        f"Potential family with prefix {family.prefix!r} is already registered."
-                    )
-                self._families[idx] = family
-                stale = [
-                    k
-                    for k in self._cache
-                    if k[0] == "builtin" and str(k[1]).casefold().startswith(prefix_key)
-                ]
-                for key in stale:
-                    del self._cache[key]
-                return
-        self._families.append(family)
+        with self._lock:
+            self._ensure_initialized()
+            prefix_key = family.prefix.casefold()
+            for idx, existing in enumerate(self._families):
+                if existing.prefix.casefold() == prefix_key:
+                    if not replace:
+                        raise ConfigurationError(
+                            f"Potential family with prefix {family.prefix!r} is already registered."
+                        )
+                    self._families[idx] = family
+                    stale = [
+                        k
+                        for k in self._cache
+                        if k[0] == "builtin" and str(k[1]).casefold().startswith(prefix_key)
+                    ]
+                    for key in stale:
+                        del self._cache[key]
+                    return
+            self._families.append(family)
 
     def unregister_family(self, prefix: str) -> bool:
         """Unregister a dynamic potential family by its ``prefix``."""
-        self._ensure_initialized()
-        prefix_key = prefix.casefold()
-        for idx, existing in enumerate(self._families):
-            if existing.prefix.casefold() == prefix_key:
-                del self._families[idx]
-                stale = [
-                    k
-                    for k in self._cache
-                    if k[0] == "builtin" and str(k[1]).casefold().startswith(prefix_key)
-                ]
-                for key in stale:
-                    del self._cache[key]
-                return True
-        return False
+        with self._lock:
+            self._ensure_initialized()
+            prefix_key = prefix.casefold()
+            for idx, existing in enumerate(self._families):
+                if existing.prefix.casefold() == prefix_key:
+                    del self._families[idx]
+                    stale = [
+                        k
+                        for k in self._cache
+                        if k[0] == "builtin" and str(k[1]).casefold().startswith(prefix_key)
+                    ]
+                    for key in stale:
+                        del self._cache[key]
+                    return True
+            return False
 
     def list_specs(self) -> list[PotentialSpec]:
         """Return featured family specs followed by registered single-backend specs."""
-        self._ensure_initialized()
-        specs: list[PotentialSpec] = []
-        seen: set[str] = set()
-        for family in self._families:
-            for spec in family.featured_specs():
-                key = spec.name.casefold()
-                if key in seen:
-                    continue
-                seen.add(key)
-                if spec.name in self._registry:
-                    specs.append(self._registry.entry(spec.name).value)
-                else:
-                    specs.append(spec)
-        for entry in self._registry.entries():
-            key = entry.name.casefold()
-            if key not in seen:
-                seen.add(key)
-                specs.append(entry.value)
-        return specs
+        with self._lock:
+            self._ensure_initialized()
+            specs: list[PotentialSpec] = []
+            seen: set[str] = set()
+            for family in self._families:
+                for spec in family.featured_specs():
+                    key = spec.name.casefold()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if spec.name in self._registry:
+                        specs.append(self._registry.entry(spec.name).value)
+                    else:
+                        specs.append(spec)
+            for entry in self._registry.entries():
+                key = entry.name.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    specs.append(entry.value)
+            return specs
 
     def _custom_resolved(self, name: str) -> ResolvedPotential:
         from Auto3D.engines.potentials.backends.custom import make_custom_spec
@@ -288,7 +339,7 @@ class PotentialRegistry:
         4. Bare filename in CWD (must be a regular file, never a directory).
         5. Otherwise raise :class:`ConfigurationError`.
         """
-        if not name or not name.strip():
+        if not isinstance(name, str) or not name.strip():
             raise ConfigurationError("Potential name must not be empty.")
 
         # 1. Explicit filesystem path.
@@ -302,22 +353,26 @@ class PotentialRegistry:
                 )
             raise ConfigurationError(f"Custom potential file {name!r} does not exist.")
 
-        self._ensure_initialized()
+        candidate = name.strip()
+        with self._lock:
+            self._ensure_initialized()
 
-        # 2. Registered single backends + aliases (case-insensitive).
-        if name in self._registry:
-            entry = self._registry.entry(name)
-            return ResolvedPotential(spec=entry.value, canonical=entry.name, is_custom_path=False)
-
-        # 3. Registered PotentialFamily instances (checked BEFORE CWD!).
-        for family in self._families:
-            family_spec = family.resolve(name)
-            if family_spec is not None:
+            # 2. Registered single backends + aliases (case-insensitive).
+            if candidate in self._registry:
+                entry = self._registry.entry(candidate)
                 return ResolvedPotential(
-                    spec=family_spec,
-                    canonical=family_spec.name,
-                    is_custom_path=False,
+                    spec=entry.value, canonical=entry.name, is_custom_path=False
                 )
+
+            # 3. Registered PotentialFamily instances (checked BEFORE CWD!).
+            for family in self._families:
+                family_spec = family.resolve(candidate)
+                if family_spec is not None:
+                    return ResolvedPotential(
+                        spec=family_spec,
+                        canonical=family_spec.name,
+                        is_custom_path=False,
+                    )
 
         # 4. Bare CWD filename (regular file only, never directories).
         cwd_path = Path(name)
@@ -363,6 +418,7 @@ class PotentialRegistry:
         use_cache: bool = True,
         dtype: Literal["float32", "float64"] | torch.dtype | None = None,
         double: bool = False,
+        allow_unsafe_pickle: bool = False,
     ) -> Potential:
         """Instantiate (or retrieve from cache) a :class:`Potential` for ``name``."""
         use_double = _resolve_double_flag(dtype, double)
@@ -376,6 +432,8 @@ class PotentialRegistry:
         if resolved.spec.dependency is not None:
             resolved.spec.dependency.require()
 
+        import torch
+
         from Auto3D.engines.potentials.protocol import (
             BaseAutogradPotential,
             verify_compiled_potential,
@@ -385,6 +443,9 @@ class PotentialRegistry:
         torch_device = resolve_single_device(device)
         device_key = str(torch_device)
         compile_flag = bool(compile_model)
+        allow_pickle_flag = bool(allow_unsafe_pickle)
+        expected_dtype = torch.float64 if use_double else torch.float32
+        deterministic_flag = bool(torch.are_deterministic_algorithms_enabled())
 
         file_identity = ""
         file_stamp: tuple[int, int, int] = (0, 0, 0)
@@ -404,26 +465,46 @@ class PotentialRegistry:
                 device_key,
                 compile_flag,
                 use_double,
+                allow_pickle_flag,
+                deterministic_flag,
             )
         else:
-            cache_key = ("builtin", resolved.canonical, device_key, compile_flag, use_double)
+            cache_key = (
+                "builtin",
+                resolved.canonical,
+                device_key,
+                compile_flag,
+                use_double,
+                deterministic_flag,
+            )
 
-        if use_cache and cache_key in self._cache:
-            return self._cache[cache_key]
+        if use_cache:
+            with self._lock:
+                cached = self._cache.get(cache_key)
+                if cached is not None:
+                    if getattr(cached, "dtype", expected_dtype) == expected_dtype:
+                        return cached
+                    del self._cache[cache_key]
 
         if resolved.spec.preflight is not None:
             resolved.spec.preflight(resolved.canonical, offline)
 
-        potential: Potential = resolved.spec.loader(
-            resolved.canonical,
+        potential: Potential = _invoke_loader(
+            resolved,
             torch_device,
             compile_model=compile_flag,
+            allow_unsafe_pickle=allow_pickle_flag,
         )
         if use_double:
             potential.to_double()
 
         if compile_flag and isinstance(potential, BaseAutogradPotential) and potential.is_compiled:
-            eager = resolved.spec.loader(resolved.canonical, torch_device, compile_model=False)
+            eager = _invoke_loader(
+                resolved,
+                torch_device,
+                compile_model=False,
+                allow_unsafe_pickle=allow_pickle_flag,
+            )
             if use_double:
                 eager.to_double()
             try:
@@ -444,24 +525,26 @@ class PotentialRegistry:
                 del eager
 
         if use_cache:
-            if resolved.is_custom_path:
-                stale_keys = [
-                    k
-                    for k in self._cache
-                    if k[0] == "custom"
-                    and k[1] == file_identity
-                    and k[3:] == cache_key[3:]
-                    and k[2] != file_stamp
-                ]
-                for stale_key in stale_keys:
-                    del self._cache[stale_key]
-            self._cache[cache_key] = potential
+            with self._lock:
+                if resolved.is_custom_path:
+                    stale_keys = [
+                        k
+                        for k in self._cache
+                        if k[0] == "custom"
+                        and k[1] == file_identity
+                        and k[3:] == cache_key[3:]
+                        and k[2] != file_stamp
+                    ]
+                    for stale_key in stale_keys:
+                        del self._cache[stale_key]
+                self._cache[cache_key] = potential
 
         return potential
 
     def clear_cache(self) -> None:
         """Release all cached potential instances."""
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
 
 POTENTIALS: PotentialRegistry = PotentialRegistry()
@@ -496,6 +579,7 @@ def create_potential(
     use_cache: bool = True,
     dtype: Literal["float32", "float64"] | torch.dtype | None = None,
     double: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> Potential:
     """Create or retrieve a cached :class:`Potential` instance."""
     return POTENTIALS.create(
@@ -506,6 +590,7 @@ def create_potential(
         use_cache=use_cache,
         dtype=dtype,
         double=double,
+        allow_unsafe_pickle=allow_unsafe_pickle,
     )
 
 

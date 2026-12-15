@@ -83,8 +83,9 @@ class RDKitTautomerBackend:
         enumerator.SetRemoveSp3Stereo(False)
         enumerator.SetRemoveBondStereo(False)
 
-        label = name.strip() or record_name(mol) or str(Chem.MolToSmiles(mol))
-        result = enumerator.Enumerate(mol)
+        work = Chem.RemoveHs(mol)
+        label = name.strip() or record_name(mol) or str(Chem.MolToSmiles(work))
+        result = enumerator.Enumerate(work)
         if result.status != rdMolStandardize.TautomerEnumeratorStatus.Completed:
             logger.warning(
                 "Tautomer enumeration for %r did not complete (status=%s, %d tautomers); "
@@ -97,7 +98,7 @@ class RDKitTautomerBackend:
         core_atoms = {int(idx) for idx in result.modifiedAtoms}
         try:
             tautomers = apply_tautomer_stereo_policy(
-                mol,
+                work,
                 list(result),
                 core_atoms,
                 name=label,

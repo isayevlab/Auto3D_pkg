@@ -18,6 +18,9 @@ class _BatchPotential(Protocol):
     @property
     def spec(self) -> PotentialSpec: ...
 
+    @property
+    def dtype(self) -> torch.dtype: ...
+
     def encode_species(self, atomic_numbers: Sequence[int]) -> list[int]: ...
 
 
@@ -94,13 +97,15 @@ class MolecularBatch:
         from Auto3D.domain.multiplicity import resolve_multiplicity
 
         caps = potential.spec.capabilities
+        raw_dtype = getattr(potential, "dtype", torch.float32)
+        float_dtype = raw_dtype if isinstance(raw_dtype, torch.dtype) else torch.float32
         batch_size = len(mols)
         max_atoms = max(mol.GetNumAtoms() for mol in mols)
 
         coords_cpu = torch.full(
             (batch_size, max_atoms, 3),
             float(caps.coord_pad),
-            dtype=torch.float32,
+            dtype=float_dtype,
         )
         species_cpu = torch.full(
             (batch_size, max_atoms),
@@ -114,7 +119,7 @@ class MolecularBatch:
         for i, mol in enumerate(mols):
             n = mol.GetNumAtoms()
             conf = mol.GetConformer()
-            coords_cpu[i, :n] = torch.as_tensor(conf.GetPositions(), dtype=torch.float32)
+            coords_cpu[i, :n] = torch.as_tensor(conf.GetPositions(), dtype=float_dtype)
 
             encoded = potential.encode_species([int(a.GetAtomicNum()) for a in mol.GetAtoms()])
             species_cpu[i, :n] = torch.tensor(encoded, dtype=torch.long)
@@ -123,11 +128,11 @@ class MolecularBatch:
             charges_list.append(float(rdmolops.GetFormalCharge(mol)))
             mults_list.append(float(resolve_multiplicity(mol, warn_open_shell=False)))
 
-        charges_cpu = torch.tensor(charges_list, dtype=torch.float32)
+        charges_cpu = torch.tensor(charges_list, dtype=float_dtype)
         mults_tensor: torch.Tensor | None = (
             None
             if all(m == 1.0 for m in mults_list)
-            else torch.tensor(mults_list, dtype=torch.float32).to(device)
+            else torch.tensor(mults_list, dtype=float_dtype).to(device)
         )
 
         return cls(
@@ -175,6 +180,10 @@ class MolecularBatch:
         """Return a sub-batch indexed along the molecule axis via sync-free ``index_select``."""
         if idx.ndim != 1:
             raise ValueError(f"idx must be 1-D, got shape {tuple(idx.shape)}.")
+        if idx.dtype == torch.bool or idx.is_floating_point() or idx.is_complex():
+            raise ValueError(
+                f"MolecularBatch.select expects an integer index tensor, got dtype={idx.dtype}."
+            )
         idx_long = idx.to(device=self.coords.device, dtype=torch.long)
         return MolecularBatch(
             coords=self.coords.index_select(0, idx_long),

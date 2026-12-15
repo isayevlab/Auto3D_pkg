@@ -194,8 +194,9 @@ class NativeBFGSRelaxer:
 
     Uses initial Hessian ``H_0 = alpha * I`` (``alpha = 70.0`` eV/A^2), per-atom
     step cap ``maxstep = 0.2`` A, standard rank-2 BFGS secant updates guarded by
-    ``dr @ df > 1e-12``, and resets ``H`` to ``alpha * I`` on non-positive-definite
-    curvature or spectra.
+    scale-invariant Cauchy-Schwarz curvature thresholds, and resets ``H`` to
+    ``alpha * I`` on non-positive-definite curvature, non-finite updates, or
+    non-positive-definite spectra.
     """
 
     alpha: float = DEFAULT_BFGS_ALPHA
@@ -279,11 +280,21 @@ class NativeBFGSRelaxer:
                 curvature = float(np.dot(dr, df))
                 h_dr = hessian @ dr
                 denom_h = float(np.dot(dr, h_dr))
-                if curvature > _CURVATURE_TOL and denom_h > _CURVATURE_TOL:
+                dr_norm = float(np.linalg.norm(dr))
+                df_norm = float(np.linalg.norm(df))
+                hdr_norm = float(np.linalg.norm(h_dr))
+                if (
+                    dr_norm > 0.0
+                    and df_norm > 0.0
+                    and curvature > _CURVATURE_TOL * dr_norm * df_norm
+                    and denom_h > _CURVATURE_TOL * dr_norm * hdr_norm
+                ):
                     hessian = (
                         hessian + np.outer(df, df) / curvature - np.outer(h_dr, h_dr) / denom_h
                     )
                     hessian = 0.5 * (hessian + hessian.T)
+                    if not np.all(np.isfinite(hessian)):
+                        hessian = self.alpha * eye
                 elif curvature <= 0.0 or denom_h <= 0.0:
                     hessian = self.alpha * eye
 

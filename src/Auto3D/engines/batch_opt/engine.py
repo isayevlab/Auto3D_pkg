@@ -229,9 +229,9 @@ def _step_active_subset(
     fmax_out = torch.where(finite, fmax_raw, nan_f)
 
     # Use torch.where (not torch.minimum) so NaN fmax never poisons smallest_fmax.
-    fmax_f32 = fmax_out.to(smallest_fmax.dtype)
-    fmax_reduced = fmax_f32 < smallest_fmax
-    smallest_fmax_next = torch.where(fmax_reduced, fmax_f32, smallest_fmax)
+    fmax_cmp = fmax_out.to(smallest_fmax.dtype)
+    fmax_reduced = fmax_cmp < smallest_fmax
+    smallest_fmax_next = torch.where(fmax_reduced, fmax_cmp, smallest_fmax)
     osc_updated = torch.where(
         fmax_reduced,
         torch.zeros_like(oscillating_count),
@@ -292,6 +292,9 @@ def _recompute_final_energy_and_fmax(
     batch: MolecularBatch,
     state: OptimizationState,
     evaluator: BatchedEvaluator,
+    *,
+    force_tol: float,
+    steps_run: int,
 ) -> None:
     """Re-evaluate energy and fmax at final coordinates over ``~non_finite`` rows only."""
     finite_idx = torch.nonzero(~state.non_finite, as_tuple=True)[0]
@@ -319,21 +322,22 @@ def _recompute_final_energy_and_fmax(
     state.non_finite.index_copy_(0, finite_idx, non_finite_final.to(state.non_finite.dtype))
 
     prev_converged = state.converged.index_select(0, finite_idx)
-    state.converged.index_copy_(
-        0, finite_idx, (prev_converged & finite_final).to(state.converged.dtype)
-    )
     prev_oscillating = state.oscillating.index_select(0, finite_idx)
+    newly_converged = (
+        (~prev_converged) & (~prev_oscillating) & finite_final & (fmax_raw <= force_tol)
+    )
+    final_converged = (prev_converged & finite_final) | newly_converged
+    state.converged.index_copy_(0, finite_idx, final_converged.to(state.converged.dtype))
     state.oscillating.index_copy_(
         0, finite_idx, (prev_oscillating & finite_final).to(state.oscillating.dtype)
     )
     prev_step = state.converged_step.index_select(0, finite_idx)
-    state.converged_step.index_copy_(
-        0,
-        finite_idx,
-        torch.where(finite_final, prev_step, torch.full_like(prev_step, -1)).to(
-            state.converged_step.dtype
-        ),
+    step_out = torch.where(
+        newly_converged,
+        torch.full_like(prev_step, steps_run),
+        torch.where(finite_final, prev_step, torch.full_like(prev_step, -1)),
     )
+    state.converged_step.index_copy_(0, finite_idx, step_out.to(state.converged_step.dtype))
 
 
 def optimize_batch(
@@ -357,13 +361,13 @@ def optimize_batch(
     state = OptimizationState(
         coords=batch.coords.detach().clone(),
         energies=torch.full((n_mols,), float("nan"), dtype=torch.float64, device=device),
-        fmax=torch.full((n_mols,), float("nan"), dtype=torch.float32, device=device),
+        fmax=torch.full((n_mols,), float("nan"), dtype=torch.float64, device=device),
         converged=torch.zeros(n_mols, dtype=torch.bool, device=device),
         oscillating=torch.zeros(n_mols, dtype=torch.bool, device=device),
         non_finite=torch.zeros(n_mols, dtype=torch.bool, device=device),
         oscillating_count=torch.zeros(n_mols, dtype=torch.long, device=device),
         converged_step=torch.full((n_mols,), -1, dtype=torch.long, device=device),
-        smallest_fmax=torch.full((n_mols,), float("inf"), dtype=torch.float32, device=device),
+        smallest_fmax=torch.full((n_mols,), float("inf"), dtype=torch.float64, device=device),
     )
 
     if n_mols == 0:
@@ -432,7 +436,13 @@ def optimize_batch(
         if active_idx.numel() == 0:
             break
 
-    _recompute_final_energy_and_fmax(batch, state, evaluator)
+    _recompute_final_energy_and_fmax(
+        batch,
+        state,
+        evaluator,
+        force_tol=config.force_tol,
+        steps_run=steps_run,
+    )
     _emit_progress(
         state,
         progress_cb,
@@ -444,7 +454,8 @@ def optimize_batch(
         max_steps=max_steps,
     )
 
-    if active_idx.numel() > 0:
+    still_unconverged = ~(state.converged | state.oscillating | state.non_finite)
+    if bool(still_unconverged.any()):
         logger.info("Reached maximum optimization steps (%d):", max_steps)
     else:
         logger.info("Optimization finished at step %d:", steps_run)

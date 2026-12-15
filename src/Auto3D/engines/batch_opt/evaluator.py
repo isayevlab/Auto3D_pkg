@@ -82,7 +82,15 @@ class BatchedEvaluator:
                 raise
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        return build()
+        try:
+            return build()
+        except RuntimeError as exc:
+            if not is_oom_error(exc):
+                raise
+            raise OptimizationError(
+                f"Out of memory while assembling sub-batch outputs ({exc}); "
+                "lower batch_atoms or memory budget."
+            ) from exc
 
     def _run_in_sub_batches(
         self,
@@ -136,7 +144,7 @@ class BatchedEvaluator:
                         f"A single molecule with {n_atoms} atoms exhausted GPU memory even at "
                         "batch size 1. Reduce batch_atoms or use a smaller potential."
                     )
-                bsize = max(1, min(bsize // 2, sub_len))
+                bsize = max(1, min(bsize // 2, max(1, sub_len // 2)))
                 self._bsize_by_n[n_atoms] = bsize
                 logger.warning(
                     "CUDA out of memory at %d molecules x %d atoms; continuing at %d "
@@ -199,7 +207,8 @@ class BatchedEvaluator:
             return torch.empty((0,), dtype=torch.float64, device=batch.coords.device)
 
         def _compute(sub: MolecularBatch) -> torch.Tensor:
-            return self.potential.energy(sub).detach()
+            with torch.no_grad():
+                return self.potential.energy(sub).detach()
 
         results = self._run_in_sub_batches(batch, _compute, placeholder=None)
         energies_out = (

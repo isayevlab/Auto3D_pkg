@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Final
 
@@ -13,7 +14,7 @@ from Auto3D.foundation.config import TautomerConfig
 from Auto3D.foundation.events import EventSink, ItemProgressEvent, StageId
 from Auto3D.foundation.exceptions import ConfigurationError, DependencyError
 from Auto3D.foundation.logging import get_logger
-from Auto3D.io.smi import combine_smi, hash_taut_smi, iter_smi_records
+from Auto3D.io.smi import hash_taut_smi, iter_smi_records, write_smi_records
 
 logger = get_logger(__name__)
 
@@ -79,21 +80,40 @@ def _emit_tautomer_progress(
         logger.debug("OEChem tautomer event sink raised; ignoring.", exc_info=True)
 
 
+def _canonicalize_smiles(smiles: str) -> str | None:
+    """Parse ``smiles`` with RDKit, strip removable explicit Hs, and return canonical SMILES."""
+    rd_mol = Chem.MolFromSmiles(smiles)
+    if rd_mol is None:
+        return None
+    clean = Chem.RemoveHs(rd_mol)
+    return str(Chem.MolToSmiles(clean, isomericSmiles=True))
+
+
 class OEChemTautomerBackend:
     """OpenEye ``OEGetReasonableTautomers`` backend with optional pH ~7.4 pKa normalization."""
 
     name: str = "oechem"
 
     def preflight(self, config: TautomerConfig) -> None:
-        """Verify OEChem options, OpenEye toolkit import, and ``OE_LICENSE`` availability."""
+        """Verify OEChem options, OpenEye toolkit import, and license availability."""
         _resolve_pka_norm(config)
-        _import_openeye_tautomer()
+        _oechem, oequacpac = _import_openeye_tautomer()
         if not os.environ.get("OE_LICENSE", "").strip():
             raise DependencyError(
                 "OEChem tautomer backend requires the OE_LICENSE environment variable.",
                 package="openeye",
                 install_hint=(
                     "Set OE_LICENSE to your OpenEye license file path, or use backend='rdkit'."
+                ),
+            )
+        is_licensed = getattr(oequacpac, "OEQuacPacIsLicensed", None)
+        if callable(is_licensed) and not is_licensed():
+            raise DependencyError(
+                "OpenEye QuacPac is not licensed (OEQuacPacIsLicensed() returned False).",
+                package="openeye",
+                install_hint=(
+                    "Verify that OE_LICENSE points to a valid, unexpired OpenEye QuacPac license, "
+                    "or use backend='rdkit'."
                 ),
             )
 
@@ -116,7 +136,8 @@ class OEChemTautomerBackend:
                 "has no effect and OEChem outputs are returned unchanged."
             )
 
-        input_smi = str(Chem.MolToSmiles(mol, isomericSmiles=True))
+        work = Chem.RemoveHs(mol)
+        input_smi = str(Chem.MolToSmiles(work, isomericSmiles=True))
         label = name.strip() or input_smi
         oe_mol = oechem.OEGraphMol()
         if not oechem.OESmilesToMol(oe_mol, input_smi):
@@ -133,24 +154,28 @@ class OEChemTautomerBackend:
             return []
 
         taut_opts = oequacpac.OETautomerOptions()
-        results: list[Chem.Mol] = []
-        seen_smiles: set[str] = set()
-        if not pka_norm:
-            canonical_in = str(Chem.MolToSmiles(mol))
-            seen_smiles.add(canonical_in)
-            results.append(Chem.Mol(mol))
-
+        oe_tautomers: list[tuple[str, Chem.Mol]] = []
         for taut in oequacpac.OEGetReasonableTautomers(oe_mol, taut_opts, pka_norm):
             taut_smi = str(oechem.OEMolToSmiles(taut))
             rd_mol = Chem.MolFromSmiles(taut_smi)
             if rd_mol is None:
                 logger.warning("RDKit could not parse OEChem tautomer %r.", taut_smi)
                 continue
-            canonical = str(Chem.MolToSmiles(rd_mol))
-            if canonical in seen_smiles:
-                continue
-            seen_smiles.add(canonical)
-            results.append(rd_mol)
+            clean = Chem.RemoveHs(rd_mol)
+            canonical = str(Chem.MolToSmiles(clean, isomericSmiles=True))
+            oe_tautomers.append((canonical, clean))
+
+        results: list[Chem.Mol] = []
+        seen_smiles: set[str] = set()
+        if oe_tautomers:
+            if not pka_norm:
+                seen_smiles.add(input_smi)
+                results.append(Chem.Mol(work))
+            for canonical, clean in oe_tautomers:
+                if canonical in seen_smiles:
+                    continue
+                seen_smiles.add(canonical)
+                results.append(clean)
 
         _emit_tautomer_progress(
             on_event,
@@ -159,7 +184,7 @@ class OEChemTautomerBackend:
             succeeded=1 if results else 0,
             failed=0 if results else 1,
             current_id=label,
-            detail=f"{len(results)} tautomer(s)",
+            detail=f"{len(results)} tautomer(s)" if results else "no tautomers generated",
         )
         return results
 
@@ -194,6 +219,8 @@ class OEChemTautomerBackend:
         completed = 0
         succeeded = 0
         failed = 0
+        seen_by_name: dict[str, set[str]] = defaultdict(set)
+        dedup_records: list[tuple[str, str]] = []
 
         with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".oetaut_") as tmp_dir:
             tmp_root = Path(tmp_dir)
@@ -201,23 +228,58 @@ class OEChemTautomerBackend:
 
             ifs = oechem.oemolistream()
             ofs = oechem.oemolostream()
-            ifs.open(str(src))
-            ofs.open(str(raw_out))
+            if not ifs.open(str(src)):
+                raise OSError(f"OpenEye failed to open input stream {str(src)!r}.")
+            if not ofs.open(str(raw_out)):
+                ifs.close()
+                raise OSError(f"OpenEye failed to open output stream {str(raw_out)!r}.")
             taut_opts = oequacpac.OETautomerOptions()
             try:
                 for mol in ifs.GetOEGraphMols():
-                    mol_title = str(mol.GetTitle()) if hasattr(mol, "GetTitle") else ""
-                    n_tauts = 0
+                    raw_title = str(mol.GetTitle()).strip() if hasattr(mol, "GetTitle") else ""
+                    mol_title = raw_title or f"mol_{completed}"
+                    oe_tautomers: list[str] = []
                     for tautomer in oequacpac.OEGetReasonableTautomers(mol, taut_opts, pka_norm):
                         oechem.OEWriteMolecule(ofs, tautomer)
-                        n_tauts += 1
+                        raw_taut_smi = str(oechem.OEMolToSmiles(tautomer))
+                        canon_taut = _canonicalize_smiles(raw_taut_smi)
+                        if canon_taut is None:
+                            logger.warning(
+                                "RDKit could not parse OEChem tautomer %r for %r.",
+                                raw_taut_smi,
+                                mol_title,
+                            )
+                            continue
+                        oe_tautomers.append(canon_taut)
+
                     completed += 1
-                    if n_tauts > 0 or not pka_norm:
-                        succeeded += 1
-                        detail = f"{n_tauts} tautomer(s)"
-                    else:
+                    if not oe_tautomers:
                         failed += 1
                         detail = "no tautomers generated"
+                    else:
+                        candidates: list[str] = []
+                        if not pka_norm:
+                            raw_in_smi = str(oechem.OEMolToSmiles(mol))
+                            canon_in = _canonicalize_smiles(raw_in_smi)
+                            if canon_in is not None:
+                                candidates.append(canon_in)
+                            else:
+                                logger.warning(
+                                    "RDKit could not parse input molecule %r (%r).",
+                                    mol_title,
+                                    raw_in_smi,
+                                )
+                        candidates.extend(oe_tautomers)
+                        mol_seen = seen_by_name[mol_title]
+                        mol_unique = 0
+                        for smi in candidates:
+                            if smi in mol_seen:
+                                continue
+                            mol_seen.add(smi)
+                            dedup_records.append((smi, mol_title))
+                            mol_unique += 1
+                        succeeded += 1
+                        detail = f"{mol_unique} tautomer(s)"
                     _emit_tautomer_progress(
                         on_event,
                         completed=completed,
@@ -231,14 +293,9 @@ class OEChemTautomerBackend:
                 ofs.close()
                 ifs.close()
 
-            if not pka_norm:
-                merged = tmp_root / "merged.smi"
-                combine_smi([src, raw_out], merged)
-                final_source = merged
-            else:
-                final_source = raw_out
-
-            return hash_taut_smi(final_source, dst)
+            dedup_out = tmp_root / "dedup.smi"
+            write_smi_records(dedup_out, dedup_records)
+            return hash_taut_smi(dedup_out, dst)
 
 
 __all__ = ["OEChemTautomerBackend"]

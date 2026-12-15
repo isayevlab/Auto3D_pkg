@@ -222,28 +222,43 @@ class BaseAutogradPotential:
         return self._energy_graph(batch)
 
     def energy(self, batch: MolecularBatch) -> torch.Tensor:
-        """Compute energies (eV) preserving caller dtype and autograd graph connectivity."""
-        energies = self._eval_energy_graph(batch)
-        validate_energies(energies, coords=batch.coords, atom_mask=batch.atom_mask)
+        """Compute energies (eV), casting inputs to active weight dtype while preserving autograd."""
+        eval_batch = batch
+        if (
+            batch.coords.dtype != self._dtype
+            or batch.charges.dtype != self._dtype
+            or (batch.mults is not None and batch.mults.dtype != self._dtype)
+        ):
+            eval_batch = MolecularBatch(
+                coords=batch.coords.to(self._dtype),
+                species=batch.species,
+                charges=batch.charges.to(self._dtype),
+                atom_mask=batch.atom_mask,
+                mults=None if batch.mults is None else batch.mults.to(self._dtype),
+            )
+        energies = self._eval_energy_graph(eval_batch)
+        validate_energies(energies, coords=eval_batch.coords, atom_mask=eval_batch.atom_mask)
         return energies
 
     def energy_and_forces(self, batch: MolecularBatch) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute energies (eV) and autograd forces (eV/A), zeroing padded force slots."""
         input_dtype = batch.coords.dtype
-        coords_in = batch.coords.to(self._dtype)
-        if not coords_in.requires_grad:
-            coords_in = coords_in.detach().requires_grad_(True)
-        charges_in = batch.charges.to(self._dtype)
-        eval_batch = MolecularBatch(
-            coords=coords_in,
-            species=batch.species,
-            charges=charges_in,
-            atom_mask=batch.atom_mask,
-            mults=batch.mults,
-        )
-        energies = self._eval_energy_graph(eval_batch)
-        grad = torch.autograd.grad((energies.sum(),), (coords_in,), create_graph=False)[0]
-        forces = -grad
+        with torch.enable_grad():
+            coords_in = batch.coords.to(self._dtype)
+            if not coords_in.requires_grad:
+                coords_in = coords_in.detach().requires_grad_(True)
+            charges_in = batch.charges.to(self._dtype)
+            mults_in = None if batch.mults is None else batch.mults.to(self._dtype)
+            eval_batch = MolecularBatch(
+                coords=coords_in,
+                species=batch.species,
+                charges=charges_in,
+                atom_mask=batch.atom_mask,
+                mults=mults_in,
+            )
+            energies = self._eval_energy_graph(eval_batch)
+            grad = torch.autograd.grad((energies.sum(),), (coords_in,), create_graph=False)[0]
+        forces = -grad.detach()
         mask = batch.atom_mask.to(device=forces.device, dtype=torch.bool)
         forces = forces.masked_fill(~mask.unsqueeze(-1), 0.0)
         validate_outputs(energies, forces, coords=coords_in, atom_mask=mask)

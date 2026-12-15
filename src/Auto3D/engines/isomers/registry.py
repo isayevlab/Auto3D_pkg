@@ -32,18 +32,35 @@ TAUTOMER_BACKENDS: Registry[TautomerBackendFactory, str | None] = Registry(
 )
 
 
+def _require_str_name(kind: str, name: object) -> str:
+    if not isinstance(name, str):
+        raise ConfigurationError(f"{kind} name must be a string, got {type(name).__name__}.")
+    return name.strip()
+
+
 def _normalize_registration_names(
     kind: str,
     name: str,
     aliases: Sequence[str],
 ) -> tuple[str, tuple[str, ...]]:
-    canonical = name.strip()
+    canonical = _require_str_name(kind, name)
     if not canonical:
         raise ConfigurationError(f"{kind} name must not be empty.")
-    alias_tuple = tuple(alias.strip() for alias in aliases)
-    if any(not alias for alias in alias_tuple):
-        raise ConfigurationError(f"{kind} aliases must not be empty.")
-    return canonical, alias_tuple
+    if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
+        raise ConfigurationError(
+            f"{kind} aliases must be a sequence of strings, got {type(aliases).__name__}."
+        )
+    normalized: list[str] = []
+    for alias in aliases:
+        if not isinstance(alias, str):
+            raise ConfigurationError(
+                f"{kind} aliases must contain only strings, got {type(alias).__name__}."
+            )
+        stripped = alias.strip()
+        if not stripped:
+            raise ConfigurationError(f"{kind} aliases must not be empty.")
+        normalized.append(stripped)
+    return canonical, tuple(normalized)
 
 
 def register_isomer_backend(
@@ -72,7 +89,7 @@ def register_isomer_backend(
 
 def unregister_isomer_backend(name: str) -> bool:
     """Remove the isomer backend registered under ``name`` (or alias)."""
-    return ISOMER_BACKENDS.unregister(name.strip())
+    return ISOMER_BACKENDS.unregister(_require_str_name("Isomer backend", name))
 
 
 def list_isomer_backends() -> tuple[str, ...]:
@@ -82,7 +99,10 @@ def list_isomer_backends() -> tuple[str, ...]:
 
 def create_isomer_backend(name: str) -> IsomerBackend:
     """Instantiate the isomer backend registered under ``name``."""
-    factory = cast("Callable[[], IsomerBackend]", ISOMER_BACKENDS.resolve(name.strip()))
+    factory = cast(
+        "Callable[[], IsomerBackend]",
+        ISOMER_BACKENDS.resolve(_require_str_name("Isomer backend", name)),
+    )
     return factory()
 
 
@@ -112,7 +132,7 @@ def register_tautomer_backend(
 
 def unregister_tautomer_backend(name: str) -> bool:
     """Remove the tautomer backend registered under ``name`` (or alias)."""
-    return TAUTOMER_BACKENDS.unregister(name.strip())
+    return TAUTOMER_BACKENDS.unregister(_require_str_name("Tautomer backend", name))
 
 
 def list_tautomer_backends() -> tuple[str, ...]:
@@ -122,7 +142,10 @@ def list_tautomer_backends() -> tuple[str, ...]:
 
 def create_tautomer_backend(name: str) -> TautomerBackend:
     """Instantiate the tautomer backend registered under ``name``."""
-    factory = cast("Callable[[], TautomerBackend]", TAUTOMER_BACKENDS.resolve(name.strip()))
+    factory = cast(
+        "Callable[[], TautomerBackend]",
+        TAUTOMER_BACKENDS.resolve(_require_str_name("Tautomer backend", name)),
+    )
     return factory()
 
 

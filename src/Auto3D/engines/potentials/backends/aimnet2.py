@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import os
 import sys
 from collections.abc import Sequence
@@ -156,8 +157,8 @@ _FAMILY_DISPLAY: Final[dict[str, PotentialDisplay]] = {
 def _model_cache_dir() -> str:
     """Resolve AIMNet2 cache directory without creating it."""
     env_dir = os.environ.get("AIMNET_CACHE_DIR")
-    if env_dir is not None:
-        return env_dir
+    if env_dir and env_dir.strip():
+        return env_dir.strip()
     return str(Path.home() / ".cache" / "aimnet")
 
 
@@ -466,7 +467,20 @@ class AIMNet2Potential:
         from aimnet.calculators import AIMNet2Calculator
 
         target = torch.device("cpu") if device is None else device
-        calc: Any = AIMNet2Calculator(model_name, device=target, compile_model=compile_model)
+        calc_kwargs: dict[str, Any] = {
+            "device": target,
+            "compile_model": compile_model,
+        }
+        try:
+            init_sig = inspect.signature(AIMNet2Calculator.__init__)
+        except (TypeError, ValueError):
+            init_sig = None
+        if init_sig is not None and (
+            "deterministic" in init_sig.parameters
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in init_sig.parameters.values())
+        ):
+            calc_kwargs["deterministic"] = bool(torch.are_deterministic_algorithms_enabled())
+        calc: Any = AIMNet2Calculator(model_name, **calc_kwargs)
         for param in calc.model.parameters():
             param.requires_grad_(False)
         calc.model.eval()
@@ -546,7 +560,17 @@ class AIMNet2Potential:
             ) from exc
         return result
 
+    @staticmethod
+    def _require_nonempty_molecules(batch: MolecularBatch) -> None:
+        if batch.batch_size > 0 and (
+            batch.max_atoms == 0 or not bool(batch.atom_mask.any(dim=1).all())
+        ):
+            raise ValueError(
+                "AIMNet2 requires every molecule in a batch to have at least one atom."
+            )
+
     def _prepare_ragged(self, batch: MolecularBatch) -> tuple[dict[str, torch.Tensor], RaggedBatch]:
+        self._require_nonempty_molecules(batch)
         ragged = batch.to_ragged()
         data = self._with_spin(
             {
@@ -564,13 +588,14 @@ class AIMNet2Potential:
 
         from Auto3D.engines.potentials.protocol import validate_outputs
 
-        data, ragged = self._prepare_ragged(batch)
-        result = self._run_calculator(data, forces=True)
+        with torch.enable_grad():
+            data, ragged = self._prepare_ragged(batch)
+            result = self._run_calculator(data, forces=True)
         energies = result["energy"].reshape(-1).to(torch.float64)
         forces_flat = result["forces"].reshape(-1, 3)
         forces = batch.scatter_forces(forces_flat, flat_indices=ragged.flat_indices)
         validate_outputs(energies, forces, coords=ragged.coords)
-        return energies.detach(), forces
+        return energies.detach(), forces.detach()
 
     def energy(self, batch: MolecularBatch) -> torch.Tensor:
         """Compute energies (eV, float64) via ``forces=False`` preserving autograd connectivity."""
@@ -592,17 +617,19 @@ class AIMNet2Potential:
             raise ValueError(
                 f"analytic_hessian requires batch_size=1, got batch_size={batch.batch_size}."
             )
-        coords = batch.coords
-        species = batch.species
-        if not bool(batch.atom_mask.all()):
-            mask = batch.atom_mask[0].to(device=coords.device, dtype=torch.bool)
-            coords = coords[:, mask, :]
-            species = species[:, mask]
-        data = self._with_spin(
-            {"coord": coords, "numbers": species, "charge": batch.charges},
-            batch.mults,
-        )
-        result = self._run_calculator(data, hessian=True)
+        self._require_nonempty_molecules(batch)
+        with torch.enable_grad():
+            coords = batch.coords
+            species = batch.species
+            if not bool(batch.atom_mask.all()):
+                mask = batch.atom_mask[0].to(device=coords.device, dtype=torch.bool)
+                coords = coords[:, mask, :]
+                species = species[:, mask]
+            data = self._with_spin(
+                {"coord": coords, "numbers": species, "charge": batch.charges},
+                batch.mults,
+            )
+            result = self._run_calculator(data, hessian=True)
         hessian = result["hessian"]
         if not bool(torch.isfinite(hessian).all()):
             raise NumericalError(f"{self._model_name} produced a non-finite analytic Hessian.")

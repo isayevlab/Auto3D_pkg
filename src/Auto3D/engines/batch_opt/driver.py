@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final
@@ -67,10 +68,15 @@ def make_size_buckets(
     molecule would exceed ``max_count`` or ``size_factor`` times the bucket's smallest
     molecule. Every index ``0..len(mols)-1`` appears in exactly one bucket.
     """
-    if max_count < 1:
-        raise ValueError(f"max_count must be >= 1, got {max_count}.")
-    if size_factor < 1.0:
-        raise ValueError(f"size_factor must be >= 1.0, got {size_factor}.")
+    if isinstance(max_count, bool) or not isinstance(max_count, int) or max_count < 1:
+        raise ValueError(f"max_count must be an integer >= 1, got {max_count!r}.")
+    if (
+        isinstance(size_factor, bool)
+        or not isinstance(size_factor, (int, float))
+        or not math.isfinite(size_factor)
+        or size_factor < 1.0
+    ):
+        raise ValueError(f"size_factor must be finite and >= 1.0, got {size_factor!r}.")
 
     order = sorted(range(len(mols)), key=lambda i: mols[i].GetNumAtoms())
     buckets: list[list[int]] = []
@@ -219,6 +225,7 @@ def optimize_mols(
     noted_drawn_closed = False
 
     has_progress_listener = progress_cb is not None or on_event is not None
+    done_total = 0
     done_converged = 0
     done_dropped = 0
     done_non_finite = 0
@@ -235,6 +242,7 @@ def optimize_mols(
 
         bucket_progress_cb: Callable[[ProgressEvent], None] | None = None
         if has_progress_listener:
+            remaining_future = total_all - done_total - len(bucket)
 
             def _emit_chunk_progress(
                 ev: ProgressEvent,
@@ -242,6 +250,7 @@ def optimize_mols(
                 _done_conv: int = done_converged,
                 _done_drop: int = done_dropped,
                 _done_nf: int = done_non_finite,
+                _remaining_future: int = remaining_future,
                 _bucket_idx: int = bucket_idx,
             ) -> None:
                 conv = _done_conv + ev.converged
@@ -253,7 +262,7 @@ def optimize_mols(
                     total=total_all,
                     converged=conv,
                     dropped=drop,
-                    active=max(0, total_all - conv - drop - nf),
+                    active=_remaining_future + ev.active,
                     non_finite=nf,
                     device=effective_device,
                     bucket=_bucket_idx,
@@ -286,6 +295,7 @@ def optimize_mols(
         b_osc: list[bool] = res.oscillating.cpu().tolist()
         b_nf: list[bool] = res.non_finite.cpu().tolist()
 
+        done_total += len(bucket)
         done_converged += sum(b_conv)
         done_dropped += sum(b_osc)
         done_non_finite += sum(b_nf)

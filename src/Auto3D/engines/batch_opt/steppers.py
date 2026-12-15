@@ -262,11 +262,18 @@ class FIRE:
             raise ConfigurationError(f"Unknown FIRE option(s): {bad_keys}. Valid options: {valid}.")
 
         params = replace(FIRE_PRESETS[key], **options) if options else FIRE_PRESETS[key]
+        return _FireFactory(params=params, fire_cls=cls)
 
-        def _build(coords: torch.Tensor) -> StepOptimizer:
-            return cls(coords, params)
 
-        return _build
+@dataclass(frozen=True, slots=True)
+class _FireFactory:
+    """Picklable :data:`StepperFactory` constructing :class:`FIRE` instances."""
+
+    params: FireParams
+    fire_cls: type[FIRE] = FIRE
+
+    def __call__(self, coords: torch.Tensor) -> StepOptimizer:
+        return self.fire_cls(coords, self.params)
 
 
 STEPPER_REGISTRY: Registry[Callable[..., StepperFactory], str] = Registry(
