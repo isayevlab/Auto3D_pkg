@@ -180,7 +180,7 @@ class _ReservedStdoutCommand(TyperCommand):
     aimnet/warp) to stderr before command code executes.
     """
 
-    def invoke(self, ctx: click.Context) -> Any:
+    def invoke(self, ctx: Any) -> Any:
         with reserve_stdout():
             return super().invoke(ctx)
 
