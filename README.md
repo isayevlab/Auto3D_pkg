@@ -146,7 +146,7 @@ dependencies:
    is set. Every command also supports `--json` (machine-readable output with
    stdout isolated from third-party import noise) and `-q/--quiet`.
 2. **Interactive Textual Workbench (`Auto3D[tui]`)**: installing the optional
-   `textual>=3.0.0` extra enables `auto3d tui [PATH]` and
+   `textual>=8.0.0` extra enables `auto3d tui [PATH]` and
    `auto3d inspect <file.sdf> -i` for full-screen interactive exploration of
    conformer ensembles, Boltzmann distributions, thermochemistry diagnostics,
    and runs.

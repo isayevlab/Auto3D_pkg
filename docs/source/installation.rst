@@ -13,7 +13,7 @@ Auto3D 4.0 has a compact core dependency footprint:
 - **aimnet** >= 0.2 (installed automatically on Python < 3.15; downloads verified
   AIMNet2 weights on first use to ``~/.cache/aimnet``, overridable via
   ``AIMNET_CACHE_DIR``)
-- **pydantic** >= 2.0, **pyyaml** >= 6.0, **typer** >= 0.12.0, **rich** >= 13.0.0
+- **pydantic** >= 2.0, **pyyaml** >= 6.0, **typer** >= 0.12.4, **rich** >= 13.0.0
 
 Native ideal-gas RRHO and quasi-harmonic qRRHO thermochemistry (Truhlar, Grimme,
 and RRHO) is built in and requires **no ASE installation**.
@@ -95,7 +95,7 @@ Install optional extras with standard bracket syntax:
    * - ``[tui]``
      - ``pip install "Auto3D[tui]>=4.0"``
      - Optional interactive 4-tab Textual terminal workbench
-       (``auto3d tui`` / ``auto3d inspect -i``).
+       (``textual>=8.0.0``; ``auto3d tui`` / ``auto3d inspect -i``).
    * - ``[dev]``
      - ``pip install -e ".[dev]"``
      - Testing, typing, and linting tools (``pytest``, ``mypy``, ``ruff``,

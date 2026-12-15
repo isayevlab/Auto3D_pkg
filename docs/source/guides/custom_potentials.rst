@@ -86,20 +86,28 @@ tensor has shape ``(batch_size,)``.
 TorchScript vs. Eager ``torch.load`` Security Model
 ---------------------------------------------------
 
-When loading a custom model path, Auto3D attempts ``torch.jit.load`` first:
+When loading a custom model path, Auto3D requires a TorchScript archive by
+default:
 
-1. **TorchScript archive (recommended)**: Loaded via
+1. **TorchScript archive (default, recommended)**: Loaded via
    ``torch.jit.load(path, map_location=device)``. Does not invoke Python
    unpickling of arbitrary classes, requires no external class definitions on
    ``sys.path``, and works cleanly across spawned multiprocessing workers.
    Passing ``compile_model=True`` on a TorchScript archive emits a
    ``UserWarning`` and runs the already-compiled archive as-is.
-2. **Eager ``nn.Module`` fallback**: If the file is not a TorchScript archive,
-   Auto3D emits a ``UserWarning`` and loads it via
+2. **Eager ``nn.Module`` checkpoints (explicit opt-in only)**: If the file is
+   not a TorchScript archive, Auto3D raises :class:`~Auto3D.PotentialLoadError`
+   by default instead of invoking Python ``pickle`` deserialization. To load a
+   trusted eager ``nn.Module`` saved with ``torch.save``, explicitly opt in
+   with ``allow_unsafe_pickle=True`` (for example via
+   ``load_potential("./my_potential.pt", allow_unsafe_pickle=True)`` or
+   ``load_custom_module(path, device, allow_unsafe_pickle=True)``). When opted
+   in, Auto3D emits a ``UserWarning`` and loads the checkpoint via
    ``torch.load(path, map_location=device, weights_only=False)``. Because pickle
-   deserialization can execute arbitrary code, **only load eager ``.pt`` files
-   from trusted sources**, and ensure the defining class module is importable.
-   Eager ``nn.Module`` checkpoints support ``compile_model=True``.
+   deserialization can execute arbitrary code, **never enable
+   ``allow_unsafe_pickle=True`` on untrusted ``.pt`` files**, and ensure the
+   defining class module is importable. Eager ``nn.Module`` checkpoints support
+   ``compile_model=True``.
 
 CWD-Hijack-Safe Potential Resolution Order
 ------------------------------------------

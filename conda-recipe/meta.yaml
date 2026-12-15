@@ -24,14 +24,14 @@ requirements:
   host:
     - python >=3.11
     - pip
-    - setuptools >=61.0
+    - setuptools >=77.0
     - wheel
   run:
     - python >=3.11
     # Mirrors pyproject.toml's 8 core dependencies minus `aimnet` (not on
     # conda-forge; torch -> pytorch on conda-forge), plus `torchani` so
-    # ANI2x/ANI2xt work out of the box. Native thermochemistry in 4.0 is
-    # ASE-free; install `ase >=3.23.0` separately only for ASE interop.
+    # ani2x/ani2xt potentials work out of the box. Native thermochemistry in 4.0
+    # is ASE-free; install `ase >=3.23.0` separately only for ASE interop.
     - numpy >=1.21.0
     - pydantic >=2.0
     - pytorch >=2.8
@@ -39,7 +39,7 @@ requirements:
     - rdkit >=2022.9.5
     - rich >=13.0.0
     - torchani >=2.8
-    - typer >=0.12.0
+    - typer >=0.12.4
 
 test:
   imports:
@@ -49,10 +49,10 @@ test:
     # No `pip check`: pip metadata requires `aimnet` (for pip installs), while
     # this conda package intentionally omits it because nvalchemi-toolkit-ops
     # is pip-only.
+    - auto3d --version
     - auto3d --help
-    - auto3d models list
-  requires:
-    - pip
+    - auto3d potentials list
+    - auto3d doctor
 
 about:
   home: https://github.com/isayevlab/Auto3D_pkg
@@ -64,11 +64,11 @@ about:
     evaluates native ASE-free ideal-gas RRHO/qRRHO thermochemistry, and ranks
     the results by energy.
 
-    This conda package ships with the ANI2x/ANI2xt engines and native
-    thermochemistry working out of the box. The default AIMNet2 engine requires
-    the `aimnet` package, which cannot be packaged for conda-forge (its
+    This conda package ships with the `ani2x`/`ani2xt` potentials and native
+    thermochemistry working out of the box. The default AIMNet2 potential
+    requires the `aimnet` package, which cannot be packaged for conda-forge (its
     dependency nvalchemi-toolkit-ops is pip-only); add it inside the environment
-    with `pip install aimnet`. Without it, requesting an AIMNet engine exits
+    with `pip install aimnet`. Without it, requesting an AIMNet2 potential exits
     with that exact instruction.
   license: MIT
   license_family: MIT

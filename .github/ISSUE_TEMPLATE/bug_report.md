@@ -24,7 +24,7 @@ If applicable, add screenshots to help explain your problem.
 
 **System information:**
  - Operating System:
-- Auto3D version: 
+- Auto3D version:
 - Python version:
 - RDKit version:
 - PyTorch version:

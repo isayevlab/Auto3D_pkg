@@ -98,11 +98,12 @@ tab-completion paths are strictly separated from compute kernels:
 
 - ``auto3d --help``, ``auto3d --version``, ``auto3d doctor``,
   ``auto3d potentials list``, ``auto3d potentials info``,
-  ``auto3d potentials fetch``, ``auto3d plugins``, and all ``auto3d config``
-  subcommands run **without importing PyTorch or RDKit** and without
-  initializing CUDA.
-- AIMNet2 warm-cache inspection reads ``model_registry.yaml`` directly and
-  verifies SHA-256 digests in pure Python before touching ``aimnet.calculators``.
+  ``auto3d plugins``, and all ``auto3d config`` subcommands run **without
+  importing PyTorch or RDKit** and without initializing CUDA.
+- ``auto3d potentials fetch`` performs warm-cache checks and SHA-256
+  verification in pure Python (reading ``model_registry.yaml`` directly) with
+  zero PyTorch/CUDA imports; cold AIMNet2 downloads invoke ``aimnet`` (which
+  imports PyTorch) and ``ani2x`` downloads via ``torchani``.
 
 ``EventBus`` and Telemetry Isolation
 ------------------------------------

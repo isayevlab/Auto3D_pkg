@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "Auto3D"
 version = "4.0.0"
 description = "Generating Low-energy 3D Conformers from SMILES/SDF"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Zhen Liu", email = "liu5@andrew.cmu.edu"},
     {name = "Tetiana Zubatiuk", email = "tetiana@zubatyuk.com"},
@@ -29,12 +30,12 @@ requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
@@ -46,7 +47,7 @@ dependencies = [
     "aimnet>=0.2; python_version < \"3.15\"",
     "pyyaml>=6.0",
     "pydantic>=2.0",
-    "typer>=0.12.0",
+    "typer>=0.12.4",
     "rich>=13.0.0",
 ]
 
@@ -60,7 +61,7 @@ ase = [
     "ase>=3.23.0",
 ]
 tui = [
-    "textual>=3.0.0",
+    "textual>=8.0.0",
 ]
 dev = [
     "pytest>=7.0",

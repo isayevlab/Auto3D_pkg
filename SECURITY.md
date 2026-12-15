@@ -44,7 +44,7 @@ When using Auto3D:
 
 1. **Keep updated**: Use the latest `4.0.x` release.
 2. **Validate untrusted inputs**: Run `auto3d validate` / `validate_input` before processing untrusted SMILES/SDF files.
-3. **Only load trusted custom potentials**: Prefer TorchScript archives and never load untrusted `.pt` files.
+3. **Only load trusted custom potentials**: Export custom models as TorchScript archives (required by default); never enable `allow_unsafe_pickle=True` on untrusted `.pt` files.
 4. **Isolate untrusted workloads**: Run in sandboxed or containerized environments with least-privilege filesystem permissions.
 5. **Use offline mode on air-gapped hosts**: Pre-populate `~/.cache/aimnet` (or `AIMNET_CACHE_DIR`) via `auto3d potentials fetch` and run with `--offline` / `AUTO3D_OFFLINE=1`.
 
@@ -54,18 +54,26 @@ When using Auto3D:
 
 When loading a user-supplied PyTorch model file via `potential="/path/to/model.pt"`
 (or `--potential /path/to/model.pt` / `load_potential(str(Path(...)))`),
-`Auto3D.engines.potentials.backends.custom.load_custom_module` follows a strict
-two-step loading sequence:
+`Auto3D.engines.potentials.backends.custom.load_custom_module` enforces a
+TorchScript-by-default loading policy:
 
-1. **TorchScript first**: Attempts `torch.jit.load(path, map_location=device)`.
-2. **Eager fallback with warning**: If the file is not a TorchScript archive
-   (`RuntimeError`), Auto3D emits a `UserWarning` explicitly noting that pickle
-   deserialization can execute arbitrary code, then loads the file via
-   `torch.load(path, map_location=device, weights_only=False)` and verifies that
-   the result is an `nn.Module` satisfying the `CustomModule` contract
-   (`coord_pad`, `species_pad`, and `forward(self, coords, species, charges) -> energies`).
+1. **TorchScript required by default**: Loads the archive via
+   `torch.jit.load(path, map_location=device)` and verifies that the module
+   satisfies the `CustomModule` contract (`coord_pad`, `species_pad`, and
+   `forward(self, coords, species, charges) -> energies`).
+2. **Eager pickled checkpoints rejected by default**: If the file is not a
+   TorchScript archive, `load_custom_module` raises `PotentialLoadError` rather
+   than invoking Python `pickle` deserialization.
+3. **Explicit opt-in for trusted eager checkpoints**: Callers who need to load
+   a trusted eager `nn.Module` checkpoint saved with `torch.save` must
+   explicitly pass `allow_unsafe_pickle=True` to `load_custom_module` /
+   `load_potential`. When opted in, Auto3D emits a `UserWarning` explicitly
+   noting that pickle deserialization can execute arbitrary code, loads via
+   `torch.load(path, map_location=device, weights_only=False)`, and verifies
+   that the result is an `nn.Module` satisfying the `CustomModule` contract.
 
-Only load custom `.pt` model files from trusted sources.
+Only load custom `.pt` model files from trusted sources, and never enable
+`allow_unsafe_pickle=True` for untrusted checkpoints.
 
 ### CWD-Hijack-Safe Potential Resolution
 

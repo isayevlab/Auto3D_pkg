@@ -88,16 +88,31 @@ jobs:
           python -m pip install twine
           python -m twine check dist/*
 
-      - name: Install the wheel into a clean environment and import it
-        # The conda recipe runs `import Auto3D` and `auto3d --help` on its
-        # artifact; the PyPI artifact had no such check. CPU torch through the
-        # extra index, as in the test jobs.
+      - name: Install the wheel into a clean environment and smoke-test it
+        # The conda recipe runs `import Auto3D`, `auto3d --help`, and
+        # `auto3d potentials list` on its artifact; verify the built wheel
+        # ships all required package data and passes the same offline checks.
+        # CPU torch through the extra index, as in the test jobs.
         run: |
           python -m venv /tmp/wheel-check
           /tmp/wheel-check/bin/pip install --upgrade pip
           /tmp/wheel-check/bin/pip install dist/*.whl --extra-index-url https://download.pytorch.org/whl/cpu
-          /tmp/wheel-check/bin/python -c "import Auto3D; print(Auto3D.__version__)"
+          /tmp/wheel-check/bin/python - <<'PY'
+          from pathlib import Path
+          import Auto3D
+
+          print(Auto3D.__version__)
+          pkg_root = Path(Auto3D.__file__).resolve().parent
+          for rel in (
+              "py.typed",
+              "engines/potentials/backends/ani2xt_no_repulsion.pt",
+              "cli/tui/theme.tcss",
+          ):
+              target = pkg_root / rel
+              assert target.is_file() and target.stat().st_size > 0, f"missing package data: {target}"
+          PY
           /tmp/wheel-check/bin/auto3d --help > /dev/null
+          /tmp/wheel-check/bin/auto3d potentials list > /dev/null
 
       - name: Store distribution packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

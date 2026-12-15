@@ -64,7 +64,7 @@ jobs:
       # the only leg-specific failure was on ani=false (two tests missing an
       # importorskip), which the floor leg still catches. The monthly run adds
       # 3.12 without torchani and 3.13 with and without it.
-      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,dev"}]}' || '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,dev"},{"python":"3.13","ani":false,"extras":"ase,dev"},{"python":"3.13","ani":true,"extras":"ase,ani,dev"}]}') }}
+      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,tui,dev"}]}' || '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,tui,dev"},{"python":"3.13","ani":false,"extras":"ase,dev"},{"python":"3.13","ani":true,"extras":"ase,ani,tui,dev"}]}') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -138,18 +138,19 @@ jobs:
         run: pytest tests/ -q -m "not slow" --durations=15
 
       # Run mypy in the `test` job (not `lint`) because third-party stubs and
-      # types (torch, rdkit, numpy, ase, torchani) are installed here. Blocking
-      # with zero type errors across src/Auto3D/.
+      # types (torch, rdkit, numpy, ase, torchani, textual) are installed here.
+      # Blocking with zero type errors across src/Auto3D/.
       - name: mypy
         if: matrix.ani
         run: mypy --no-incremental src/Auto3D/
 
   no-aimnet:
-    # The conda-forge package ships Auto3D's dependency set minus aimnet plus
-    # torchani and ase -- aimnet cannot be packaged for conda-forge (its
-    # dependency nvalchemi-toolkit-ops is pip-only). This job emulates that
-    # environment and enforces the no-aimnet path so a module-level
-    # `import aimnet` cannot merge.
+    # The 4.0 conda-forge package is ASE-free (native thermochemistry has no
+    # ASE dependency) and ships Auto3D's core dependency set minus aimnet plus
+    # torchani -- aimnet cannot be packaged for conda-forge (its dependency
+    # nvalchemi-toolkit-ops is pip-only). This job emulates that environment
+    # and enforces the no-aimnet path so a module-level `import aimnet` cannot
+    # merge.
     #
     # `uv pip uninstall --system aimnet` leaves aimnet's own transitive
     # dependencies installed, so this emulation cannot catch code that leans
@@ -185,7 +186,7 @@ jobs:
         run: |
           pip install "uv==${UV_VERSION}"
           uv pip install --system --index-strategy unsafe-best-match \
-            -e ".[ani,ase,dev]" \
+            -e ".[ani,dev]" \
             --extra-index-url https://download.pytorch.org/whl/cpu
           uv pip uninstall --system aimnet
       - name: Bare import works without aimnet
@@ -498,16 +499,20 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      # One leg per extras set installed by CI jobs: `ase,ani,dev` covers the
-      # slow shards and `ani=true` test legs, `ani,ase,dev` plus uninstalling
-      # aimnet covers `no-aimnet`, and `ase,ani,docs` covers both docs jobs.
+      # One leg per extras set installed by CI jobs: `ase,ani,tui,dev` covers
+      # the `ani=true` test legs, `ase,ani,dev` covers the slow shards,
+      # `ani,dev` plus uninstalling aimnet covers `no-aimnet`, and
+      # `ase,ani,docs` covers both docs jobs.
       matrix:
         include:
+          - label: test-ani
+            extras: "ase,ani,tui,dev"
+            drop_aimnet: false
           - label: slow-shards
             extras: "ase,ani,dev"
             drop_aimnet: false
           - label: no-aimnet
-            extras: "ani,ase,dev"
+            extras: "ani,dev"
             drop_aimnet: true
           - label: docs
             extras: "ase,ani,docs"

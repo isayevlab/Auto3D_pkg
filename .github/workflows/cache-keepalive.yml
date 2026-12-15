@@ -4,11 +4,11 @@ name: Cache keepalive
 # cache and stops.
 #
 # GitHub evicts an Actions cache entry that has not been *accessed* for 7 days.
-# The slow tier's four shards each restore `nnp-model-cache-v1` on every pull
+# The slow tier's three shards each restore `nnp-model-cache-v1` on every pull
 # request, so during an active week the entry is touched constantly and this
 # workflow does nothing of consequence. The week nobody opens a pull request is
 # the one it exists for: without it the entry ages out, and the next pull
-# request's four shards each re-download the AIMNet2 weights and the ANI2x
+# request's three shards each re-download the AIMNet2 weights and the ANI2x
 # torch.hub checkpoints before they can start. That is the opposite of what the
 # rest of this change is for.
 #

@@ -92,7 +92,7 @@ jobs:
 
   linkcheck:
     name: Check Links
-    # Weekly and on demand, and allowed to be red: external link rot is not a
+    # Monthly and on demand, and allowed to be red: external link rot is not a
     # property of a pull request's diff, which is why this job used to be wired
     # to pass unconditionally, at 4 minutes of runner time and 4 minutes of
     # merge delay on every pull request for a result nobody could act on. On a

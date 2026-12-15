@@ -90,10 +90,13 @@ Results & Telemetry Events
    ValidationResult
    ValidationIssue
    FailedRecord
+   StageId
+   StageStatus
    ProgressEvent
    RunStartedEvent
    StageEvent
    ItemProgressEvent
+   WorkerStatusEvent
    AdvisoryEvent
    EventBus
 
@@ -244,6 +247,7 @@ Registrars & Discovery
    register_potential
    unregister_potential
    register_potential_family
+   unregister_potential_family
    list_potentials
    register_optimizer
    unregister_optimizer

@@ -68,7 +68,8 @@ For scripts, notebooks, and tests, register or unregister backends in memory
 using the helpers exported from :mod:`Auto3D.plugins`:
 
 - Potentials: ``register_potential``, ``unregister_potential``,
-  ``register_potential_family``, ``list_potentials``
+  ``register_potential_family``, ``unregister_potential_family``,
+  ``list_potentials``
 - Optimizers: ``register_optimizer``, ``unregister_optimizer``,
   ``list_optimizers``
 - Isomer backends: ``register_isomer_backend``, ``unregister_isomer_backend``,
