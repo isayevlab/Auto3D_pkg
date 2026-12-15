@@ -19,7 +19,9 @@ EV_TO_HARTREE: Final[float] = 1.0 / HARTREE_TO_EV
 EV_TO_KCAL_PER_MOL: Final[float] = 23.060547830619026  # e * N_A / 4184 (thermochemical kcal/mol)
 HARTREE_TO_KCAL_PER_MOL: Final[float] = HARTREE_TO_EV * EV_TO_KCAL_PER_MOL
 KCAL_PER_MOL_TO_EV: Final[float] = 1.0 / EV_TO_KCAL_PER_MOL
-EV_PER_WAVENUMBER: Final[float] = 1.0 / 8065.543937  # eV per cm^-1 (CODATA 2018)
+EV_PER_WAVENUMBER: Final[float] = (
+    PLANCK_H * SPEED_OF_LIGHT_CM / ELECTRON_CHARGE_C
+)  # eV per cm^-1 (exact, 2019 SI)
 HARTREE_TO_JOULE: Final[float] = HARTREE_TO_EV * ELECTRON_CHARGE_C
 HARTREE_TO_KJ_PER_MOL: Final[float] = HARTREE_TO_JOULE * AVOGADRO / 1000.0  # kJ/mol per Hartree
 GAS_CONSTANT_EV_PER_K: Final[float] = BOLTZMANN_K / ELECTRON_CHARGE_C  # k_B in eV/K

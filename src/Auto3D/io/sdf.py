@@ -26,9 +26,17 @@ logger = get_logger(__name__)
 
 
 @contextmanager
-def open_sdf(path: str | Path, *, remove_hs: bool = False) -> Iterator[Chem.SDMolSupplier]:
-    """Open an RDKit ``SDMolSupplier`` and deterministically release its file handle on exit."""
-    with Chem.SDMolSupplier(str(path), removeHs=remove_hs) as supplier:
+def open_sdf(path: str | Path, *, remove_hs: bool = False) -> Iterator[Iterable[Chem.Mol | None]]:
+    """Open an RDKit ``SDMolSupplier`` and deterministically release its file handle on exit.
+
+    Yields an empty iterator for valid 0-byte SDF files so callers never crash with
+    RDKit's ``OSError`` on empty inputs.
+    """
+    sdf_path = Path(path)
+    if sdf_path.is_file() and sdf_path.stat().st_size == 0:
+        yield iter(())
+        return
+    with Chem.SDMolSupplier(str(sdf_path), removeHs=remove_hs) as supplier:
         yield supplier
 
 

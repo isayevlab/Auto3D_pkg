@@ -104,7 +104,7 @@ def _heavy_rmsd(mol_a_noh: Chem.Mol, mol_b_noh: Chem.Mol) -> float:
     """Return symmetry-aware heavy-atom RMSD, or ``inf`` when molecules are incomparable."""
     try:
         return float(rdMolAlign.GetBestRMS(mol_a_noh, mol_b_noh))
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return float("inf")
 
 

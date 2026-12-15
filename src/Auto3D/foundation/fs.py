@@ -38,33 +38,34 @@ def atomic_write_path(
 ) -> Iterator[Path]:
     """Yield a sibling temp path, then atomically replace ``target`` on clean exit.
 
-    Resolves the parent directory via ``os.path.realpath`` (never ``abspath``
-    first, avoiding ``EXDEV`` across symlinked mount points), preserves the
-    target's mode or applies ``0o666 & ~umask`` for new files, and unlinks the
-    staging file on any ``BaseException``.
+    Auto-creates missing parent directories, resolves the parent directory via
+    ``os.path.realpath`` (never ``abspath`` first, avoiding ``EXDEV`` across
+    symlinked mount points), preserves the target's permission bits (stripping
+    special bits) or applies ``0o666 & ~umask`` for new files right before the
+    atomic replace, and unlinks the staging file on any ``BaseException``.
     """
     target_str = os.fspath(target)
     parent = os.path.dirname(target_str) or "."
+    Path(parent).mkdir(parents=True, exist_ok=True)
     directory = os.path.realpath(parent)
     fd, tmp_str = tempfile.mkstemp(suffix=suffix, dir=directory)
     os.close(fd)
 
     mode: int | None
     try:
-        mode = stat.S_IMODE(os.stat(target_str).st_mode)
+        mode = stat.S_IMODE(os.stat(target_str).st_mode) & 0o777
     except FileNotFoundError:
-        mode = 0o666 & ~_current_umask()
+        mode = (0o666 & ~_current_umask()) & 0o777
     except OSError:
         mode = None
 
-    if mode is not None:
-        try:
-            os.chmod(tmp_str, mode)
-        except OSError:
-            pass
-
     try:
         yield Path(tmp_str)
+        if mode is not None:
+            try:
+                os.chmod(tmp_str, mode & 0o777)
+            except OSError:
+                pass
         os.replace(tmp_str, target_str)
     except BaseException:
         try:
@@ -101,7 +102,7 @@ def check_output_not_input(input_path: str | Path, output_path: str | Path) -> N
 
 def check_output_overwrite(output_path: str | Path, *, overwrite: bool = False) -> None:
     """Raise :class:`OutputExistsError` if ``output_path`` exists and ``overwrite`` is False."""
-    if not overwrite and os.path.exists(output_path):
+    if not overwrite and os.path.lexists(output_path):
         raise OutputExistsError(Path(output_path))
 
 

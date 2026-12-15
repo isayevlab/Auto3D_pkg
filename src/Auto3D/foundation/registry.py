@@ -40,19 +40,39 @@ class Registry(Generic[T, M]):
         self._case_insensitive = case_insensitive
         self._entry_point_group = entry_point_group
         self._lock = threading.RLock()
+        self._discovery_cond = threading.Condition()
+        self._discovering_thread: int | None = None
         self._entries: dict[str, Entry[T, M]] = {}
         self._lookup: dict[str, str] = {}
         self._discovered = False
 
     def _key(self, name: str) -> str:
+        if not isinstance(name, str):
+            raise ConfigurationError(
+                f"{self._kind} name must be a string, got {type(name).__name__} ({name!r})."
+            )
         return name.casefold() if self._case_insensitive else name
 
     def _ensure_discovered(self) -> None:
-        with self._lock:
-            if self._discovered or self._entry_point_group is None:
+        if self._discovered or self._entry_point_group is None:
+            return
+        tid = threading.get_ident()
+        with self._discovery_cond:
+            while not self._discovered:
+                if self._discovering_thread is None:
+                    self._discovering_thread = tid
+                    break
+                if self._discovering_thread == tid:
+                    return
+                self._discovery_cond.wait()
+            else:
                 return
-            self._discovered = True
-            for ep in importlib.metadata.entry_points(group=self._entry_point_group):
+
+        succeeded = False
+        try:
+            eps = tuple(importlib.metadata.entry_points(group=self._entry_point_group))
+            succeeded = True
+            for ep in eps:
                 try:
                     loaded = ep.load()
                     if isinstance(loaded, Entry):
@@ -76,10 +96,22 @@ class Registry(Generic[T, M]):
                         self._entry_point_group,
                         exc,
                     )
+        finally:
+            with self._discovery_cond:
+                if succeeded:
+                    self._discovered = True
+                self._discovering_thread = None
+                self._discovery_cond.notify_all()
 
     def _register_plugin_entry(self, entry: Entry[T, M]) -> None:
         try:
-            self.register(entry.name, entry.value, meta=entry.meta, aliases=entry.aliases)
+            self.register(
+                entry.name,
+                entry.value,
+                meta=entry.meta,
+                aliases=entry.aliases,
+                discover=False,
+            )
         except ConfigurationError as exc:
             logger.warning("Skipping duplicate %s plugin entry %r: %s", self._kind, entry.name, exc)
 
@@ -99,6 +131,7 @@ class Registry(Generic[T, M]):
         *,
         aliases: tuple[str, ...] = (),
         replace: bool = False,
+        discover: bool | None = None,
     ) -> None: ...
 
     @overload
@@ -110,6 +143,7 @@ class Registry(Generic[T, M]):
         *,
         aliases: tuple[str, ...] = (),
         replace: bool = False,
+        discover: bool | None = None,
     ) -> None: ...
 
     def register(
@@ -120,26 +154,35 @@ class Registry(Generic[T, M]):
         *,
         aliases: tuple[str, ...] = (),
         replace: bool = False,
+        discover: bool | None = None,
     ) -> None:
         """Register ``value`` under ``name`` (and optional ``aliases``).
 
         When ``replace=True``, any existing entry (and all of its aliases) registered
         under ``name`` is cleanly removed before registering the new entry. Collisions
         with other entries always raise :class:`ConfigurationError`.
-        """
-        with self._lock:
-            seen_keys: set[str] = set()
-            for candidate in (name, *aliases):
-                key = self._key(candidate)
-                if key in seen_keys:
-                    raise ConfigurationError(
-                        f"{self._kind} {candidate!r} is duplicated within the same registration."
-                    )
-                seen_keys.add(key)
 
+        When ``discover`` is ``True`` (or ``None`` with ``replace=True``), entry-point
+        plugins are discovered first outside the lock before mutating registry state.
+        Built-in import-time registrations default to lazy (no entry-point scan).
+        """
+        alias_tuple = tuple(aliases)
+        seen_keys: set[str] = set()
+        for candidate in (name, *alias_tuple):
+            key = self._key(candidate)
+            if key in seen_keys:
+                raise ConfigurationError(
+                    f"{self._kind} {candidate!r} is duplicated within the same registration."
+                )
+            seen_keys.add(key)
+
+        if discover is True or (discover is None and replace):
+            self._ensure_discovered()
+
+        with self._lock:
             replaced_canonical = self._lookup.get(self._key(name)) if replace else None
 
-            for candidate in (name, *aliases):
+            for candidate in (name, *alias_tuple):
                 key = self._key(candidate)
                 existing = self._lookup.get(key)
                 if existing is not None and existing != replaced_canonical:
@@ -151,16 +194,16 @@ class Registry(Generic[T, M]):
             if replaced_canonical is not None:
                 self._remove_canonical_unlocked(replaced_canonical)
 
-            alias_tuple = tuple(aliases)
             self._entries[name] = Entry(name=name, value=value, meta=meta, aliases=alias_tuple)
             for candidate in (name, *alias_tuple):
                 self._lookup[self._key(candidate)] = name
 
     def unregister(self, name: str) -> bool:
         """Remove the entry registered under ``name`` (or alias) and all of its aliases."""
+        key = self._key(name)
+        self._ensure_discovered()
         with self._lock:
-            self._ensure_discovered()
-            canonical = self._lookup.get(self._key(name))
+            canonical = self._lookup.get(key)
             if canonical is None:
                 return False
             self._remove_canonical_unlocked(canonical)
@@ -168,9 +211,9 @@ class Registry(Generic[T, M]):
 
     def entry(self, name: str) -> Entry[T, M]:
         """Return the :class:`Entry` for ``name`` or raise :class:`ConfigurationError`."""
+        key = self._key(name)
+        self._ensure_discovered()
         with self._lock:
-            self._ensure_discovered()
-            key = self._key(name)
             if key not in self._lookup:
                 available = ", ".join(repr(n) for n in sorted(self._entries))
                 raise ConfigurationError(f"Unknown {self._kind} {name!r}. Available: {available}.")
@@ -182,24 +225,24 @@ class Registry(Generic[T, M]):
 
     def entries(self) -> tuple[Entry[T, M], ...]:
         """Return all registered canonical entries sorted by name."""
+        self._ensure_discovered()
         with self._lock:
-            self._ensure_discovered()
             return tuple(self._entries[name] for name in sorted(self._entries))
 
     def names(self) -> list[str]:
         """Return canonical registered names sorted alphabetically."""
+        self._ensure_discovered()
         with self._lock:
-            self._ensure_discovered()
             return sorted(self._entries)
 
     def __contains__(self, name: object) -> bool:
+        if not isinstance(name, str):
+            return False
+        self._ensure_discovered()
         with self._lock:
-            self._ensure_discovered()
-            if not isinstance(name, str):
-                return False
             return self._key(name) in self._lookup
 
     def __len__(self) -> int:
+        self._ensure_discovered()
         with self._lock:
-            self._ensure_discovered()
             return len(self._entries)

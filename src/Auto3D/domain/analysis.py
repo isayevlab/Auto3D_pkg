@@ -13,7 +13,7 @@ from typing import Any, Final, Literal
 from rdkit import Chem
 from rdkit.Chem import rdMolAlign, rdMolDescriptors
 
-from Auto3D.domain.energy import distinct_temperatures
+from Auto3D.domain.energy import inspect_gibbs_temperatures
 from Auto3D.domain.multiplicity import peek_multiplicity
 from Auto3D.domain.properties import (
     EnergyBasis,
@@ -121,10 +121,16 @@ def _record_smiles(mol: Chem.Mol) -> str:
         has_bonded_h = any(a.GetAtomicNum() == 1 and a.GetDegree() > 0 for a in probe.GetAtoms())
         clean = Chem.RemoveHs(probe) if has_bonded_h else probe
         return str(Chem.MolToSmiles(clean))
-    except Exception:
+    except (ValueError, RuntimeError) as exc:
+        logger.debug(
+            "3D SMILES perception failed for %r; falling back to raw SMILES: %s",
+            record_name(mol),
+            exc,
+        )
         try:
             return str(Chem.MolToSmiles(mol))
-        except Exception:
+        except (ValueError, RuntimeError) as fallback_exc:
+            logger.debug("Raw SMILES generation failed for %r: %s", record_name(mol), fallback_exc)
             return ""
 
 
@@ -402,7 +408,12 @@ def boltzmann_weights_from_energies(
 
     e_min = min(e_vals)
     kt_kcal = R_KCAL_PER_MOL_K * temp
-    unnormalized = [math.exp(-((e - e_min) * HARTREE_TO_KCAL_PER_MOL) / kt_kcal) for e in e_vals]
+    if kt_kcal <= 0.0:
+        unnormalized = [1.0 if e == e_min else 0.0 for e in e_vals]
+    else:
+        unnormalized = [
+            math.exp(-((e - e_min) * HARTREE_TO_KCAL_PER_MOL) / kt_kcal) for e in e_vals
+        ]
     total = sum(unnormalized)
     return tuple(w / total for w in unnormalized)
 
@@ -435,9 +446,11 @@ def effective_conformer_count(weights: Sequence[float]) -> float:
 def _is_eligible_for_basis(rec: ConformerRecord, basis: EnergyBasis) -> bool:
     if rec.energy_hartree(basis) is None:
         return False
-    if rec.converged is False or rec.opt_failed is not None:
+    if rec.converged is False or rec.opt_failed is not None or rec.stereo_changed is True:
         return False
-    if basis is EnergyBasis.GIBBS and rec.thermo_failed is not None:
+    if basis is EnergyBasis.GIBBS and (
+        rec.thermo_failed is not None or rec.is_transition_state is True
+    ):
         return False
     return True
 
@@ -501,52 +514,53 @@ def _assemble_group(
     """Resolve basis/temperature, sort by energy, compute Boltzmann weights, and build a group."""
     warnings: list[str] = []
 
-    # Determine effective energy basis for this group.
+    # Determine effective energy basis and Gibbs temperature uniformity independently of basis.
     gibbs_candidates = [
         rec
         for rec in raw_records
-        if rec.converged is not False and rec.opt_failed is None and rec.thermo_failed is None
+        if rec.converged is not False
+        and rec.opt_failed is None
+        and rec.stereo_changed is not True
+        and rec.thermo_failed is None
+        and rec.is_transition_state is not True
     ]
-    gibbs_mols = [rec.mol for rec in gibbs_candidates]
-    n_gibbs_temps, gibbs_temp_labels = distinct_temperatures(gibbs_mols)
+    gibbs_eligible = [rec for rec in raw_records if _is_eligible_for_basis(rec, EnergyBasis.GIBBS)]
+    gibbs_temp_summary = inspect_gibbs_temperatures([rec.mol for rec in gibbs_eligible])
+    has_mixed_gibbs_temps = bool(gibbs_eligible) and not gibbs_temp_summary.is_uniform_valid
     all_have_gibbs = bool(gibbs_candidates) and all(
         rec.g_hartree is not None for rec in gibbs_candidates
     )
 
-    mixed_gibbs_temps = False
     if not isinstance(requested_basis, EnergyBasis):
-        if all_have_gibbs and n_gibbs_temps <= 1:
+        if all_have_gibbs and not has_mixed_gibbs_temps:
             group_basis = EnergyBasis.GIBBS
         else:
             group_basis = EnergyBasis.ELECTRONIC
-            if all_have_gibbs and n_gibbs_temps > 1:
+            if all_have_gibbs and has_mixed_gibbs_temps:
                 msg = (
-                    f"Group {mol_id!r} carries Gibbs free energies at multiple temperatures "
-                    f"({', '.join(gibbs_temp_labels)}); falling back to electronic energy."
+                    f"Group {mol_id!r} carries Gibbs free energies at non-uniform or invalid "
+                    f"temperatures ({', '.join(gibbs_temp_summary.labels)}); falling back to "
+                    "electronic energy."
                 )
                 warnings.append(msg)
                 if emit_warnings:
                     logger.warning("%s", msg)
     else:
         group_basis = requested_basis
-        if group_basis is EnergyBasis.GIBBS and n_gibbs_temps > 1:
-            mixed_gibbs_temps = True
+        if group_basis is EnergyBasis.GIBBS and has_mixed_gibbs_temps:
             msg = (
-                f"Group {mol_id!r} spans multiple temperatures ({', '.join(gibbs_temp_labels)}); "
-                "relative Gibbs energies and Boltzmann weights are withheld because G(T) "
-                "carries a -T*S term."
+                f"Group {mol_id!r} spans non-uniform or invalid temperatures "
+                f"({', '.join(gibbs_temp_summary.labels)}); relative Gibbs energies and "
+                "Boltzmann weights are withheld because G(T) carries a -T*S term."
             )
             warnings.append(msg)
             if emit_warnings:
                 logger.warning("%s", msg)
 
+    withhold_active_basis = (group_basis is EnergyBasis.GIBBS) and has_mixed_gibbs_temps
+
     # Resolve Boltzmann temperature and warn on mismatch against a Gibbs dataset's T.
-    recorded_temps = [
-        rec.temperature_k
-        for rec in gibbs_candidates
-        if rec.temperature_k is not None and rec.g_hartree is not None
-    ]
-    uniform_data_temp = recorded_temps[0] if recorded_temps and n_gibbs_temps <= 1 else None
+    uniform_data_temp = gibbs_temp_summary.uniform_temperature_k
 
     if group_basis is EnergyBasis.GIBBS:
         if requested_temp_k is None:
@@ -571,7 +585,7 @@ def _assemble_group(
 
     # Order records ascending by active basis energy (eligible first, failed/missing last).
     def _sort_key(rec: ConformerRecord) -> tuple[int, float, int]:
-        if not mixed_gibbs_temps and _is_eligible_for_basis(rec, group_basis):
+        if not withhold_active_basis and _is_eligible_for_basis(rec, group_basis):
             e_val = rec.energy_hartree(group_basis)
             assert e_val is not None
             return (0, e_val, rec.index)
@@ -593,7 +607,7 @@ def _assemble_group(
             for rec in sorted_records
             if _is_eligible_for_basis(rec, EnergyBasis.GIBBS) and rec.g_hartree is not None
         ]
-        if not mixed_gibbs_temps
+        if not has_mixed_gibbs_temps
         else []
     )
     min_g_ha = min(g_eligible) if g_eligible else None
@@ -601,7 +615,7 @@ def _assemble_group(
     # Compute Boltzmann weights, cumulative weights, N_eff, and energy span on active basis.
     active_indices: list[int] = []
     active_energies: list[float] = []
-    if not mixed_gibbs_temps:
+    if not withhold_active_basis:
         for i, rec in enumerate(sorted_records):
             if _is_eligible_for_basis(rec, group_basis):
                 energy = rec.energy_hartree(group_basis)
@@ -626,21 +640,42 @@ def _assemble_group(
 
     finalized: list[ConformerRecord] = []
     for pos, rec in enumerate(sorted_records):
-        e_rel = rec.e_rel_kcal_mol
-        if min_e_ha is not None and rec.e_hartree is not None and (recompute_rel or e_rel is None):
-            if _is_eligible_for_basis(rec, EnergyBasis.ELECTRONIC):
+        e_eligible_rec = _is_eligible_for_basis(rec, EnergyBasis.ELECTRONIC)
+        e_rel: float | None
+        if recompute_rel:
+            if e_eligible_rec and min_e_ha is not None and rec.e_hartree is not None:
+                e_rel = (rec.e_hartree - min_e_ha) * HARTREE_TO_KCAL_PER_MOL
+            else:
+                e_rel = None
+        else:
+            e_rel = rec.e_rel_kcal_mol
+            if (
+                e_rel is None
+                and e_eligible_rec
+                and min_e_ha is not None
+                and rec.e_hartree is not None
+            ):
                 e_rel = (rec.e_hartree - min_e_ha) * HARTREE_TO_KCAL_PER_MOL
 
         g_rel: float | None
-        if mixed_gibbs_temps:
+        if has_mixed_gibbs_temps:
             g_rel = None
+        elif recompute_rel:
+            if (
+                _is_eligible_for_basis(rec, EnergyBasis.GIBBS)
+                and min_g_ha is not None
+                and rec.g_hartree is not None
+            ):
+                g_rel = (rec.g_hartree - min_g_ha) * HARTREE_TO_KCAL_PER_MOL
+            else:
+                g_rel = None
         else:
             g_rel = rec.g_rel_kcal_mol
             if (
-                min_g_ha is not None
-                and rec.g_hartree is not None
-                and (recompute_rel or g_rel is None)
+                g_rel is None
                 and _is_eligible_for_basis(rec, EnergyBasis.GIBBS)
+                and min_g_ha is not None
+                and rec.g_hartree is not None
             ):
                 g_rel = (rec.g_hartree - min_g_ha) * HARTREE_TO_KCAL_PER_MOL
 
@@ -883,7 +918,8 @@ def filter_dataset(
                 sliced = [
                     rec
                     for rec in sliced
-                    if (rel := rec.rel_energy_kcal_mol(stage_group.basis)) is not None
+                    if _is_eligible_for_basis(rec, stage_group.basis)
+                    and (rel := rec.rel_energy_kcal_mol(stage_group.basis)) is not None
                     and rel <= float(window_kcal_mol) + tol
                 ]
 
@@ -916,14 +952,40 @@ def filter_dataset(
         )
         filtered_groups.append(final_group)
 
+    filtered_warnings: list[str] = []
+    if filtered_groups:
+        unique_bases = {g.basis for g in filtered_groups}
+        if len(unique_bases) == 1:
+            filtered_basis = next(iter(unique_bases))
+        else:
+            filtered_basis = EnergyBasis.ELECTRONIC
+            filtered_warnings.append(
+                "Mixed energy bases across molecules: some groups have complete Gibbs "
+                "free energies while others use electronic energies."
+            )
+        unique_temps = {g.temperature_k for g in filtered_groups}
+        filtered_temp = (
+            next(iter(unique_temps)) if len(unique_temps) == 1 else STANDARD_TEMPERATURE_K
+        )
+    else:
+        filtered_basis = dataset.basis
+        filtered_temp = dataset.temperature_k
+
+    seen_warnings = set(filtered_warnings)
+    for group in filtered_groups:
+        for w in group.warnings:
+            if w not in seen_warnings:
+                seen_warnings.add(w)
+                filtered_warnings.append(w)
+
     return SdfDataset(
         source=dataset.source,
         groups=tuple(filtered_groups),
         n_molecules=len(filtered_groups),
         n_conformers=sum(len(g.records) for g in filtered_groups),
-        basis=dataset.basis,
-        temperature_k=dataset.temperature_k,
-        warnings=dataset.warnings,
+        basis=filtered_basis,
+        temperature_k=filtered_temp,
+        warnings=tuple(filtered_warnings),
     )
 
 

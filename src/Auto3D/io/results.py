@@ -17,7 +17,7 @@ from Auto3D.foundation.constants import (
     R_KCAL_PER_MOL_K,
     STANDARD_TEMPERATURE_K,
 )
-from Auto3D.foundation.events import ProgressEvent
+from Auto3D.foundation.events import ProgressEvent, StageId
 from Auto3D.foundation.exceptions import InputValidationError, OptimizationError
 from Auto3D.foundation.fs import check_output_overwrite
 from Auto3D.foundation.properties import EnergyBasis, EnergyUnit, PropertyKey
@@ -69,6 +69,10 @@ def _finite_float_or_none(value: float | None) -> float | None:
         return None
     fval = float(value)
     return fval if math.isfinite(fval) else None
+
+
+def _rounded_elapsed(value: float) -> float:
+    return round(value, 3) if math.isfinite(value) else value
 
 
 def _resolve_unit_scale(unit: EnergyUnit | str) -> float:
@@ -139,19 +143,13 @@ def _mol_name(mol: Chem.Mol) -> str:
 
 
 def _mol_group_key(mol: Chem.Mol, index: int) -> str:
-    """Resolve the canonical molecule grouping ID consistent with Auto3D ID conventions."""
-    from Auto3D.io.records import species_id
-
+    """Resolve the canonical molecule grouping ID without stripping user ID suffixes."""
     name = _mol_name(mol)
-    prop_id = _read_optional_str(mol, PropertyKey.ID) or ""
     if name:
-        # Post-ranking/decoding sets `_Name` to the exact molecule ID while `PropertyKey.ID`
-        # carries the conformer suffix; preserve `_Name` verbatim in that case.
-        if prop_id and prop_id != name:
-            return name
-        return species_id(name)
+        return name
+    prop_id = _read_optional_str(mol, PropertyKey.ID) or ""
     if prop_id:
-        return species_id(prop_id)
+        return prop_id
     return f"mol_{index}"
 
 
@@ -382,12 +380,15 @@ class _MolResultMixin:
                 out[mol_id] = tuple(0.0 for _ in entries)
                 continue
             e_min = min(finite)
-            unnormalized = [
-                math.exp(-((e - e_min) * HARTREE_TO_KCAL_PER_MOL) / kt_kcal)
-                if e is not None
-                else 0.0
-                for e in raw
-            ]
+            if kt_kcal <= 0.0:
+                unnormalized = [1.0 if e == e_min else 0.0 for e in raw]
+            else:
+                unnormalized = [
+                    math.exp(-((e - e_min) * HARTREE_TO_KCAL_PER_MOL) / kt_kcal)
+                    if e is not None
+                    else 0.0
+                    for e in raw
+                ]
             total = sum(unnormalized)
             out[mol_id] = tuple(w / total for w in unnormalized)
         return out
@@ -500,6 +501,7 @@ class _MolResultMixin:
         return f"{type(self).__name__}({parts})"
 
     def __rich__(self) -> Any:
+        from rich.markup import escape as escape_markup
         from rich.panel import Panel
         from rich.table import Table
 
@@ -507,9 +509,14 @@ class _MolResultMixin:
         grid.add_column(style="bold cyan", justify="right")
         grid.add_column()
         for label, value in self._repr_fields():
-            grid.add_row(label, str(value))
+            grid.add_row(escape_markup(label), escape_markup(str(value)))
         border = "green" if self.ok else "yellow"
-        return Panel(grid, title=type(self).__name__, subtitle=self.summary(), border_style=border)
+        return Panel(
+            grid,
+            title=escape_markup(type(self).__name__),
+            subtitle=escape_markup(self.summary()),
+            border_style=border,
+        )
 
     def _repr_html_(self) -> str:
         title = html.escape(type(self).__name__)
@@ -572,7 +579,7 @@ class ConformerResult(_MolResultMixin):
             ("n_molecules", self.n_molecules),
             ("n_conformers", self.n_conformers),
             ("failures", len(self.failures)),
-            ("elapsed_seconds", round(self.elapsed_seconds, 3)),
+            ("elapsed_seconds", _rounded_elapsed(self.elapsed_seconds)),
         ]
         if self.potential is not None:
             fields.append(("potential", self.potential))
@@ -630,7 +637,7 @@ class EnergyResult(_MolResultMixin):
         fields: list[tuple[str, Any]] = [
             ("n_molecules", len(self.molecules)),
             ("failures", len(self.failures)),
-            ("elapsed_seconds", round(self.elapsed_seconds, 3)),
+            ("elapsed_seconds", _rounded_elapsed(self.elapsed_seconds)),
         ]
         if self.potential is not None:
             fields.append(("potential", self.potential))
@@ -700,7 +707,7 @@ class OptimizeResult(_MolResultMixin):
             ("n_converged", self.n_converged),
             ("n_failed", self.n_failed),
             ("failures", len(self.failures)),
-            ("elapsed_seconds", round(self.elapsed_seconds, 3)),
+            ("elapsed_seconds", _rounded_elapsed(self.elapsed_seconds)),
         ]
         if self.potential is not None:
             fields.append(("potential", self.potential))
@@ -710,9 +717,11 @@ class OptimizeResult(_MolResultMixin):
 
     def summary(self) -> str:
         pot = f" [{self.potential}]" if self.potential else ""
+        n_skipped = sum(1 for f in self.failures if f.stage == StageId.PREFLIGHT.value)
+        skipped_part = f", {n_skipped} skipped" if n_skipped > 0 else ""
         return (
             f"OptimizeResult{pot}: {self.n_converged}/{len(self.molecules)} converged, "
-            f"{self.n_failed} failed, {len(self.failures)} skipped ({self.elapsed_seconds:.2f}s)"
+            f"{self.n_failed} failed{skipped_part} ({self.elapsed_seconds:.2f}s)"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -739,7 +748,7 @@ class ThermoResult(_MolResultMixin):
     n_transition_states: int = 0
     failures: tuple[FailedRecord, ...] = ()
     elapsed_seconds: float = 0.0
-    temperature_k: float = STANDARD_TEMPERATURE_K
+    temperature_k: float | None = STANDARD_TEMPERATURE_K
     model: str = "truhlar"
     potential: str | None = None
 
@@ -843,7 +852,7 @@ class ThermoResult(_MolResultMixin):
             ("temperature_k", self.temperature_k),
             ("model", self.model),
             ("failures", len(self.failures)),
-            ("elapsed_seconds", round(self.elapsed_seconds, 3)),
+            ("elapsed_seconds", _rounded_elapsed(self.elapsed_seconds)),
         ]
         if self.potential is not None:
             fields.append(("potential", self.potential))
@@ -853,9 +862,14 @@ class ThermoResult(_MolResultMixin):
 
     def summary(self) -> str:
         pot = f" [{self.potential}]" if self.potential else ""
+        temp_part = (
+            f" at {self.temperature_k:g} K"
+            if self.temperature_k is not None and math.isfinite(self.temperature_k)
+            else ""
+        )
         return (
             f"ThermoResult{pot}: {self.n_succeeded} succeeded, {self.n_failed} failed, "
-            f"{self.n_transition_states} TS at {self.temperature_k:g} K ({self.model}, "
+            f"{self.n_transition_states} TS{temp_part} ({self.model}, "
             f"{self.elapsed_seconds:.2f}s)"
         )
 
@@ -892,7 +906,7 @@ class TautomerResult(_MolResultMixin):
             ("n_molecules", self.n_molecules),
             ("n_tautomers", self.n_tautomers),
             ("failures", len(self.failures)),
-            ("elapsed_seconds", round(self.elapsed_seconds, 3)),
+            ("elapsed_seconds", _rounded_elapsed(self.elapsed_seconds)),
         ]
         if self.potential is not None:
             fields.append(("potential", self.potential))
@@ -968,6 +982,7 @@ class ValidationResult:
         return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
     def __rich__(self) -> Any:
+        from rich.markup import escape as escape_markup
         from rich.panel import Panel
         from rich.table import Table
 
@@ -981,19 +996,22 @@ class ValidationResult:
                 sev_style = "red" if issue.severity == "error" else "yellow"
                 table.add_row(
                     "-" if issue.line is None else str(issue.line),
-                    issue.id or "-",
-                    f"[{sev_style}]{issue.severity}[/{sev_style}]",
-                    issue.reason,
+                    escape_markup(issue.id) if issue.id else "-",
+                    f"[{sev_style}]{escape_markup(issue.severity)}[/{sev_style}]",
+                    escape_markup(issue.reason),
                 )
             body: Any = table
         else:
-            body = f"[green]Valid[/green]: {self.n_records} record(s) in {self.source}"
+            body = (
+                f"[green]Valid[/green]: {self.n_records} record(s) in "
+                f"{escape_markup(str(self.source))}"
+            )
 
         border = "green" if self.valid else "red"
         return Panel(
             body,
             title="ValidationResult",
-            subtitle=self.summary(),
+            subtitle=escape_markup(self.summary()),
             border_style=border,
         )
 

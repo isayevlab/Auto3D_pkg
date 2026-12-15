@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 
 from rdkit import Chem
 
@@ -23,32 +24,99 @@ from Auto3D.io.records import record_name
 logger = get_logger(__name__)
 
 
-def distinct_temperatures(mols: Sequence[Chem.Mol]) -> tuple[int, list[str]]:
-    """Return ``(n_distinct, sorted_display_labels)`` across ``temperature_k`` in ``mols``.
+@dataclass(frozen=True, slots=True)
+class GibbsTemperatureSummary:
+    """Temperature-uniformity inspection across a group of Gibbs-energy records."""
 
-    Finite numeric values compare numerically (so ``'298.15'`` and ``'298.150'``
-    agree), while non-finite or non-numeric labels compare verbatim.
+    valid_temps: frozenset[float]
+    invalid_labels: tuple[str, ...]
+    n_missing: int
+    n_present: int
+    labels: tuple[str, ...]
+
+    @property
+    def has_invalid(self) -> bool:
+        """Return True if any record has a non-numeric, non-finite, or non-positive temperature."""
+        return bool(self.invalid_labels)
+
+    @property
+    def has_mixed_missing(self) -> bool:
+        """Return True if some records carry ``temperature_k`` while others omit it."""
+        return self.n_missing > 0 and self.n_present > 0
+
+    @property
+    def is_uniform_valid(self) -> bool:
+        """Return True iff temperatures are all absent or agree on one finite positive value."""
+        return not self.has_invalid and not self.has_mixed_missing and len(self.valid_temps) <= 1
+
+    @property
+    def uniform_temperature_k(self) -> float | None:
+        """Return the single uniform finite positive temperature, or ``None``."""
+        if self.is_uniform_valid and len(self.valid_temps) == 1:
+            return next(iter(self.valid_temps))
+        return None
+
+
+def inspect_gibbs_temperatures(mols: Sequence[Chem.Mol]) -> GibbsTemperatureSummary:
+    """Inspect ``temperature_k`` values across ``mols``, tracking missing and invalid entries.
+
+    Finite positive numeric values compare numerically (so ``'298.15'`` and ``'298.150'``
+    agree), while non-numeric, non-finite, or ``<= 0`` values are flagged as invalid, and
+    partial omission (some records with ``temperature_k``, others missing it) is flagged
+    as non-uniform.
     """
-    seen_numeric: set[float] = set()
-    seen_raw: set[str] = set()
+    valid_temps: set[float] = set()
+    invalid_labels: set[str] = set()
     display: set[str] = set()
+    n_missing = 0
+    n_present = 0
+
     for mol in mols:
         if not mol.HasProp(PropertyKey.TEMPERATURE_K):
+            n_missing += 1
             continue
         raw = str(mol.GetProp(PropertyKey.TEMPERATURE_K)).strip()
         if not raw:
+            n_missing += 1
             continue
+        n_present += 1
         display.add(raw)
         try:
             value = float(raw)
         except ValueError:
-            seen_raw.add(raw)
+            invalid_labels.add(raw)
         else:
-            if math.isfinite(value):
-                seen_numeric.add(value)
+            if math.isfinite(value) and value > 0.0:
+                valid_temps.add(value)
             else:
-                seen_raw.add(raw)
-    return len(seen_numeric) + len(seen_raw), sorted(display)
+                invalid_labels.add(raw)
+
+    if n_missing > 0 and n_present > 0:
+        display.add("<missing>")
+
+    return GibbsTemperatureSummary(
+        valid_temps=frozenset(valid_temps),
+        invalid_labels=tuple(sorted(invalid_labels)),
+        n_missing=n_missing,
+        n_present=n_present,
+        labels=tuple(sorted(display)),
+    )
+
+
+def distinct_temperatures(mols: Sequence[Chem.Mol]) -> tuple[int, list[str]]:
+    """Return ``(n_distinct, sorted_display_labels)`` across ``temperature_k`` in ``mols``.
+
+    Finite positive numeric values compare numerically (so ``'298.15'`` and ``'298.150'``
+    agree), invalid/non-finite/non-positive labels compare verbatim, and partial missing
+    ``temperature_k`` entries are counted as an additional ``'<missing>'`` state.
+    """
+    summary = inspect_gibbs_temperatures(mols)
+    n_distinct = (
+        len(summary.valid_temps)
+        + len(summary.invalid_labels)
+        + (1 if summary.has_mixed_missing else 0)
+    )
+    return n_distinct, list(summary.labels)
 
 
 def _clear_prop(mols: Iterable[Chem.Mol], prop: PropertyKey) -> None:
@@ -126,26 +194,25 @@ def annotate_relative_energies(
         groups = ((group_label, list(mols)),)
 
     for name, group in groups:
-        if basis == EnergyBasis.GIBBS:
-            n_temps, temp_labels = distinct_temperatures(group)
-            if n_temps > 1:
-                _clear_prop(group, rel_prop)
-                logger.warning(
-                    "%d record(s) named %r span %d temperatures (%s); %s is withheld "
-                    "because G(T) carries a -T*S term.",
-                    len(group),
-                    name,
-                    n_temps,
-                    ", ".join(temp_labels),
-                    rel_prop.value,
-                )
-                continue
-
         with_energy = [(mol, try_energy_hartree(mol, basis=basis)) for mol in group]
         usable = [(mol, energy) for mol, energy in with_energy if energy is not None]
         _clear_prop((mol for mol, energy in with_energy if energy is None), rel_prop)
         if not usable:
             continue
+
+        if basis == EnergyBasis.GIBBS:
+            temp_summary = inspect_gibbs_temperatures([mol for mol, _ in usable])
+            if not temp_summary.is_uniform_valid:
+                _clear_prop(group, rel_prop)
+                logger.warning(
+                    "%d record(s) named %r have non-uniform or invalid temperatures (%s); "
+                    "%s is withheld because G(T) carries a -T*S term.",
+                    len(usable),
+                    name,
+                    ", ".join(temp_summary.labels),
+                    rel_prop.value,
+                )
+                continue
 
         reference = min(energy for _, energy in usable)
         for mol, energy in usable:

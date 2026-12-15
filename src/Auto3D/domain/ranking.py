@@ -11,7 +11,7 @@ from typing import TypeAlias
 
 from rdkit import Chem
 
-from Auto3D.domain.energy import clear_relative_energies, distinct_temperatures
+from Auto3D.domain.energy import clear_relative_energies, inspect_gibbs_temperatures
 from Auto3D.domain.filtering import (
     ConformerFilter,
     DropReason,
@@ -19,6 +19,7 @@ from Auto3D.domain.filtering import (
     RMSDConformerFilter,
     validity_drop_reason,
 )
+from Auto3D.domain.geometry import check_connectivity
 from Auto3D.domain.multiplicity import resolve_multiplicity
 from Auto3D.domain.properties import (
     ENERGY_BASIS_SPECS,
@@ -33,7 +34,7 @@ from Auto3D.domain.properties import (
     set_tautomer_rel,
     thermo_succeeded_or_unfiltered,
 )
-from Auto3D.domain.stereo import formula_key
+from Auto3D.domain.stereo import formula_key, stereo_preserved
 from Auto3D.foundation.config import SelectionConfig
 from Auto3D.foundation.constants import (
     DEFAULT_DUPLICATE_ENERGY_TOL_EV,
@@ -156,6 +157,18 @@ def _validate_ranking_args(
             raise ConfigurationError(f"rmsd_tol must be > 0, got {rmsd_tol!r}")
 
 
+def _ranking_group_name(mol: Chem.Mol, *, strip_suffixes: bool) -> str:
+    """Resolve the grouping/output species name without double-stripping decoded molecule IDs."""
+    raw_name = record_name(mol)
+    if not strip_suffixes:
+        return raw_name
+    if raw_name and mol.HasProp(PropertyKey.ID):
+        prop_id = str(mol.GetProp(PropertyKey.ID)).strip()
+        if prop_id and prop_id != raw_name:
+            return raw_name
+    return species_id(raw_name)
+
+
 def _stamp_selected_group(
     group: list[Chem.Mol],
     *,
@@ -176,7 +189,7 @@ def _stamp_selected_group(
         set_relative_energy(mol, rel_kcal, basis=basis)
         clear_prop(mol, other_rel_prop)
         if strip_suffixes and mol.HasProp("_Name"):
-            mol.SetProp("_Name", species_id(mol.GetProp("_Name")))
+            mol.SetProp("_Name", _ranking_group_name(mol, strip_suffixes=True))
 
 
 def rank_conformers(
@@ -251,7 +264,7 @@ def rank_conformers(
                 "every record requires a finite numeric energy."
             ) from exc
 
-        group_key = species_id(raw_name) if strip_suffixes else raw_name
+        group_key = _ranking_group_name(mol, strip_suffixes=strip_suffixes)
         groups[group_key].append((energy_ha, mol))
 
     if n_unflagged:
@@ -276,18 +289,29 @@ def rank_conformers(
         ordered_mols = [mol for _, mol in entries]
 
         if basis == EnergyBasis.GIBBS:
-            n_temps, temp_labels = distinct_temperatures(ordered_mols)
-            if n_temps > 1:
+            temp_summary = inspect_gibbs_temperatures(ordered_mols)
+            if not temp_summary.is_uniform_valid:
+                if temp_summary.has_invalid:
+                    raise InputValidationError(
+                        f"Records for {group_name!r} contain invalid or non-positive temperatures "
+                        f"({', '.join(temp_summary.labels)}); ranking by "
+                        f"{PropertyKey.G_HARTREE.value!r} requires a uniform positive temperature "
+                        "per group because G(T) carries a -T*S term."
+                    )
                 raise InputValidationError(
                     f"Records for {group_name!r} span multiple temperatures "
-                    f"({', '.join(temp_labels)}); ranking by {PropertyKey.G_HARTREE.value!r} "
+                    f"({', '.join(temp_summary.labels)}); ranking by {PropertyKey.G_HARTREE.value!r} "
                     "requires a uniform temperature per group because G(T) carries a -T*S term."
                 )
 
         local_dropped: dict[DropReason, int] = {}
         group_selected: list[Chem.Mol] = []
 
-        if isinstance(resolved_selector, TopK) and resolved_selector.k == 1:
+        if (
+            conformer_filter is None
+            and isinstance(resolved_selector, TopK)
+            and resolved_selector.k == 1
+        ):
             for mol in ordered_mols:
                 drop_reason = validity_drop_reason(mol)
                 if drop_reason is None:
@@ -407,6 +431,7 @@ def select_tautomers_mols(
         str, dict[tuple[str, int, int], list[tuple[float, Chem.Mol, tuple[str, str]]]]
     ] = {}
     n_unconverged = 0
+    n_invalid_structure = 0
     n_bad_energy = 0
 
     for mol in mols:
@@ -419,13 +444,16 @@ def select_tautomers_mols(
         ):
             n_unconverged += 1
             continue
+        if not stereo_preserved(mol) or (
+            mol.GetNumConformers() > 0 and not check_connectivity(mol)
+        ):
+            n_invalid_structure += 1
+            continue
         try:
             energy_ha = read_energy_hartree(mol, basis=basis)
         except (KeyError, ValueError):
             n_bad_energy += 1
             continue
-
-        clear_relative_energies((mol,))
 
         raw_title = record_name(mol)
         base_id = strip_taut_suffix(raw_title)
@@ -443,6 +471,12 @@ def select_tautomers_mols(
         logger.warning(
             "Skipped %d unconverged or failed record(s) during tautomer selection.",
             n_unconverged,
+        )
+    if n_invalid_structure:
+        logger.warning(
+            "Skipped %d record(s) with changed stereochemistry or broken connectivity "
+            "during tautomer selection.",
+            n_invalid_structure,
         )
     if n_bad_energy:
         logger.warning(
@@ -463,11 +497,18 @@ def select_tautomers_mols(
 
         for records in partitions.values():
             if basis == EnergyBasis.GIBBS:
-                n_temps, temp_labels = distinct_temperatures([mol for _, mol, _ in records])
-                if n_temps > 1:
+                temp_summary = inspect_gibbs_temperatures([mol for _, mol, _ in records])
+                if not temp_summary.is_uniform_valid:
+                    if temp_summary.has_invalid:
+                        raise InputValidationError(
+                            f"Tautomer records for {base_id!r} contain invalid or non-positive "
+                            f"temperatures ({', '.join(temp_summary.labels)}); selecting by "
+                            f"{PropertyKey.G_HARTREE.value!r} requires a uniform positive "
+                            "temperature per group because G(T) carries a -T*S term."
+                        )
                     raise InputValidationError(
                         f"Tautomer records for {base_id!r} span multiple temperatures "
-                        f"({', '.join(temp_labels)}); selecting by "
+                        f"({', '.join(temp_summary.labels)}); selecting by "
                         f"{PropertyKey.G_HARTREE.value!r} requires a uniform temperature per "
                         "group because G(T) carries a -T*S term."
                     )
@@ -496,6 +537,7 @@ def select_tautomers_mols(
                         break
 
             for energy_ha, mol in chosen:
+                clear_relative_energies((mol,))
                 rel_kcal = (energy_ha - ref_ha) * HARTREE_TO_KCAL_PER_MOL
                 set_tautomer_rel(mol, rel_kcal)
                 mol.SetProp("_Name", base_id)

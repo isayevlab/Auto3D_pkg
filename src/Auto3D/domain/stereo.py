@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Sequence
 from typing import Final, TypeAlias
@@ -38,6 +39,12 @@ def assign_pnictogen_tags(mol: Chem.Mol, conf_id: int = -1) -> None:
     distinct symmetry-aware canonical ranks (``breakTies=False``). Neighbors are
     ordered by bond order to match RDKit's CW/CCW reference convention.
     """
+    if mol.GetNumConformers() == 0:
+        return
+    conformer = mol.GetConformer(conf_id)
+    if not conformer.Is3D():
+        return
+
     centers = [
         atom
         for atom in mol.GetAtoms()
@@ -53,7 +60,6 @@ def assign_pnictogen_tags(mol: Chem.Mol, conf_id: int = -1) -> None:
         return
 
     ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=False))
-    conformer = mol.GetConformer(conf_id)
 
     for atom in centers:
         neighbors = [bond.GetOtherAtom(atom) for bond in atom.GetBonds()]
@@ -62,6 +68,8 @@ def assign_pnictogen_tags(mol: Chem.Mol, conf_id: int = -1) -> None:
         origin = conformer.GetAtomPosition(atom.GetIdx())
         first, second, third = (conformer.GetAtomPosition(nb.GetIdx()) - origin for nb in neighbors)
         volume = float(first.DotProduct(second.CrossProduct(third)))
+        if not math.isfinite(volume) or abs(volume) < 1e-3:
+            continue
         atom.SetChiralTag(
             Chem.ChiralType.CHI_TETRAHEDRAL_CW
             if volume < 0.0
