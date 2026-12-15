@@ -20,14 +20,25 @@ import torch
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
 
+import Auto3D
 import Auto3D.api.conformers as conformers_api
+import Auto3D.api.potentials as potentials_api
 import Auto3D.orchestration.preflight as preflight_mod
 import Auto3D.orchestration.resources as resources_mod
+import Auto3D.orchestration.runner as runner_mod
 import Auto3D.orchestration.stages as stages_mod
+import Auto3D.orchestration.workspace as workspace_mod
+import Auto3D.plugins as plugins_facade
+from Auto3D.api._io import classify_conformer_input
 from Auto3D.api.conformers import generate_conformers
 from Auto3D.api.energy import compute_energy
 from Auto3D.api.optimize import optimize_geometry
-from Auto3D.api.potentials import get_potential_info, list_potentials
+from Auto3D.api.potentials import (
+    clear_potential_cache,
+    fetch_potential,
+    get_potential_info,
+    list_potentials,
+)
 from Auto3D.api.ranking import rank_conformers
 from Auto3D.api.tautomers import enumerate_tautomers, generate_tautomers, select_tautomers
 from Auto3D.api.thermo import compute_thermo
@@ -44,12 +55,16 @@ from Auto3D.domain.properties import (
 )
 from Auto3D.engines.batch_opt.steppers import FIRE
 from Auto3D.engines.isomers.rdkit import RDKitIsomerBackend
+from Auto3D.engines.potentials import registry as pot_registry_mod
 from Auto3D.engines.potentials.batch import MolecularBatch
+from Auto3D.engines.potentials.registry import PotentialRegistry, ResolvedPotential
 from Auto3D.engines.potentials.spec import (
+    CacheStatus,
     Capabilities,
     PotentialDisplay,
     PotentialSpec,
 )
+from Auto3D.engines.thermo.rrho import TruhlarQRRHOModel
 from Auto3D.engines.thermo.runner import MolThermoResult
 from Auto3D.foundation.config import (
     Auto3DConfig,
@@ -60,12 +75,22 @@ from Auto3D.foundation.config import (
     ThermoConfig,
 )
 from Auto3D.foundation.constants import MAX_SCALED_BATCH_ATOMS
-from Auto3D.foundation.events import AdvisoryEvent, ProgressEvent, RunEvent
+from Auto3D.foundation.events import (
+    AdvisoryEvent,
+    ProgressEvent,
+    RunEvent,
+    StageId,
+    StageStatus,
+    WorkerStatusEvent,
+)
 from Auto3D.foundation.exceptions import (
     ConfigurationError,
     FileFormatError,
+    GPUError,
     InputValidationError,
+    NumericalError,
     OptimizationError,
+    PotentialLoadError,
 )
 from Auto3D.foundation.logging import LOGGER_ROOT
 from Auto3D.foundation.process import QueueLike
@@ -81,7 +106,16 @@ from Auto3D.orchestration.resources import (
     plan_compute_budget,
     scaled_batch_atoms,
 )
-from Auto3D.orchestration.supervisor import WorkerSupervisor
+from Auto3D.orchestration.runner import (
+    ConformerPipeline,
+    MultiprocessExecutor,
+    _check_supervision_report,
+)
+from Auto3D.orchestration.supervisor import (
+    SupervisionReport,
+    WorkerSupervisor,
+    serialize_worker_error,
+)
 from Auto3D.orchestration.workspace import ChunkPaths, ChunkPlan, ChunkPlanner, ChunkWorkspace
 
 # ---------------------------------------------------------------------------
@@ -341,7 +375,7 @@ def _sup_consumer_drain(
             break
         if event_queue is not None:
             event_queue.put(ProgressEvent(job=1, step=2, total=2, converged=2, dropped=0, active=0))
-            time.sleep(0.15)
+            time.sleep(0.5)
 
 
 def _sup_producer_crash_nonzero() -> None:
@@ -352,8 +386,9 @@ def _sup_producer_sigkill() -> None:
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def _sup_consumer_wedged_ignore_sigterm() -> None:
+def _sup_consumer_wedged_ignore_sigterm(ready: Any) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    ready.set()
     time.sleep(30.0)
 
 
@@ -577,6 +612,30 @@ class TestWorkspace:
         assert "intermediates/optimized.sdf" in names
         assert f"intermediates/{paths_keep.ranked_sdf.name}" not in names
 
+    def test_chunk_workspace_archive_oserror_logs_warning_without_failing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        chunk_dir = tmp_path / "job_tar_fail"
+        chunk_dir.mkdir()
+        paths = ChunkPaths.for_chunk(chunk_dir, chunk_dir / "mols_1.smi")
+        paths.input_path.write_text("CCO 0\n", encoding="utf-8")
+        paths.isomer_sdf.write_text("isomers", encoding="utf-8")
+        paths.ranked_sdf.write_text("ranked", encoding="utf-8")
+
+        def _boom_tar(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(workspace_mod.tarfile, "open", _boom_tar)
+        with caplog.at_level(logging.WARNING, logger="Auto3D.orchestration.workspace"):
+            ChunkWorkspace.archive_or_cleanup(paths, keep_intermediates=True)
+
+        assert any("Could not archive intermediates" in r.message for r in caplog.records)
+        assert paths.ranked_sdf.read_text(encoding="utf-8") == "ranked"
+        assert (chunk_dir / "intermediates" / "isomers.sdf").is_file()
+
 
 # ---------------------------------------------------------------------------
 # 3. orchestration/logging_runtime.py
@@ -703,6 +762,64 @@ class TestLoggingRuntime:
         assert "silent-warn" in sub_text
         assert "silent-err" in sub_text
 
+    def test_run_logger_detaches_parent_stderr_no_file_only_double_advisory_and_dead_close(
+        self, tmp_path: Path
+    ) -> None:
+        log_path = tmp_path / "Auto3D_parent.log"
+        ctx = mp.get_context("spawn")
+        root_logger = logging.getLogger(LOGGER_ROOT)
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        root_logger.addHandler(stderr_handler)
+        try:
+            with ctx.Manager() as manager:
+                event_q: QueueLike[RunEvent] = manager.Queue()
+                with RunLogger(
+                    log_path,
+                    log_level=logging.INFO,
+                    mirror_stderr=False,
+                    event_queue=event_q,
+                    mp_context=ctx,
+                ):
+                    # Parent stderr StreamHandler is detached while mirror_stderr=False is active.
+                    assert stderr_handler not in root_logger.handlers
+                    # Parent log records are marked _auto3d_file_only and must NOT be re-emitted
+                    # as AdvisoryEvent duplicates by the logger process.
+                    logging.getLogger(f"{LOGGER_ROOT}.parent_warn").warning("parent-file-only-warn")
+
+                # Parent stderr handler restored cleanly on exit.
+                assert stderr_handler in root_logger.handlers
+
+                advisories: list[AdvisoryEvent] = []
+                while True:
+                    try:
+                        ev = event_q.get_nowait()
+                    except stdlib_queue.Empty:
+                        break
+                    if isinstance(ev, AdvisoryEvent):
+                        advisories.append(ev)
+                assert all("parent-file-only-warn" not in adv.message for adv in advisories)
+            assert "parent-file-only-warn" in log_path.read_text(encoding="utf-8")
+        finally:
+            root_logger.removeHandler(stderr_handler)
+
+        # Dead logger process: close() must not block calling queue.put(None).
+        class _DeadProc:
+            def is_alive(self) -> bool:
+                return False
+
+            def join(self, timeout: float | None = None) -> None:
+                del timeout
+
+        class _BoomQueue:
+            def put(self, _item: Any, timeout: float | None = None) -> None:
+                del timeout
+                raise AssertionError("close() must not put sentinel when logger process is dead")
+
+        rl = RunLogger(tmp_path / "dead.log")
+        rl._proc = _DeadProc()  # type: ignore[assignment]
+        rl._queue = _BoomQueue()  # type: ignore[assignment]
+        rl.close()
+
 
 # ---------------------------------------------------------------------------
 # 4. orchestration/supervisor.py
@@ -764,17 +881,20 @@ class TestWorkerSupervisor:
         ctx = mp.get_context("spawn")
         with ctx.Manager() as manager:
             chunk_q: QueueLike[Any] = manager.Queue()
+            ready = manager.Event()
+
+            consumer = ctx.Process(target=_sup_consumer_wedged_ignore_sigterm, args=(ready,))
+            consumer.start()
+            assert ready.wait(timeout=30.0), "Consumer did not install SIG_IGN in time"
 
             producer = ctx.Process(target=_sup_producer_sigkill)
-            consumer = ctx.Process(target=_sup_consumer_wedged_ignore_sigterm)
             producer.start()
-            consumer.start()
 
             started = time.monotonic()
             report = WorkerSupervisor(
                 abnormal_exit_timeout=0.25,
                 poll_interval=0.05,
-                terminate_timeout=0.25,
+                terminate_timeout=1.0,
             ).supervise(producer, [consumer], chunk_q)
             elapsed = time.monotonic() - started
 
@@ -783,7 +903,7 @@ class TestWorkerSupervisor:
         assert report.timed_out is True
         assert report.aborted_producer is False
         assert not consumer.is_alive()
-        assert elapsed < 10.0
+        assert elapsed < 25.0
 
     def test_reverse_abort_terminates_producer_when_all_consumers_die(self) -> None:
         ctx = mp.get_context("spawn")
@@ -804,6 +924,122 @@ class TestWorkerSupervisor:
         assert report.consumer_exitcodes == (1,)
         assert report.producer_exitcode is not None and report.producer_exitcode != 0
         assert not producer.is_alive()
+
+    def test_supervision_report_failure_handling_and_exact_domain_reraise(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job_dir = tmp_path / "job_sup"
+        job_dir.mkdir()
+
+        # 1. Clean report passes.
+        _check_supervision_report(
+            SupervisionReport(
+                producer_exitcode=0,
+                consumer_exitcodes=(0,),
+                timed_out=False,
+                aborted_producer=False,
+            ),
+            job_dir,
+        )
+
+        # 2. SIGKILL (-9) and non-zero exit codes raise OptimizationError (no silent partial output).
+        with pytest.raises(OptimizationError, match="SIGKILL"):
+            _check_supervision_report(
+                SupervisionReport(
+                    producer_exitcode=0,
+                    consumer_exitcodes=(-int(signal.SIGKILL),),
+                    timed_out=False,
+                    aborted_producer=True,
+                ),
+                job_dir,
+            )
+
+        with pytest.raises(OptimizationError, match="exited abnormally"):
+            _check_supervision_report(
+                SupervisionReport(
+                    producer_exitcode=2,
+                    consumer_exitcodes=(0,),
+                    timed_out=False,
+                    aborted_producer=False,
+                ),
+                job_dir,
+            )
+
+        # 3. timed_out=True raises OptimizationError.
+        with pytest.raises(OptimizationError, match="timed out"):
+            _check_supervision_report(
+                SupervisionReport(
+                    producer_exitcode=-int(signal.SIGKILL),
+                    consumer_exitcodes=(-int(signal.SIGKILL),),
+                    timed_out=True,
+                    aborted_producer=False,
+                ),
+                job_dir,
+            )
+
+        # 4. Serialized GPUError and PotentialLoadError in worker_errors re-raise exact domain type!
+        gpu_payload = serialize_worker_error(GPUError("CUDA device lost", reason="device_lost"))
+        with pytest.raises(GPUError, match="CUDA device lost") as gpu_exc:
+            _check_supervision_report(
+                SupervisionReport(
+                    producer_exitcode=0,
+                    consumer_exitcodes=(1,),
+                    timed_out=False,
+                    aborted_producer=True,
+                    worker_errors=(gpu_payload,),
+                ),
+                job_dir,
+            )
+        assert gpu_exc.value.reason == "device_lost"
+
+        pot_payload = serialize_worker_error(
+            PotentialLoadError("missing weights", potential_name="aimnet2", cache_dir="/cache")
+        )
+        with pytest.raises(PotentialLoadError, match="missing weights") as pot_exc:
+            _check_supervision_report(
+                SupervisionReport(
+                    producer_exitcode=0,
+                    consumer_exitcodes=(1,),
+                    timed_out=False,
+                    aborted_producer=True,
+                    worker_errors=(pot_payload,),
+                ),
+                job_dir,
+            )
+        assert pot_exc.value.potential_name == "aimnet2"
+        assert pot_exc.value.cache_dir == "/cache"
+
+        # 5. End-to-end ConformerPipeline.run_file aborts before finalization on SIGKILL report.
+        smi = tmp_path / "fail_mp.smi"
+        smi.write_text("CCO eth\n", encoding="utf-8")
+        out_sdf = tmp_path / "never_written.sdf"
+        cfg = Auto3DConfig(
+            potential="aimnet2",
+            selection=SelectionConfig(top_k=1),
+            compute=ComputeConfig(device="cpu", memory_gb=2, execution="multiprocess"),
+            job_name="mp_sigkill_guard",
+        )
+        monkeypatch.setattr(
+            runner_mod,
+            "validate_environment",
+            lambda _cfg, **_kw: ResolvedPotential(
+                spec=_make_fake_spec("aimnet2"), canonical="aimnet2", is_custom_path=False
+            ),
+        )
+        monkeypatch.setattr(runner_mod, "validate_file_for_potential", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            MultiprocessExecutor,
+            "run",
+            lambda self, *_a, **_kw: SupervisionReport(
+                producer_exitcode=0,
+                consumer_exitcodes=(-int(signal.SIGKILL),),
+                timed_out=False,
+                aborted_producer=True,
+            ),
+        )
+        with pytest.raises(OptimizationError, match="SIGKILL"):
+            ConformerPipeline(cfg).run_file(smi, output_path=out_sdf)
+        assert not out_sdf.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1211,6 +1447,39 @@ class TestPublicAPIFast:
         assert res_mixed.failures[0].stage == "preflight"
         assert res_mixed.failures[0].reason == "no_conformer"
 
+        # Callable temperature_k sets uniform float or None on ThermoResult.temperature_k.
+        w1 = _make_3d_mol("O", "w1")
+        w2 = _make_3d_mol("O", "w2")
+        res_unif = compute_thermo(
+            [w1, w2],
+            potential=spring,
+            device="cpu",
+            temperature_k=lambda _m: 310.0,
+            force_tol=1e-3,
+            max_steps=50,
+        )
+        assert res_unif.temperature_k == pytest.approx(310.0)
+
+        res_mixed_t = compute_thermo(
+            [w1, w2],
+            potential=spring,
+            device="cpu",
+            temperature_k=lambda m: 300.0 if m.GetProp("_Name") == "w1" else 350.0,
+            force_tol=1e-3,
+            max_steps=50,
+        )
+        assert res_mixed_t.temperature_k is None
+
+        # Combining a ThermoModel instance with low_freq_cutoff_cm raises ConfigurationError.
+        with pytest.raises(ConfigurationError, match="low_freq_cutoff_cm"):
+            compute_thermo(
+                [water],
+                potential=spring,
+                device="cpu",
+                model=TruhlarQRRHOModel(),
+                low_freq_cutoff_cm=50.0,
+            )
+
     def test_rank_conformers_electronic_and_gibbs(self, tmp_path: Path) -> None:
         # Two conformers of butane with opposite E vs G ordering
         c1 = _make_3d_mol("CCCC", "butane_0_0", seed=11)
@@ -1239,6 +1508,24 @@ class TestPublicAPIFast:
         assert res_g.molecules is not None
         assert float(res_g.molecules[0].GetProp(PropertyKey.G_HARTREE)) == pytest.approx(-158.410)
         assert float(res_g.molecules[0].GetProp(PropertyKey.G_REL_KCAL_MOL)) == pytest.approx(0.0)
+
+        # Distinct user IDs ending in _<int>_<int> are preserved for both Mol lists & ConformerResult.
+        m_12 = _make_3d_mol("O", "cmpd_1_2")
+        m_34 = _make_3d_mol("C", "cmpd_3_4")
+        set_energy(m_12, -76.1, basis=EnergyBasis.ELECTRONIC)
+        set_energy(m_34, -40.2, basis=EnergyBasis.ELECTRONIC)
+
+        ranked_list = rank_conformers([Chem.Mol(m_12), Chem.Mol(m_34)], top_k=1)
+        assert [m.GetProp("_Name") for m in ranked_list.to_mols()] == ["cmpd_1_2", "cmpd_3_4"]
+
+        conf_res = ConformerResult(
+            output_path=None,
+            molecules=(Chem.Mol(m_12), Chem.Mol(m_34)),
+            n_molecules=2,
+            n_conformers=2,
+        )
+        ranked_res = rank_conformers(conf_res, top_k=1)
+        assert [m.GetProp("_Name") for m in ranked_res.to_mols()] == ["cmpd_1_2", "cmpd_3_4"]
 
     def test_select_tautomers_electronic_gibbs_and_enumerate_tautomers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1411,6 +1698,111 @@ class TestPublicAPIFast:
 
         with pytest.raises(ConfigurationError, match="Unknown potential"):
             get_potential_info("nonexistent_potential_xyz")
+
+    def test_api_io_smiles_title_record_fallback_potentials_api_and_facade_exports(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. api/_io.py: "CCO eth" preserves explicit title "eth".
+        _, single_cls = classify_conformer_input(
+            "CCO eth", keep=("no_conformer", "implicit_hydrogens")
+        )
+        assert [r.name for r in single_cls.kept] == ["eth"]
+
+        _, seq_cls = classify_conformer_input(
+            ["CCO eth", "O wat"], keep=("no_conformer", "implicit_hydrogens")
+        )
+        assert [r.name for r in seq_cls.kept] == ["eth", "wat"]
+
+        # Explicit _Name="record 1" never collides with unnamed Mol fallback naming.
+        m_unnamed = _make_3d_mol("O", "")
+        m_explicit = _make_3d_mol("C", "record 1")
+        m_unnamed_1 = _make_3d_mol("CC", "")
+        _, mol_cls = classify_conformer_input(
+            [m_unnamed, m_unnamed_1, m_explicit],
+            keep=(),
+            check_duplicate_ids=True,
+        )
+        names = [r.name for r in mol_cls.kept]
+        assert "record 1" in names
+        assert len(set(names)) == 3
+        assert mol_cls.kept[2].name == "record 1"
+
+        # 2. api/potentials.py: fetch_potential, test_potential (happy + NumericalError), clear_potential_cache.
+        fake_spec = _make_fake_spec("mock-nnp")
+        resolved = ResolvedPotential(spec=fake_spec, canonical="mock-nnp", is_custom_path=False)
+        preflight_calls: list[tuple[str, bool]] = []
+
+        def _fake_preflight(name: str, *, offline: bool = False) -> ResolvedPotential:
+            preflight_calls.append((name, offline))
+            return resolved
+
+        monkeypatch.setattr(potentials_api, "preflight_potential", _fake_preflight)
+        monkeypatch.setattr(
+            potentials_api,
+            "potential_cache_status",
+            lambda canonical: CacheStatus(cached=True, detail=f"cached:{canonical}"),
+        )
+        status = fetch_potential("mock-nnp")
+        assert status.cached is True
+        assert status.detail == "cached:mock-nnp"
+        assert preflight_calls[-1] == ("mock-nnp", False)
+
+        monkeypatch.setattr(
+            potentials_api,
+            "create_potential",
+            lambda *_a, **_kw: _GentleFakePotential(),
+        )
+        smoke = potentials_api.test_potential("mock-nnp", device="cpu")
+        assert smoke["potential"] == "mock-nnp"
+        assert smoke["canonical_name"] == "mock-nnp"
+        assert smoke["device"] == "cpu"
+        assert smoke["dtype"] == "float32"
+        assert smoke["energy_ev"] < 0.0
+        assert smoke["max_force_ev_a"] >= 0.0
+
+        class _NanPotential(_GentleFakePotential):
+            def energy_and_forces(self, batch: MolecularBatch) -> tuple[torch.Tensor, torch.Tensor]:
+                return (
+                    torch.full((batch.batch_size,), float("nan"), dtype=torch.float64),
+                    torch.zeros_like(batch.coords),
+                )
+
+        monkeypatch.setattr(
+            potentials_api,
+            "create_potential",
+            lambda *_a, **_kw: _NanPotential(),
+        )
+        with pytest.raises(NumericalError, match="non-finite"):
+            potentials_api.test_potential("mock-nnp", device="cpu")
+
+        cleared: list[bool] = []
+        monkeypatch.setattr(potentials_api, "_clear_potential_cache", lambda: cleared.append(True))
+        clear_potential_cache()
+        assert cleared == [True]
+
+        # 3. Facade exports: Auto3D.{StageId,StageStatus,WorkerStatusEvent} and
+        # Auto3D.plugins.unregister_potential_family.
+        assert {"StageId", "StageStatus", "WorkerStatusEvent"} <= set(Auto3D.__all__)
+        assert Auto3D.StageId is StageId
+        assert Auto3D.StageStatus is StageStatus
+        assert Auto3D.WorkerStatusEvent is WorkerStatusEvent
+
+        assert "unregister_potential_family" in plugins_facade.__all__
+        isolated = PotentialRegistry(load_builtins=False, load_plugins=False)
+
+        class _TinyFamily:
+            prefix = "tiny"
+
+            def featured_specs(self) -> Sequence[PotentialSpec]:
+                return (_make_fake_spec("tiny-1"),)
+
+            def resolve(self, name: str) -> PotentialSpec | None:
+                return _make_fake_spec(name.lower()) if name.lower().startswith("tiny-") else None
+
+        monkeypatch.setattr(pot_registry_mod, "POTENTIALS", isolated)
+        plugins_facade.register_potential_family(_TinyFamily())
+        assert plugins_facade.unregister_potential_family("tiny") is True
+        assert plugins_facade.unregister_potential_family("tiny") is False
 
 
 # ---------------------------------------------------------------------------

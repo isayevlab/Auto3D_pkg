@@ -187,6 +187,31 @@ class TestRMSDConformerFilter:
         assert [float(m.GetProp(PropertyKey.E_HARTREE)) for m in res.selected] == [-76.03, -76.01]
         assert res.dropped[DropReason.DUPLICATE] == 1
 
+        # Regression: custom ConformerFilter MUST still run under TopK(1) (never bypassed).
+        calls: list[int] = []
+
+        class _DropFirstFilter:
+            def filter(
+                self,
+                mols: Sequence[Chem.Mol | None],
+                *,
+                basis: EnergyBasis = EnergyBasis.ELECTRONIC,
+            ) -> FilterResult:
+                del basis
+                calls.append(len(mols))
+                kept = [m for i, m in enumerate(mols) if m is not None and i > 0]
+                return FilterResult(kept=kept, dropped={DropReason.DUPLICATE: 1})
+
+        res_k1 = rank_conformers(
+            [Chem.Mol(m) for m in mols],
+            TopK(1),
+            conformer_filter=_DropFirstFilter(),
+        )
+        assert calls == [3]
+        assert len(res_k1.selected) == 1
+        assert float(res_k1.selected[0].GetProp(PropertyKey.E_HARTREE)) == pytest.approx(-76.02)
+        assert res_k1.dropped[DropReason.DUPLICATE] == 1
+
 
 # ===========================================================================
 # 2. Zero-pandas rank_conformers & rank_sdf
@@ -366,6 +391,28 @@ class TestRanking:
             rank_sdf(in_sdf, out_sdf, TopK(1), overwrite=False)
         rank_sdf(in_sdf, out_sdf, TopK(1), overwrite=True)
 
+        # Decoded user IDs ending in _<int>_<int> (with distinct PropertyKey.ID) stay distinct.
+        c12 = make_3d_mol(
+            "O",
+            name="cmpd_1_2",
+            props={
+                PropertyKey.ID: "cmpd_1_2_0_0",
+                PropertyKey.E_HARTREE: "-76.1",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        c34 = make_3d_mol(
+            "C",
+            name="cmpd_3_4",
+            props={
+                PropertyKey.ID: "cmpd_3_4_0_0",
+                PropertyKey.E_HARTREE: "-40.2",
+                PropertyKey.CONVERGED: "True",
+            },
+        )
+        res_distinct = rank_conformers([c12, c34], TopK(1), strip_suffixes=True)
+        assert [m.GetProp("_Name") for m in res_distinct.selected] == ["cmpd_1_2", "cmpd_3_4"]
+
 
 # ===========================================================================
 # 3. Zero-pandas select_tautomers_mols (electronic & Gibbs)
@@ -498,3 +545,59 @@ class TestTautomerSelection:
         # All 3 distinct (formula, charge, mult) partitions of "second" kept, followed by "first".
         assert [m.GetProp("_Name") for m in selected] == ["second", "second", "second", "first"]
         assert all(float(m.GetProp(PropertyKey.TAUTOMER_REL_KCAL_MOL)) == 0.0 for m in selected)
+
+    def test_select_tautomers_rejects_stereo_changed_and_broken_connectivity_without_mutating(
+        self,
+    ) -> None:
+        pyridone = make_3d_mol(
+            "O=c1cccc[nH]1",
+            name="pyr@taut1",
+            props={
+                PropertyKey.CONVERGED: "True",
+                PropertyKey.E_HARTREE: "-320.10",
+                PropertyKey.E_REL_KCAL_MOL: "1.0",
+            },
+        )
+        hydroxy = make_3d_mol(
+            "Oc1ccccn1",
+            name="pyr@taut2",
+            props={
+                PropertyKey.CONVERGED: "True",
+                PropertyKey.E_HARTREE: "-320.05",
+                PropertyKey.E_REL_KCAL_MOL: "2.5",
+            },
+        )
+        stereo_bad = _clone_with(
+            pyridone,
+            name="pyr@taut3",
+            **{
+                PropertyKey.E_HARTREE: "-320.50",
+                PropertyKey.E_REL_KCAL_MOL: "0.0",
+                PropertyKey.STEREO_CHANGED: "True",
+            },
+        )
+        # Broken connectivity: stretch H2 bond well beyond 1.25x covalent length.
+        broken = make_mol_with_coords(
+            "[H][H]",
+            [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            add_hs=False,
+            name="pyr@taut4",
+            props={
+                PropertyKey.CONVERGED: "True",
+                PropertyKey.E_HARTREE: "-320.40",
+                PropertyKey.E_REL_KCAL_MOL: "0.5",
+            },
+        )
+
+        selected = select_tautomers_mols([stereo_bad, broken, pyridone, hydroxy], TopK(1))
+        assert len(selected) == 1
+        assert float(selected[0].GetProp(PropertyKey.E_HARTREE)) == pytest.approx(-320.10)
+        assert selected[0].GetProp("_Name") == "pyr"
+        assert not selected[0].HasProp(PropertyKey.E_REL_KCAL_MOL)
+
+        # Unselected valid & rejected input molecules must NOT be mutated!
+        assert hydroxy.GetProp("_Name") == "pyr@taut2"
+        assert hydroxy.GetProp(PropertyKey.E_REL_KCAL_MOL) == "2.5"
+        assert not hydroxy.HasProp(PropertyKey.TAUTOMER_REL_KCAL_MOL)
+        assert stereo_bad.GetProp(PropertyKey.E_REL_KCAL_MOL) == "0.0"
+        assert broken.GetProp(PropertyKey.E_REL_KCAL_MOL) == "0.5"

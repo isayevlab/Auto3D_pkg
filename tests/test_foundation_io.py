@@ -95,6 +95,7 @@ from Auto3D.io.sdf import (
     classify_sdf,
     count_sdf_output,
     iter_sdf_raw_blocks,
+    open_sdf,
     read_source_ids,
     reconcile_ids,
     reorder_sdf,
@@ -384,6 +385,45 @@ class TestFilesystemGuards:
         )
         assert derive_output_path(tmp_path / "ligs.smi", "", ".sdf") == tmp_path / "ligs.sdf"
 
+    def test_atomic_write_readonly_overwrite_nested_dirs_and_dangling_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        # Overwriting a read-only (0o444) file succeeds and preserves permissions.
+        readonly = tmp_path / "readonly.sdf"
+        readonly.write_text("old", encoding="utf-8")
+        os.chmod(readonly, 0o444)
+        try:
+            with atomic_write_path(readonly, suffix=".sdf") as staging:
+                staging.write_text("new-content", encoding="utf-8")
+            assert readonly.read_text(encoding="utf-8") == "new-content"
+            assert stat.S_IMODE(readonly.stat().st_mode) == 0o444
+
+            mol = make_3d_mol("O", name="w")
+            res = ConformerResult(output_path=None, molecules=(mol,), n_molecules=1, n_conformers=1)
+            res.to_sdf(readonly, overwrite=True)
+            assert len(read_sdf(readonly)) == 1
+            assert stat.S_IMODE(readonly.stat().st_mode) == 0o444
+        finally:
+            if readonly.exists():
+                os.chmod(readonly, 0o644)
+
+        # Auto-creates missing nested parent directories.
+        nested_target = tmp_path / "deep" / "nested" / "dir" / "out.txt"
+        assert not nested_target.parent.exists()
+        with atomic_write_path(nested_target, suffix=".txt") as staging:
+            staging.write_text("nested", encoding="utf-8")
+        assert nested_target.read_text(encoding="utf-8") == "nested"
+
+        # check_output_overwrite rejects dangling symlinks when overwrite=False.
+        dangling = tmp_path / "dangling.sdf"
+        dangling.symlink_to(tmp_path / "nonexistent_target.sdf")
+        assert not dangling.exists()
+        assert os.path.lexists(dangling)
+        with pytest.raises(OutputExistsError) as exc_info:
+            check_output_overwrite(dangling, overwrite=False)
+        assert exc_info.value.path == dangling
+        check_output_overwrite(dangling, overwrite=True)
+
 
 # ===========================================================================
 # 3. Host and cgroup memory detection
@@ -555,6 +595,58 @@ class TestRegistryAndEvents:
         # Subsequent lookups do not re-trigger discovery.
         assert len(reg) == 2
         assert calls == ["auto3d.test_group"]
+
+    def test_registry_non_string_name_and_lock_free_discovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reg: Registry[int, str] = Registry("plugin", entry_point_group="auto3d.lockfree")
+
+        # Non-string names raise ConfigurationError rather than AttributeError.
+        bad_name: Any = 123
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            reg.register(bad_name, 1, "m")
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            reg.resolve(bad_name)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            reg.entry(bad_name)
+        with pytest.raises(ConfigurationError, match="must be a string"):
+            reg.unregister(bad_name)
+
+        # Entry-point discovery runs outside self._lock so concurrent register(..., discover=False)
+        # does not deadlock while ep.load() is executing.
+        entered_ep = threading.Event()
+        unblock_ep = threading.Event()
+
+        def _slow_ep_load() -> Entry[int, str]:
+            entered_ep.set()
+            assert unblock_ep.wait(timeout=5.0), "Timed out waiting for concurrent register"
+            return Entry(name="from_ep", value=42, meta="ep")
+
+        monkeypatch.setattr(
+            importlib.metadata,
+            "entry_points",
+            lambda *, group: [_FakeEntryPoint("slow", _slow_ep_load)],
+        )
+
+        resolved: list[int] = []
+
+        def _discover_thread() -> None:
+            resolved.append(reg.resolve("from_ep"))
+
+        t = threading.Thread(target=_discover_thread)
+        t.start()
+        try:
+            assert entered_ep.wait(timeout=5.0)
+            reg.register("concurrent", 7, "m", discover=False)
+            unblock_ep.set()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        finally:
+            unblock_ep.set()
+            t.join(timeout=2.0)
+
+        assert resolved == [42]
+        assert reg.resolve("concurrent") == 7
 
     def test_event_bus_and_pickleable_run_events(self) -> None:
         events: list[RunEvent] = [
@@ -909,9 +1001,43 @@ class TestAuto3DConfig:
                 ComputeConfig(device=bad_dev)
 
         assert Auto3DConfig(job_name="valid_job-1").job_name == "valid_job-1"
+        assert Auto3DConfig(job_name="  trimmed_job  ").job_name == "trimmed_job"
         for bad_name in ("../escape", "a/../b", "dir/sub", "dir\\sub", "bad\x00name", "bad\nname"):
             with pytest.raises(ConfigurationError):
                 Auto3DConfig(job_name=bad_name)
+
+        # random_seed bounds: [0, 2**32 - 1]
+        assert ComputeConfig(random_seed=0).random_seed == 0
+        assert ComputeConfig(random_seed=2**32 - 1).random_seed == 2**32 - 1
+        for bad_seed in (-1, 2**32):
+            with pytest.raises(ConfigurationError):
+                ComputeConfig(random_seed=bad_seed)
+
+    def test_config_corrupt_and_non_utf8_json_toml_yaml_errors(self, tmp_path: Path) -> None:
+        corrupt_json = tmp_path / "corrupt.json"
+        corrupt_json.write_text("{not valid json", encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            Auto3DConfig.from_json(corrupt_json)
+
+        non_utf8_json = tmp_path / "non_utf8.json"
+        non_utf8_json.write_bytes(b"\xff\xfe\x00\x01")
+        with pytest.raises(ConfigurationError):
+            Auto3DConfig.from_json(non_utf8_json)
+
+        corrupt_toml = tmp_path / "corrupt.toml"
+        corrupt_toml.write_text("potential = [unclosed", encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            Auto3DConfig.from_toml(corrupt_toml)
+
+        non_utf8_toml = tmp_path / "non_utf8.toml"
+        non_utf8_toml.write_bytes(b"\xff\xfe\x00\x01")
+        with pytest.raises(ConfigurationError):
+            Auto3DConfig.from_toml(non_utf8_toml)
+
+        non_utf8_yaml = tmp_path / "non_utf8.yaml"
+        non_utf8_yaml.write_bytes(b"\xff\xfe\x00\x01")
+        with pytest.raises(ConfigurationError):
+            Auto3DConfig.from_yaml(non_utf8_yaml)
 
 
 # ===========================================================================
@@ -1235,3 +1361,166 @@ class TestIORecordsSmiSdfResults:
         assert json.loads(val_bad.to_json())["valid"] is False
         with pytest.raises(InputValidationError, match="Invalid SMILES"):
             val_bad.raise_if_invalid()
+
+    def test_open_sdf_zero_byte_and_result_regressions(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from rich.console import Console
+
+        # open_sdf on a 0-byte SDF yields an empty iterator cleanly.
+        empty_sdf = tmp_path / "empty.sdf"
+        empty_sdf.write_bytes(b"")
+        with open_sdf(empty_sdf) as supplier:
+            assert list(supplier) == []
+
+        # by_molecule() keeps user IDs with _<int>_<int> suffixes distinct.
+        m_a = make_3d_mol(
+            "O",
+            name="cmpd_1_2",
+            props={PropertyKey.E_HARTREE: "-76.002", PropertyKey.CONVERGED: "True"},
+        )
+        m_b = make_3d_mol(
+            "C",
+            name="cmpd_3_4",
+            props={PropertyKey.E_HARTREE: "-40.000", PropertyKey.CONVERGED: "True"},
+        )
+        m_a_hi = make_3d_mol(
+            "O",
+            name="cmpd_1_2",
+            props={PropertyKey.E_HARTREE: "-76.000", PropertyKey.CONVERGED: "True"},
+        )
+        distinct_res = ConformerResult(
+            output_path=None,
+            molecules=(m_a, m_a_hi, m_b),
+            n_molecules=2,
+            n_conformers=3,
+            potential="[aimnet2][/1]",
+        )
+        grouped = distinct_res.by_molecule()
+        assert list(grouped) == ["cmpd_1_2", "cmpd_3_4"]
+        assert len(grouped["cmpd_1_2"]) == 2
+        assert len(grouped["cmpd_3_4"]) == 1
+
+        # boltzmann_weights(temperature_k=1e-322) hits 0 K limit cleanly without overflow/ZeroDiv.
+        weights_0k = distinct_res.boltzmann_weights(temperature_k=1e-322)
+        assert weights_0k["cmpd_1_2"] == (1.0, 0.0)
+        assert weights_0k["cmpd_3_4"] == (1.0,)
+
+        # _MolResultMixin.__rich__() and ValidationResult.__rich__() escape Rich markup tokens.
+        console = Console(record=True, width=120)
+        console.print(distinct_res)
+        rendered_res = console.export_text()
+        assert "[aimnet2][/1]" in rendered_res
+
+        val_ok_markup = ValidationResult(source=Path("[test.smi]"), valid=True, n_records=1)
+        val_bad_markup = ValidationResult(
+            source=Path("[test.smi]"),
+            valid=False,
+            n_records=1,
+            issues=(
+                ValidationIssue(
+                    line=1,
+                    id="mol[/1]",
+                    reason="unsupported [aimnet2] tag in [test.smi]",
+                ),
+            ),
+        )
+        console_v = Console(record=True, width=120)
+        console_v.print(val_ok_markup)
+        console_v.print(val_bad_markup)
+        rendered_val = console_v.export_text()
+        assert "[test.smi]" in rendered_val
+        assert "mol[/1]" in rendered_val
+        assert "[aimnet2]" in rendered_val
+
+        # OptimizeResult.summary() does not double-count optimize failures as skipped.
+        opt_fail_only = OptimizeResult(
+            output_path=None,
+            molecules=(m_a, m_b),
+            n_converged=1,
+            n_failed=1,
+            failures=(FailedRecord(id="cmpd_3_4", reason="unconverged", stage="optimize"),),
+            elapsed_seconds=0.25,
+            potential="aimnet2",
+        )
+        assert "skipped" not in opt_fail_only.summary()
+        assert "1 failed" in opt_fail_only.summary()
+
+        opt_with_skip = OptimizeResult(
+            output_path=None,
+            molecules=(m_a,),
+            n_converged=1,
+            n_failed=1,
+            failures=(
+                FailedRecord(id="cmpd_3_4", reason="unconverged", stage="optimize"),
+                FailedRecord(id="bad", reason="dummy_atoms", stage=StageId.PREFLIGHT.value),
+            ),
+            elapsed_seconds=0.25,
+            potential="aimnet2",
+        )
+        assert "1 failed, 1 skipped" in opt_with_skip.summary()
+
+        # ThermoResult properties & temperature_k=None support.
+        rec_min: Any = SimpleNamespace(
+            mol=m_a,
+            terms=SimpleNamespace(
+                electronic_hartree=-76.002,
+                gibbs_hartree=-76.010,
+                enthalpy_hartree=-75.990,
+                entropy_hartree_per_k=0.000067,
+                zpe_hartree=0.021,
+            ),
+            spectrum=SimpleNamespace(
+                raw_wavenumbers_cm=(1600.0, 3650.0, 3750.0),
+                real_wavenumbers_cm=(1600.0, 3650.0, 3750.0),
+                is_transition_state=False,
+            ),
+            failed_reason=None,
+        )
+        rec_ts: Any = SimpleNamespace(
+            mol=m_b,
+            terms=SimpleNamespace(
+                electronic_hartree=-40.000,
+                gibbs_hartree=-40.005,
+                enthalpy_hartree=-39.985,
+                entropy_hartree_per_k=0.000055,
+                zpe_hartree=0.044,
+            ),
+            spectrum=SimpleNamespace(
+                raw_wavenumbers_cm=(-180.5, 1300.0, 3000.0),
+                real_wavenumbers_cm=(1300.0, 3000.0),
+                is_transition_state=True,
+            ),
+            failed_reason=None,
+        )
+        rec_fail: Any = SimpleNamespace(
+            mol=m_a_hi,
+            terms=None,
+            spectrum=None,
+            failed_reason="hessian_failed",
+        )
+        thermo_res = ThermoResult(
+            output_path=None,
+            molecules=(m_a, m_b, m_a_hi),
+            records=(rec_min, rec_ts, rec_fail),
+            n_succeeded=2,
+            n_failed=1,
+            n_transition_states=1,
+            temperature_k=None,
+            model="truhlar",
+            potential="aimnet2",
+        )
+        assert thermo_res.gibbs_hartree == (-76.010, -40.005, None)
+        assert thermo_res.enthalpies_hartree == (-75.990, -39.985, None)
+        assert thermo_res.entropies_hartree_per_k == (0.000067, 0.000055, None)
+        assert thermo_res.zpes_hartree == (0.021, 0.044, None)
+        assert thermo_res.frequencies_cm == (
+            (1600.0, 3650.0, 3750.0),
+            (-180.5, 1300.0, 3000.0),
+            None,
+        )
+        assert len(thermo_res.transition_states) == 1
+        assert thermo_res.transition_states[0] is rec_ts
+        assert thermo_res.temperature_k is None
+        assert " at " not in thermo_res.summary()
+        assert json.loads(thermo_res.to_json())["temperature_k"] is None
