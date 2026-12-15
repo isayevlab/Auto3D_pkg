@@ -57,6 +57,7 @@ __all__ = [
     "register_potential",
     "unregister_potential",
     "register_potential_family",
+    "unregister_potential_family",
     "list_potentials",
     "register_optimizer",
     "unregister_optimizer",
@@ -218,6 +219,16 @@ else:
             globals()[name] = value
             return value
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def unregister_potential_family(prefix: str) -> bool:
+    """Unregister a dynamic :class:`PotentialFamily` by ``prefix`` from the default registry."""
+    from Auto3D.engines.potentials import registry as _pot_registry
+
+    fn = getattr(_pot_registry, "unregister_potential_family", None)
+    if callable(fn):
+        return bool(fn(prefix))
+    return _pot_registry.POTENTIALS.unregister_family(prefix)
 
 
 def __dir__() -> list[str]:

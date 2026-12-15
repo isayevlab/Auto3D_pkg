@@ -101,7 +101,17 @@ class ChunkWorkspace:
 
         staging_dir = chunk.chunk_dir / "intermediates"
         archive_path = chunk.chunk_dir / "intermediates.tar.gz"
-        staging_dir.mkdir(exist_ok=True)
+        try:
+            staging_dir.mkdir(exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Could not create intermediates staging directory %s (%s); "
+                "leaving intermediates in place.",
+                staging_dir,
+                exc,
+            )
+            return
+
         for entry in chunk.chunk_dir.iterdir():
             if (
                 is_same_path(entry, staging_dir)
@@ -116,12 +126,21 @@ class ChunkWorkspace:
                     "Could not move %s into %s; leaving it in place.", entry, staging_dir
                 )
 
-        with (
-            atomic_write_path(archive_path, suffix=".tar.gz") as tmp_archive,
-            tarfile.open(tmp_archive, "w:gz") as tar,
-        ):
-            tar.add(staging_dir, arcname=staging_dir.name)
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        try:
+            with (
+                atomic_write_path(archive_path, suffix=".tar.gz") as tmp_archive,
+                tarfile.open(tmp_archive, "w:gz") as tar,
+            ):
+                tar.add(staging_dir, arcname=staging_dir.name)
+        except (OSError, tarfile.TarError) as exc:
+            logger.warning(
+                "Could not archive intermediates to %s (%s); leaving %s in place.",
+                archive_path,
+                exc,
+                staging_dir,
+            )
+        else:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 class ChunkPlanner:
@@ -133,19 +152,25 @@ class ChunkPlanner:
         config: Auto3DConfig,
         *,
         output_path: Path | None = None,
+        device_override: str | None = None,
         gpu_probe: GpuProbe | None = None,
         cpu_probe: CpuMemoryProbe | None = None,
     ) -> ChunkPlan:
         """Plan chunk files for ``input_path``, cleaning up ``job_dir`` if intake fails."""
         src = Path(input_path)
-        input_format = detect_input_format(src)
         if not src.exists():
             raise InputValidationError(f"Input file does not exist: {src}")
         if not src.is_file():
             raise InputValidationError(f"Input path is not a file: {src}")
+        input_format = detect_input_format(src)
 
         src_resolved = src.resolve()
-        budget = plan_compute_budget(config, gpu_probe=gpu_probe, cpu_probe=cpu_probe)
+        budget = plan_compute_budget(
+            config,
+            device_override=device_override,
+            gpu_probe=gpu_probe,
+            cpu_probe=cpu_probe,
+        )
 
         job_tag = config.job_name or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         job_dir = src_resolved.parent / f"{src_resolved.stem}_{job_tag}"

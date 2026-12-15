@@ -47,8 +47,12 @@ __all__ = [
     "run_tautomer_file_stage",
     # Supervisor
     "SupervisionReport",
+    "WorkerErrorPayload",
     "WorkerSupervisor",
+    "drain_error_queue",
     "drain_event_queue",
+    "reconstruct_worker_error",
+    "serialize_worker_error",
     # Workers
     "ChunkWorkItem",
     "consumer_worker",
@@ -106,8 +110,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "run_tautomer_file_stage": ("Auto3D.orchestration.stages", "run_tautomer_file_stage"),
     "SupervisionReport": ("Auto3D.orchestration.supervisor", "SupervisionReport"),
+    "WorkerErrorPayload": ("Auto3D.orchestration.supervisor", "WorkerErrorPayload"),
     "WorkerSupervisor": ("Auto3D.orchestration.supervisor", "WorkerSupervisor"),
+    "drain_error_queue": ("Auto3D.orchestration.supervisor", "drain_error_queue"),
     "drain_event_queue": ("Auto3D.orchestration.supervisor", "drain_event_queue"),
+    "reconstruct_worker_error": ("Auto3D.orchestration.supervisor", "reconstruct_worker_error"),
+    "serialize_worker_error": ("Auto3D.orchestration.supervisor", "serialize_worker_error"),
     "ChunkWorkItem": ("Auto3D.orchestration.workers", "ChunkWorkItem"),
     "consumer_worker": ("Auto3D.orchestration.workers", "consumer_worker"),
     "producer_worker": ("Auto3D.orchestration.workers", "producer_worker"),
@@ -160,8 +168,14 @@ if TYPE_CHECKING:
     )
     from Auto3D.orchestration.stages import run_tautomer_file_stage as run_tautomer_file_stage
     from Auto3D.orchestration.supervisor import SupervisionReport as SupervisionReport
+    from Auto3D.orchestration.supervisor import WorkerErrorPayload as WorkerErrorPayload
     from Auto3D.orchestration.supervisor import WorkerSupervisor as WorkerSupervisor
+    from Auto3D.orchestration.supervisor import drain_error_queue as drain_error_queue
     from Auto3D.orchestration.supervisor import drain_event_queue as drain_event_queue
+    from Auto3D.orchestration.supervisor import (
+        reconstruct_worker_error as reconstruct_worker_error,
+    )
+    from Auto3D.orchestration.supervisor import serialize_worker_error as serialize_worker_error
     from Auto3D.orchestration.workers import ChunkWorkItem as ChunkWorkItem
     from Auto3D.orchestration.workers import consumer_worker as consumer_worker
     from Auto3D.orchestration.workers import producer_worker as producer_worker

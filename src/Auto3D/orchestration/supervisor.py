@@ -8,9 +8,22 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
-from typing import Any, Final
+from typing import Any, Final, TypeAlias
 
 from Auto3D.foundation.events import EventSink, ProgressEvent, RunEvent
+from Auto3D.foundation.exceptions import (
+    Auto3DError,
+    ConfigurationError,
+    DependencyError,
+    FileFormatError,
+    GPUError,
+    InputValidationError,
+    NumericalError,
+    OptimizationError,
+    OutputExistsError,
+    PotentialError,
+    PotentialLoadError,
+)
 from Auto3D.foundation.logging import get_logger
 from Auto3D.foundation.process import QueueLike, terminate_process
 
@@ -20,24 +33,99 @@ DEFAULT_ABNORMAL_EXIT_TIMEOUT: Final[float] = 600.0
 DEFAULT_POLL_INTERVAL: Final[float] = 0.2
 DEFAULT_TERMINATE_TIMEOUT: Final[float] = 5.0
 
+WorkerErrorPayload: TypeAlias = tuple[str, str, dict[str, Any]]
+
 __all__ = [
     "DEFAULT_ABNORMAL_EXIT_TIMEOUT",
     "DEFAULT_POLL_INTERVAL",
     "DEFAULT_TERMINATE_TIMEOUT",
     "SupervisionReport",
+    "WorkerErrorPayload",
     "WorkerSupervisor",
+    "drain_error_queue",
     "drain_event_queue",
+    "reconstruct_worker_error",
+    "serialize_worker_error",
 ]
 
 
 @dataclass(frozen=True, slots=True)
 class SupervisionReport:
-    """Exit codes and recovery flags recorded while supervising a producer/consumer pool."""
+    """Exit codes, recovery flags, and structured worker fatal errors recorded during supervision."""
 
     producer_exitcode: int | None
     consumer_exitcodes: tuple[int | None, ...]
     timed_out: bool
     aborted_producer: bool
+    worker_errors: tuple[WorkerErrorPayload, ...] = ()
+
+
+def serialize_worker_error(exc: BaseException) -> WorkerErrorPayload:
+    """Convert an exception into a lightweight stdlib-pickleable ``(type_name, message, extra)`` tuple."""
+    extra: dict[str, Any] = {}
+    if isinstance(exc, DependencyError):
+        extra = {"package": exc.package, "install_hint": exc.install_hint}
+    elif isinstance(exc, GPUError):
+        extra = {"reason": exc.reason}
+    elif isinstance(exc, PotentialLoadError):
+        extra = {"potential_name": exc.potential_name, "cache_dir": exc.cache_dir}
+    elif isinstance(exc, OutputExistsError):
+        extra = {"path": str(exc.path)}
+    return (type(exc).__name__, str(exc), extra)
+
+
+def reconstruct_worker_error(payload: WorkerErrorPayload) -> Auto3DError | None:
+    """Reconstruct a known :class:`Auto3DError` subclass from ``payload``, or return ``None``."""
+    exc_type_name, message, extra = payload
+    if exc_type_name == "GPUError":
+        reason = extra.get("reason")
+        return GPUError(message, reason=reason if isinstance(reason, str) else None)
+    if exc_type_name == "PotentialLoadError":
+        potential_name = extra.get("potential_name")
+        cache_dir = extra.get("cache_dir")
+        return PotentialLoadError(
+            message,
+            potential_name=potential_name if isinstance(potential_name, str) else None,
+            cache_dir=cache_dir if isinstance(cache_dir, str) else None,
+        )
+    if exc_type_name == "PotentialError":
+        return PotentialError(message)
+    if exc_type_name == "NumericalError":
+        return NumericalError(message)
+    if exc_type_name == "ConfigurationError":
+        return ConfigurationError(message)
+    if exc_type_name == "DependencyError":
+        package = extra.get("package")
+        install_hint = extra.get("install_hint")
+        return DependencyError(
+            message,
+            package=package if isinstance(package, str) else "unknown",
+            install_hint=install_hint if isinstance(install_hint, str) else None,
+        )
+    if exc_type_name == "FileFormatError":
+        return FileFormatError(message)
+    if exc_type_name == "InputValidationError":
+        return InputValidationError(message)
+    if exc_type_name == "OutputExistsError":
+        raw_path = extra.get("path")
+        return OutputExistsError(raw_path if isinstance(raw_path, str) else "", message=message)
+    if exc_type_name == "OptimizationError":
+        return OptimizationError(message)
+    return None
+
+
+def drain_error_queue(
+    error_queue: QueueLike[WorkerErrorPayload],
+) -> tuple[WorkerErrorPayload, ...]:
+    """Non-blockingly drain all structured worker fatal error payloads from ``error_queue``."""
+    errors: list[WorkerErrorPayload] = []
+    while True:
+        try:
+            payload = error_queue.get_nowait()
+        except (stdlib_queue.Empty, OSError, EOFError, BrokenPipeError):
+            break
+        errors.append(payload)
+    return tuple(errors)
 
 
 def _dispatch_event(
@@ -104,6 +192,7 @@ class WorkerSupervisor:
         chunk_queue: QueueLike[Any],
         *,
         event_queue: QueueLike[RunEvent] | None = None,
+        error_queue: QueueLike[WorkerErrorPayload] | None = None,
         on_event: EventSink | None = None,
         progress: Callable[[ProgressEvent], None] | None = None,
     ) -> SupervisionReport:
@@ -122,6 +211,15 @@ class WorkerSupervisor:
                 and producer.is_alive()
                 and all(not c.is_alive() for c in consumer_list)
             ):
+                for consumer in consumer_list:
+                    consumer.join(timeout=0)
+                if all(c.exitcode == 0 for c in consumer_list):
+                    # Consumers only exit 0 after draining the producer's sentinels;
+                    # allow the producer to finish normal interpreter teardown before
+                    # treating it as stuck under heavy host load.
+                    producer.join(timeout=self.terminate_timeout)
+                    if not producer.is_alive():
+                        continue
                 logger.error(
                     "All optimization consumer workers exited while producer (pid=%s) is still "
                     "running; terminating producer.",
@@ -198,6 +296,8 @@ class WorkerSupervisor:
         if event_open and event_queue is not None:
             drain_event_queue(event_queue, on_event=on_event, progress=progress)
 
+        worker_errors = drain_error_queue(error_queue) if error_queue is not None else ()
+
         self._log_abnormal_exit(producer, "Producer")
         for idx, consumer in enumerate(consumer_list, start=1):
             self._log_abnormal_exit(consumer, f"Consumer #{idx}")
@@ -207,6 +307,7 @@ class WorkerSupervisor:
             consumer_exitcodes=tuple(c.exitcode for c in consumer_list),
             timed_out=timed_out,
             aborted_producer=aborted_producer,
+            worker_errors=worker_errors,
         )
 
     @staticmethod

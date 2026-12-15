@@ -44,6 +44,7 @@ from Auto3D.io.records import (
     detect_input_format,
     has_dummy_atoms,
     record_name,
+    record_skip_reason,
 )
 from Auto3D.io.results import FailedRecord
 from Auto3D.io.sdf import classify_sdf, write_sdf_atomic
@@ -138,21 +139,62 @@ def _looks_like_file_path(text: str) -> bool:
         return False
 
 
-def _validate_unique_mol_names(mols: Sequence[Chem.Mol | None]) -> None:
-    """Reject duplicate explicit ``_Name`` titles in conformer/tautomer in-memory sequences."""
-    seen_names: dict[str, int] = {}
+def _next_unique_record_name(start_idx: int, used_names: set[str]) -> str:
+    """Return a collision-free ``'record N'`` fallback name starting at ``start_idx``."""
+    counter = start_idx
+    candidate = f"record {counter}"
+    while candidate in used_names:
+        counter += 1
+        candidate = f"record {counter}"
+    used_names.add(candidate)
+    return candidate
+
+
+def _classify_mol_sequence(
+    mols: Sequence[Chem.Mol | None],
+    *,
+    keep: Collection[SkipReason],
+    check_duplicate_ids: bool,
+) -> ClassifiedRecords:
+    """Classify a ``Chem.Mol`` sequence with collision-free fallback names and uniqueness checks."""
+    explicit_seen: dict[str, int] = {}
+    used_names: set[str] = set()
     for idx, mol in enumerate(mols):
         if mol is None:
             continue
         name = record_name(mol)
         if not name:
             continue
-        if name in seen_names:
+        if check_duplicate_ids and name in explicit_seen:
             raise InputValidationError(
                 f"Duplicate molecule name {name!r} at index {idx} "
-                f"(first seen at index {seen_names[name]}). Names must be unique."
+                f"(first seen at index {explicit_seen[name]}). Names must be unique."
             )
-        seen_names[name] = idx
+        explicit_seen.setdefault(name, idx)
+        used_names.add(name)
+
+    kept: list[MolRecord] = []
+    skipped: list[SkippedRecord] = []
+    assigned_seen: dict[str, int] = {}
+    for idx, mol in enumerate(mols):
+        explicit = record_name(mol) if mol is not None else ""
+        assigned_name = explicit if explicit else _next_unique_record_name(idx, used_names)
+        if check_duplicate_ids:
+            if assigned_name in assigned_seen:
+                raise InputValidationError(
+                    f"Duplicate molecule name {assigned_name!r} at index {idx} "
+                    f"(first seen at index {assigned_seen[assigned_name]}). Names must be unique."
+                )
+            assigned_seen[assigned_name] = idx
+
+        reason = record_skip_reason(mol, keep=keep)
+        if reason is not None:
+            skipped.append(SkippedRecord(index=idx, name=assigned_name, reason=reason, mol=mol))
+        else:
+            assert mol is not None
+            kept.append(MolRecord(mol=mol, name=assigned_name, index=idx))
+
+    return ClassifiedRecords(kept=kept, skipped=skipped, total=len(mols))
 
 
 def _parse_single_smiles(
@@ -160,7 +202,7 @@ def _parse_single_smiles(
     *,
     keep: Collection[SkipReason],
 ) -> ClassifiedRecords:
-    """Parse a bare SMILES string once and assign a deterministic InChIKey ID."""
+    """Parse a bare SMILES string once, preserving an explicit ``'SMILES NAME'`` title if present."""
     stripped = smiles.strip()
     if not stripped:
         raise InputValidationError("SMILES string must not be empty.")
@@ -173,7 +215,10 @@ def _parse_single_smiles(
             )
         raise InputValidationError(f"Invalid SMILES: {smiles!r} could not be parsed by RDKit.")
 
-    if has_dummy_atoms(mol):
+    explicit_name = record_name(mol)
+    if explicit_name:
+        mol.SetProp("_Name", explicit_name)
+    elif has_dummy_atoms(mol):
         mol.SetProp("_Name", "mol_0")
     else:
         mol.SetProp("_Name", inchi.MolToInchiKey(mol) or "mol_0")
@@ -184,10 +229,11 @@ def _parse_smiles_sequence(
     smiles: Sequence[str],
     *,
     keep: Collection[SkipReason],
+    check_duplicate_ids: bool = True,
 ) -> ClassifiedRecords:
-    """Parse SMILES in a single pass, assign disambiguated InChIKey IDs, and classify."""
-    parsed: list[Chem.Mol | None] = []
-    collision_counts: dict[str, int] = {}
+    """Parse SMILES, preserving explicit ``'SMILES NAME'`` titles and disambiguating InChIKeys."""
+    raw_mols: list[tuple[int, str, Chem.Mol, str]] = []
+    explicit_seen: dict[str, int] = {}
     used_ids: set[str] = set()
 
     for idx, smi in enumerate(smiles):
@@ -199,8 +245,26 @@ def _parse_smiles_sequence(
             raise InputValidationError(
                 f"Invalid SMILES at index {idx}: {smi!r} could not be parsed by RDKit."
             )
+        explicit_name = record_name(mol)
+        if explicit_name:
+            if check_duplicate_ids and explicit_name in explicit_seen:
+                raise InputValidationError(
+                    f"Duplicate molecule name {explicit_name!r} at index {idx} "
+                    f"(first seen at index {explicit_seen[explicit_name]}). Names must be unique."
+                )
+            explicit_seen.setdefault(explicit_name, idx)
+            used_ids.add(explicit_name)
+        raw_mols.append((idx, smi, mol, explicit_name))
+
+    parsed: list[Chem.Mol | None] = []
+    collision_counts: dict[str, int] = {}
+    for idx, smi, mol, explicit_name in raw_mols:
+        if explicit_name:
+            mol.SetProp("_Name", explicit_name)
+            parsed.append(mol)
+            continue
         if has_dummy_atoms(mol):
-            mol.SetProp("_Name", f"record {idx}")
+            mol.SetProp("_Name", _next_unique_record_name(idx, used_ids))
             parsed.append(mol)
             continue
 
@@ -357,14 +421,20 @@ def classify_conformer_input(
             return None, ClassifiedRecords(kept=[], skipped=[], total=0)
         if all(isinstance(item, str) for item in items):
             smiles_seq = [item for item in items if isinstance(item, str)]
-            return None, _parse_smiles_sequence(smiles_seq, keep=keep)
+            return None, _parse_smiles_sequence(
+                smiles_seq,
+                keep=keep,
+                check_duplicate_ids=check_duplicate_ids,
+            )
         if all(item is None or isinstance(item, Chem.Mol) for item in items):
             mols_seq: list[Chem.Mol | None] = [
                 item for item in items if item is None or isinstance(item, Chem.Mol)
             ]
-            if check_duplicate_ids:
-                _validate_unique_mol_names(mols_seq)
-            return None, classify_mols(mols_seq, keep=keep)
+            return None, _classify_mol_sequence(
+                mols_seq,
+                keep=keep,
+                check_duplicate_ids=check_duplicate_ids,
+            )
         raise InputValidationError(
             "Sequence inputs must contain all SMILES strings or all RDKit Chem.Mol objects."
         )
@@ -679,6 +749,7 @@ def prepare_potential_for_mols(
     offline: bool = False,
     deterministic: bool | None = None,
     random_seed: int | None = None,
+    allow_unsafe_pickle: bool = False,
     on_event: EventSink | None = None,
     on_ready: Callable[[str, str], None] | None = None,
 ) -> tuple[Potential, str]:
@@ -729,19 +800,31 @@ def prepare_potential_for_mols(
         )
         try:
             if for_thermo:
-                from Auto3D.engines.thermo.hessian import load_hessian_potential
+                if allow_unsafe_pickle:
+                    caps = resolved.spec.capabilities
+                    loaded = create_potential(
+                        resolved.canonical,
+                        torch_device,
+                        offline=offline,
+                        compile_model=False,
+                        double=bool(caps.supports_fp64 and not caps.has_analytic_hessian),
+                        allow_unsafe_pickle=True,
+                    )
+                else:
+                    from Auto3D.engines.thermo.hessian import load_hessian_potential
 
-                loaded = load_hessian_potential(
-                    resolved.canonical,
-                    torch_device,
-                    offline=offline,
-                )
+                    loaded = load_hessian_potential(
+                        resolved.canonical,
+                        torch_device,
+                        offline=offline,
+                    )
             else:
                 loaded = create_potential(
                     resolved.canonical,
                     torch_device,
                     offline=offline,
                     compile_model=compile_model,
+                    allow_unsafe_pickle=allow_unsafe_pickle,
                 )
         except BaseException as exc:
             emit_event(

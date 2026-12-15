@@ -81,6 +81,7 @@ def load_potential_stage(
     *,
     job_index: int = 0,
     on_event: EventSink | None = None,
+    allow_unsafe_pickle: bool = False,
 ) -> Potential:
     """Apply :class:`TorchConfig`, resolve ``device_str``, and load ``config.potential``."""
     from Auto3D.engines.potentials.registry import create_potential
@@ -109,6 +110,7 @@ def load_potential_stage(
             device,
             offline=config.compute.offline,
             compile_model=config.compute.compile_model,
+            allow_unsafe_pickle=allow_unsafe_pickle,
         )
     except BaseException as exc:
         emit_event(

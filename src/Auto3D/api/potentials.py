@@ -58,6 +58,7 @@ def load_potential(
     compile_model: bool = False,
     allow_tf32: bool = False,
     offline: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> Potential:
     """Load (or retrieve from cache) a neural network :class:`Potential` for ``potential``."""
     name = _require_potential_name(potential)
@@ -72,6 +73,7 @@ def load_potential(
         compile_model=compile_model,
         use_cache=True,
         dtype=dtype,
+        allow_unsafe_pickle=allow_unsafe_pickle,
     )
 
 
@@ -104,6 +106,7 @@ def test_potential(
     dtype: Literal["float32", "float64"] | torch.dtype | None = None,
     compile_model: bool = False,
     offline: bool = False,
+    allow_unsafe_pickle: bool = False,
 ) -> dict[str, Any]:
     """Preflight, load, and run a single-methane energy/force smoke test on ``potential``."""
     name = _require_potential_name(potential)
@@ -123,6 +126,7 @@ def test_potential(
         compile_model=compile_model,
         use_cache=False,
         dtype=dtype,
+        allow_unsafe_pickle=allow_unsafe_pickle,
     )
     coords = torch.tensor(
         [

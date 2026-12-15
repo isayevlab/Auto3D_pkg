@@ -107,6 +107,7 @@ def generate_conformers(
     progress: Callable[[ProgressEvent], None] | None = None,
     on_event: EventSink | None = None,
     mirror_stderr: bool = True,
+    allow_unsafe_pickle: bool = False,
 ) -> ConformerResult:
     """Generate low-energy 3D conformers from a ``Path`` file or in-memory inputs.
 
@@ -139,6 +140,7 @@ def generate_conformers(
             progress=progress,
             on_event=on_event,
             mirror_stderr=mirror_stderr,
+            allow_unsafe_pickle=allow_unsafe_pickle,
         )
 
     out_path = resolve_out_path(None, output, label="", tag="", overwrite=overwrite)
@@ -156,6 +158,7 @@ def generate_conformers(
         progress=progress,
         on_event=on_event,
         mirror_stderr=mirror_stderr,
+        allow_unsafe_pickle=allow_unsafe_pickle,
     )
     if out_path is not None:
         write_sdf_atomic(out_path, result.molecules or ())

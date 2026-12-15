@@ -60,10 +60,13 @@ __all__ = [
     "ValidationResult",
     "ValidationIssue",
     "FailedRecord",
+    "StageId",
+    "StageStatus",
     "ProgressEvent",
     "RunStartedEvent",
     "StageEvent",
     "ItemProgressEvent",
+    "WorkerStatusEvent",
     "AdvisoryEvent",
     "EventBus",
     # Exceptions
@@ -119,10 +122,13 @@ _LAZY_API: dict[str, tuple[str, str]] = {
     "ValidationResult": ("Auto3D.io.results", "ValidationResult"),
     "ValidationIssue": ("Auto3D.io.results", "ValidationIssue"),
     "FailedRecord": ("Auto3D.io.results", "FailedRecord"),
+    "StageId": ("Auto3D.foundation.events", "StageId"),
+    "StageStatus": ("Auto3D.foundation.events", "StageStatus"),
     "ProgressEvent": ("Auto3D.foundation.events", "ProgressEvent"),
     "RunStartedEvent": ("Auto3D.foundation.events", "RunStartedEvent"),
     "StageEvent": ("Auto3D.foundation.events", "StageEvent"),
     "ItemProgressEvent": ("Auto3D.foundation.events", "ItemProgressEvent"),
+    "WorkerStatusEvent": ("Auto3D.foundation.events", "WorkerStatusEvent"),
     "AdvisoryEvent": ("Auto3D.foundation.events", "AdvisoryEvent"),
     "EventBus": ("Auto3D.foundation.events", "EventBus"),
     # Exceptions
@@ -171,6 +177,9 @@ if TYPE_CHECKING:
     from Auto3D.foundation.events import ProgressEvent as ProgressEvent
     from Auto3D.foundation.events import RunStartedEvent as RunStartedEvent
     from Auto3D.foundation.events import StageEvent as StageEvent
+    from Auto3D.foundation.events import StageId as StageId
+    from Auto3D.foundation.events import StageStatus as StageStatus
+    from Auto3D.foundation.events import WorkerStatusEvent as WorkerStatusEvent
     from Auto3D.foundation.exceptions import Auto3DError as Auto3DError
     from Auto3D.foundation.exceptions import ConfigurationError as ConfigurationError
     from Auto3D.foundation.exceptions import DependencyError as DependencyError

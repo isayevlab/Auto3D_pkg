@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import queue as stdlib_queue
+import signal
 import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as dist_version
@@ -35,6 +36,12 @@ __all__ = [
 ]
 
 
+def _manager_initializer() -> None:
+    """Ignore Ctrl-C in ``SyncManager`` so ``RunLogger.close`` can flush, while exiting with parent."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    exit_when_parent_dies()
+
+
 def _package_version() -> str:
     try:
         return dist_version("Auto3D")
@@ -57,6 +64,8 @@ class _AdvisoryEventHandler(logging.Handler):
         self._event_queue = event_queue
 
     def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, "_auto3d_advisory_emitted", False):
+            return
         try:
             event = AdvisoryEvent(
                 level=record.levelname,
@@ -145,6 +154,7 @@ def logger_process(
         extra_handler = stderr_handler
     elif event_queue is not None:
         advisory_handler = _AdvisoryEventHandler(event_queue)
+        advisory_handler.addFilter(_SkipFileOnlyFilter())
         sink.addHandler(advisory_handler)
         extra_handler = advisory_handler
 
@@ -194,6 +204,7 @@ class RunLogger:
         self._queue: QueueLike[logging.LogRecord | None] | None = None
         self._proc: BaseProcess | None = None
         self._handler: DropOnFullQueueHandler | None = None
+        self._suppressed_stderr_handlers: list[logging.Handler] = []
         self._previous_level: int | None = None
 
     @property
@@ -209,7 +220,7 @@ class RunLogger:
                 self._queue = self._external_queue
             else:
                 manager = SyncManager(ctx=self._mp_context)
-                manager.start(initializer=exit_when_parent_dies)
+                manager.start(initializer=_manager_initializer)
                 self._owned_manager = manager
                 self._queue = manager.Queue(_LOG_QUEUE_MAXSIZE)
 
@@ -227,6 +238,15 @@ class RunLogger:
 
             root = logging.getLogger(LOGGER_ROOT)
             self._previous_level = root.level
+            if not self._mirror_stderr:
+                for handler in list(root.handlers):
+                    if (
+                        isinstance(handler, logging.StreamHandler)
+                        and not isinstance(handler, logging.FileHandler)
+                        and getattr(handler, "stream", None) is sys.stderr
+                    ):
+                        root.removeHandler(handler)
+                        self._suppressed_stderr_handlers.append(handler)
             self._handler = DropOnFullQueueHandler(self._queue, file_only=True)
             root.addHandler(self._handler)
             if root.level == logging.NOTSET or root.level > self._log_level:
@@ -254,11 +274,15 @@ class RunLogger:
         if self._handler is not None:
             root.removeHandler(self._handler)
             self._handler = None
+        if self._suppressed_stderr_handlers:
+            for handler in self._suppressed_stderr_handlers:
+                root.addHandler(handler)
+            self._suppressed_stderr_handlers.clear()
         if self._previous_level is not None:
             root.setLevel(self._previous_level)
             self._previous_level = None
 
-        if self._queue is not None:
+        if self._queue is not None and self._proc is not None and self._proc.is_alive():
             try:
                 self._queue.put(None, timeout=self._sentinel_timeout)
             except Exception:
