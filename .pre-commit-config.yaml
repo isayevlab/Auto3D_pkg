@@ -7,8 +7,11 @@ repos:
     rev: v4.5.0
     hooks:
       - id: trailing-whitespace
+        exclude: \.(sdf|smi)$
       - id: end-of-file-fixer
+        exclude: \.(sdf|smi)$
       - id: check-yaml
+        exclude: ^conda-recipe/meta\.yaml$
       - id: check-added-large-files
         args: ['--maxkb=1000']
       - id: check-merge-conflict
@@ -20,23 +23,16 @@ repos:
     # with a style that gate rejects.
     rev: v0.15.9
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
 
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.8.0
+  - repo: local
     hooks:
-      # CI runs mypy with the project's dependencies installed; this hook runs
-      # it in an isolated environment with the few stubs listed below, so the
-      # two can disagree about the same file.
       - id: mypy
-        additional_dependencies:
-          - torch
-          - numpy
-          - pandas-stubs
-          - types-tqdm
-          - types-PyYAML
-          - types-psutil
-        args: [--ignore-missing-imports]
-        exclude: ^(tests/|docs/|example/)
+        name: mypy
+        entry: mypy --no-incremental src/Auto3D/
+        language: system
+        types: [python]
+        files: ^src/Auto3D/
+        pass_filenames: false

@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "Auto3D"
-version = "3.2.4"
+version = "4.0.0"
 description = "Generating Low-energy 3D Conformers from SMILES/SDF"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Zhen Liu", email = "liu5@andrew.cmu.edu"},
     {name = "Tetiana Zubatiuk", email = "tetiana@zubatyuk.com"},
@@ -29,30 +30,25 @@ requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
 dependencies = [
-    "tqdm>=4.60.0",
-    "psutil>=5.8.0",
-    "Send2Trash>=1.8.0",
-    "pyyaml>=6.0",
     "numpy>=1.21.0",
-    "pandas>=1.3.0",
     "rdkit>=2022.9.5",
     "torch>=2.8",
     "aimnet>=0.2; python_version < \"3.15\"",
-    "requests>=2.32.3",
-    "typer>=0.12.0",
-    "rich>=13.0.0",
+    "pyyaml>=6.0",
     "pydantic>=2.0",
+    "typer>=0.12.4",
+    "rich>=13.0.0",
 ]
 
 [project.optional-dependencies]
@@ -60,48 +56,38 @@ ani = [
     "torchani>=2.8",
 ]
 ase = [
-    # 3.23.0, not 3.22.1: IdealGasThermo gained `ignore_imag_modes` in 3.23.0,
-    # and Auto3D.entry.ASE.thermo passes it -- on 3.22.1 that call raises TypeError.
-    # 3.22.1 also slices the last 3N-6 of the input list without sorting it
-    # first, a third distinct mode-selection semantics. Verified against the
-    # 3.22.1 and 3.23.0 wheels.
+    # Optional ASE interop only (Auto3D.ase / Auto3D.engines.thermo.ase_bridge);
+    # native thermochemistry is ASE-free.
     "ase>=3.23.0",
+]
+tui = [
+    "textual>=8.0.0",
 ]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "pytest-timeout>=2.3",
     "mypy>=1.0",
-    # requests ships no inline types; without the stubs mypy reports
-    # `import-untyped` at models/preflight.py's download path.
-    "types-requests",
-    # Pinned, not floored, and kept identical to the version the `lint` CI job
-    # installs. `ruff format` is a gate now, and a range lets a contributor
-    # format with one style while CI checks against another -- the failure would
-    # arrive as a red build on a diff that never touched the offending lines.
-    # `>=0.1.0` was the old floor, spanning every formatting style ruff has had.
+    # Pinned to match the `lint` CI job and `.pre-commit-config.yaml` so
+    # `ruff format --check` agrees locally and in CI.
     "ruff==0.15.9",
     "pre-commit>=3.0",
-    # Runs the one executed notebook in the slow CI job; installed with the
-    # rest so a resolver failure shows at install time, not seven minutes into
-    # the job.
     "nbmake>=1.5",
 ]
-# The floors the documentation build was actually resolved against, taken from
-# the `docs/requirements.txt` this extra replaces. `myst-parser` is gone: it is
-# not in `extensions` in docs/source/conf.py and no Markdown source is reached
-# from docs/source/index.rst, so nothing ever loaded it.
 docs = [
     "sphinx>=7.1.0",
-    "sphinx-rtd-theme>=2.0.0",
+    "furo>=2024.8",
+    "sphinx-copybutton>=0.5",
+    "sphinx-design>=0.6",
+    "sphinx-autodoc-typehints>=2.0",
     "nbsphinx>=0.9.0",
 ]
 all = [
-    "Auto3D[ani,ase,dev,docs]",
+    "Auto3D[ani,ase,tui,dev,docs]",
 ]
 
 [project.scripts]
-auto3d = "Auto3D.presentation.auto3Dcli:cli"
+auto3d = "Auto3D.cli.app:app"
 
 [project.urls]
 Homepage = "https://github.com/isayevlab/Auto3D_pkg"
@@ -114,10 +100,7 @@ Changelog = "https://github.com/isayevlab/Auto3D_pkg/releases"
 where = ["src"]
 
 [tool.setuptools.package-data]
-# `py.typed` backs the `Typing :: Typed` classifier: without the marker file
-# PEP 561 tells a downstream checker to treat every name here as `Any`, so the
-# annotations exist but nobody outside can see them.
-Auto3D = ["engines/models/*.pt", "py.typed"]
+Auto3D = ["engines/potentials/backends/*.pt", "cli/tui/*.tcss", "py.typed"]
 
 [tool.ruff]
 line-length = 100
@@ -137,7 +120,6 @@ select = [
 ignore = [
     "E501",   # line too long (handled by formatter)
     "E741",   # ambiguous variable name (scientific notation l, I, O)
-    "N802",   # function name should be lowercase (legacy API compatibility)
     "N803",   # argument name should be lowercase (scientific computing conventions)
     "N806",   # variable name should be lowercase (scientific computing conventions)
     "N815",   # mixedCase variable (scientific notation like pKa)
@@ -160,59 +142,9 @@ ignore = [
     "UP031",  # format specifiers (% format is fine for simple cases)
 ]
 
-[tool.ruff.lint.per-file-ignores]
-# Task 11 (CI wiring) put `tests/` under `ruff check` for the first time. Bare
-# `except:` blocks (E722) were fixed directly -- a narrow, mechanical swap to
-# `except OSError:`/`except ImportError:` at each site. Everything below is
-# pre-existing style debt spread across most test files (not specific to the
-# newly-gated modules); fixing it is a wholesale test-suite reformat out of
-# scope for a CI-wiring change, so it is narrowed here instead of edited.
-#
-# F811 (redefined-while-unused) and SIM222 (`... or True`) were deliberately
-# NOT added here, even though both fired in tests/. A fix-round review found
-# each one was flagging a real, currently-active bug rather than a style
-# nit -- a duplicate `TestCombineSmi` class silently shadowing another
-# class's test, and a vacuous `assert ... or True` that could never fail.
-# Both were fixed at the source instead (see git history), and both codes
-# stay enabled for tests/ so a regression here is caught by lint again.
-#
-# I001 (unsorted imports) was also on this list, excused as "reordering would
-# touch most test files". That was the same objection as the unformatted tree,
-# and it expired with it: once `ruff format` had been run over all 176 files in
-# one commit, sorting 34 files' imports was no longer the disruptive change it
-# had been the argument against. The code is enabled for tests/ again.
-"tests/*" = [
-    "N801",   # class name should use CapWords (e.g. `userNNP1`/`userNNP2` fixtures
-              # mimicking a real user-provided NNP class; unrelated to this PR's
-              # three renames, so left as pre-existing debt here too)
-    "F401",   # unused imports (legacy test scaffolding, e.g. optional-dep guards)
-    "E712",   # `== True`/`== False` comparisons (common in older tests)
-    "E702",   # multiple statements on one line (semicolons in legacy tests)
-    "B017",   # assertRaises(Exception) -- broad but intentional in smoke tests
-    "F841",   # unused local variables (e.g. captured-for-inspection results)
-    "N816",   # mixedCase globals (e.g. `test_userNNP1` availability flags)
-    "UP008",  # super() with parameters (legacy style, harmless)
-    "SIM117", # nested `with` statements (sometimes clearer split out)
-    "N811",   # constant imported as non-constant (legacy aliasing)
-    "B905",   # zip() without strict= (pre-3.10-style call sites)
-    "E401",   # multiple imports on one line
-    "N813",   # camelCase import aliased to lowercase
-    "SIM300", # yoda conditions
-]
-
 [tool.ruff.lint.isort]
 known-first-party = ["Auto3D"]
 
-# Every value here is a ruff default. They are written down anyway, because the
-# formatter is a gate now (`ruff format --check` in the `lint` CI job) and a gate
-# whose behavior lives in someone else's defaults moves when that someone else
-# ships a release. Pinning them makes a reformat land when *we* change this
-# section, not when ruff changes its mind.
-#
-# `docstring-code-format` stays off deliberately: many docstrings here carry
-# illustrative snippets that are not valid standalone Python (elided bodies,
-# `...` continuations), and formatting them is a silent rewrite of documentation
-# that no test covers.
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
@@ -221,25 +153,14 @@ skip-magic-trailing-comma = false
 docstring-code-format = false
 
 [tool.mypy]
-# Deliberately no `python_version`. Setting it to the declared floor ("3.11")
-# would be the obvious choice, and it does not work: mypy applies that version
-# when parsing the *source and stubs of typed third-party packages*, and numpy
-# ships stubs using 3.12 `type` statements. That is a `[syntax]` error, which is
-# fatal -- mypy stops with "errors prevented further checking" before analysing
-# a single Auto3D module, reports one error that is not in this package, and
-# looks like a pass.
-#
-# It is environment-specific in which package trips first, which is the trap:
-# a skip-list of offenders (`tifffile`, `sphinx` on one dev box) looked like a
-# fix locally and left CI aborting on numpy, a core dependency, where excluding
-# it would have thrown away the array types worth checking in the first place.
-#
-# So mypy uses the running interpreter's semantics. The cost is that a 3.12-only
-# construct in our own code would not be flagged here; the tests still run on
-# 3.11 in CI, and the typecheck step is pinned to a 3.12 job.
+# Deliberately omit `python_version`: pinning "3.11" makes mypy reject Python
+# 3.12+ syntax (`type` statements) inside third-party stubs such as numpy.
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
 exclude = [
     "tests/",
     "docs/",
@@ -253,37 +174,13 @@ python_classes = "Test*"
 python_functions = "test_*"
 addopts = "-v --tb=short -m 'not slow' --strict-markers"
 markers = [
-    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
-    # The pull-request allowlist. `--strict-markers` is on, so this entry is
-    # what lets a test opt into the fast legs at all; tests/conftest.py's
-    # pytest_itemcollected hook marks everything without it `slow`.
-    "smoke: runs on the two per-pull-request pytest legs (see tests/conftest.py)",
-    "timeout: per-test wall-clock limit (pytest-timeout)",
+    "slow: real-NNP / GPU / multi-second integration tests",
+    "timeout: per-test wall-clock limit",
 ]
 filterwarnings = [
     "error::pytest.PytestUnraisableExceptionWarning",
-    # Auto3D's own deprecation and chemistry warnings are public contract and
-    # must stay visible so tests can assert them (audit M34).
     "default::DeprecationWarning:Auto3D.*",
     "default::UserWarning:Auto3D.*",
-    # A `module` selector matches the frame a warning is ATTRIBUTED to (per
-    # stacklevel), not the frame that raised it; both of these are raised
-    # from Auto3D with a stacklevel that deliberately attributes them to the
-    # caller's own module, so `Auto3D.*` above cannot gate either one -- only
-    # a message-based filter keeps "no production path uses this" enforced.
-    "error:Auto3DOptions is not a dict:DeprecationWarning",
-    # Same reasoning as the filter above, for the ensemble_opt legacy-key path.
-    "error:The optimizer parameter key opttol:DeprecationWarning",
-    # Same reasoning again, for the three retired-name module __getattr__ hooks:
-    # a caller-attributed stacklevel means only a message-based filter can
-    # enforce "no production path imports an old name".
-    "error:Legacy name:DeprecationWarning",
-    # Same reasoning again, for Auto3DOptions' mpi_np/enumerate_isomer ->
-    # isomer_threads/enumerate_isomers aliases (P-m15): "error" so the suite
-    # fails if any production path still constructs a config with an old
-    # option name instead of the renamed one.
-    "error:Option name:DeprecationWarning",
-    # Third-party noise we do not control.
     "ignore:.*pkg_resources is deprecated.*:DeprecationWarning",
     "ignore:.*Importing 'parser.split_arg_string' is deprecated.*:DeprecationWarning",
     "ignore::DeprecationWarning:torch.*",

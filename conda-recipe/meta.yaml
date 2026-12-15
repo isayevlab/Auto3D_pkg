@@ -1,70 +1,58 @@
 {% set name = "auto3d" %}
-{% set version = "3.2.4" %}
+{% set version = "4.0.0" %}
 
 package:
   name: {{ name|lower }}
   version: {{ version }}
 
 source:
-  # PyPI sdist for 3.2.4, published 2026-11-17. Verified against the PyPI JSON
-  # API rather than a local build: a locally built sdist is not guaranteed
-  # byte-identical to the one the release workflow uploaded, and conda-forge
-  # checks this hash against what it downloads.
+  # Fill sha256 from the PyPI JSON API after publishing Auto3D 4.0.0 to PyPI
+  # (never hash a locally built sdist; conda-forge verifies against PyPI).
   url: https://pypi.org/packages/source/{{ name[0] }}/{{ name }}/auto3d-{{ version }}.tar.gz
-  sha256: f89a914586a763619535b90c3dd85d19c297b68c14eb47645736f3c89e578139
+  sha256: REPLACE_WITH_PYPI_4_0_0_SDIST_SHA256
 
 build:
-  # Auto3D is pure Python -- its own wheel is py3-none-any -- so this is
-  # noarch even though pytorch and rdkit are not. noarch means one build
-  # serves every platform; the compiled dependencies are resolved at install
-  # time, not build time.
+  # Auto3D is pure Python (py3-none-any), so this is noarch even though
+  # pytorch and rdkit are compiled and resolved at install time.
   noarch: python
   number: 0
   script: {{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
   entry_points:
-    - auto3d = Auto3D.presentation.auto3Dcli:cli
+    - auto3d = Auto3D.cli.app:app
 
 requirements:
   host:
     - python >=3.11
     - pip
-    - setuptools >=61.0
+    - setuptools >=77.0
     - wheel
   run:
     - python >=3.11
-    # Names below are conda-forge names, which differ from the PyPI names in
-    # two places: torch -> pytorch, and Send2Trash -> send2trash.
-    - ase >=3.23.0
+    # Mirrors pyproject.toml's 8 core dependencies minus `aimnet` (not on
+    # conda-forge; torch -> pytorch on conda-forge), plus `torchani` so
+    # ani2x/ani2xt potentials work out of the box. Native thermochemistry in 4.0
+    # is ASE-free; install `ase >=3.23.0` separately only for ASE interop.
     - numpy >=1.21.0
-    - pandas >=1.3.0
-    - psutil >=5.8.0
     - pydantic >=2.0
     - pytorch >=2.8
     - pyyaml >=6.0
     - rdkit >=2022.9.5
-    - requests >=2.32.3
     - rich >=13.0.0
-    - send2trash >=1.8.0
     - torchani >=2.8
-    - tqdm >=4.60.0
-    - typer >=0.12.0
+    - typer >=0.12.4
 
 test:
   imports:
-    # Deliberately only the top-level package. Since 3.0.0 `import Auto3D`
-    # loads no torch and no rdkit (0.03 s, 154 modules), so this stays a cheap
-    # smoke test; importing a submodule here would pull the whole dependency
-    # tree into the test phase for no extra signal.
+    # Pure stdlib top-level import (no torch or RDKit loaded at import time).
     - Auto3D
   commands:
-    # No `pip check`: the pip metadata intentionally requires aimnet (pip
-    # users get it), while this package intentionally omits it (conda-forge
-    # cannot ship it -- nvalchemi-toolkit-ops is pip-only). pip check would
-    # flag exactly that intended difference.
+    # No `pip check`: pip metadata requires `aimnet` (for pip installs), while
+    # this conda package intentionally omits it because nvalchemi-toolkit-ops
+    # is pip-only.
+    - auto3d --version
     - auto3d --help
-    - auto3d models list
-  requires:
-    - pip
+    - auto3d potentials list
+    - auto3d doctor
 
 about:
   home: https://github.com/isayevlab/Auto3D_pkg
@@ -72,15 +60,16 @@ about:
   description: |
     Auto3D generates low-energy 3D conformers from SMILES strings or SDF files.
     It enumerates tautomers and stereoisomers, optimizes geometries with a
-    neural network potential (AIMNet2 by default, optionally ANI2x/ANI2xt), and
-    ranks the results by energy.
+    neural network potential (AIMNet2 by default, optionally ANI2x/ANI2xt),
+    evaluates native ASE-free ideal-gas RRHO/qRRHO thermochemistry, and ranks
+    the results by energy.
 
-    This conda package ships with the ANI2x/ANI2xt engines and the ASE
-    thermochemistry APIs working out of the box. The default AIMNet2 engine
-    requires the `aimnet` package, which cannot be packaged for conda-forge
-    (its dependency nvalchemi-toolkit-ops is pip-only); add it inside the
-    environment with `pip install aimnet`. Without it, requesting an AIMNet
-    engine exits with that exact instruction.
+    This conda package ships with the `ani2x`/`ani2xt` potentials and native
+    thermochemistry working out of the box. The default AIMNet2 potential
+    requires the `aimnet` package, which cannot be packaged for conda-forge (its
+    dependency nvalchemi-toolkit-ops is pip-only); add it inside the environment
+    with `pip install aimnet`. Without it, requesting an AIMNet2 potential exits
+    with that exact instruction.
   license: MIT
   license_family: MIT
   license_file: LICENSE

@@ -1,114 +1,136 @@
 Installation
 ============
 
-Minimum Dependencies Installation
----------------------------------
+Core Requirements
+-----------------
 
-1. Python >= 3.11
-2. `RDKit <https://www.rdkit.org/docs/Install.html>`__ >= 2022.9.5 (for
-   the isomer engine)
-3. `PyTorch <https://pytorch.org/get-started/locally/>`__ >= 2.8 (for
-   the optimization engine)
-4. ``aimnet`` (a core dependency, installed automatically on Python 3.11-3.14)
-   serves the AIMNet2 models; the weights download on first use to
-   ``~/.cache/aimnet`` (override with ``AIMNET_CACHE_DIR``)
+Auto3D 4.0 has a compact core dependency footprint:
+
+- **Python** 3.11–3.14 (full potential support including ``aimnet``)
+- **NumPy** >= 1.21.0
+- **RDKit** >= 2022.9.5 (stereoisomer/tautomer handling, ETKDGv3 embedding, SDF I/O)
+- **PyTorch** >= 2.8 (batched optimization, single-point energies, and Hessians)
+- **aimnet** >= 0.2 (installed automatically on Python < 3.15; downloads verified
+  AIMNet2 weights on first use to ``~/.cache/aimnet``, overridable via
+  ``AIMNET_CACHE_DIR``)
+- **pydantic** >= 2.0, **pyyaml** >= 6.0, **typer** >= 0.12.4, **rich** >= 13.0.0
+
+Native ideal-gas RRHO and quasi-harmonic qRRHO thermochemistry (Truhlar, Grimme,
+and RRHO) is built in and requires **no ASE installation**.
 
 .. note::
 
-   **On Python 3.15, pip installs Auto3D without AIMNet2.** ``aimnet``'s
-   dependency ``nvalchemi-toolkit-ops`` does not support 3.15 yet, so the
-   requirement only applies below 3.15, and requesting an AIMNet engine
-   there explains this and exits 3. The ANI engines need ``torchani``, whose
-   current releases cap PyTorch at 2.13, a version with no Python 3.15 build
-   on PyPI. ``pip install "Auto3D[ani]" --extra-index-url
-   https://download.pytorch.org/whl/cpu`` resolves through PyTorch's CPU
-   wheels. For the full engine set, use Python 3.11-3.14.
+   **Python 3.11–3.14 recommended.** ``aimnet`` depends on
+   ``nvalchemi-toolkit-ops``, which requires ``python_version < "3.15"``.
+   On Python 3.15+, Auto3D installs without ``aimnet``; requesting an AIMNet2
+   potential reports that Python constraint and exits with code ``3``. For the
+   full potential catalog, use Python 3.11–3.14.
 
-If you have an environment with the above dependencies, Auto3D can be
-installed by
+Installing with pip or uv
+-------------------------
 
-.. code:: console
+.. tab-set::
 
-   # Using pip
-   pip install "Auto3D>=3.0"
+   .. tab-item:: pip
 
-   # Using uv (faster)
-   uv pip install "Auto3D>=3.0"
+      .. code-block:: console
 
-Keep the ``>=3.0``. Every release before 3.0 declares support for Python
-3.7 and up and depends on none of torch, RDKit or AIMNet2, so on a Python
-version Auto3D 3.x does not serve (3.10 and older, or one too new for
-PyTorch's wheels), a bare ``pip install Auto3D`` installs the old 2.x
-release instead of failing, and that release does not run. With the floor,
-pip stops with an error that names the missing requirement.
+         pip install "Auto3D>=4.0"
 
-Otherwise, you can create an environment and install Auto3D. In a
-terminal, the following code creates an environment named ``auto3D``.
-Note that ``installation.yml`` already runs ``pip install
-"Auto3D[ani,ase]>=3.0"`` inside the new environment, so the optional
-``torchani`` and ``ase`` steps below are done for you on this route.
+   .. tab-item:: uv
 
-.. code:: console
+      .. code-block:: console
+
+         uv pip install "Auto3D>=4.0"
+
+For NVIDIA GPU acceleration, install a CUDA-enabled PyTorch build matching your
+driver before or alongside Auto3D (for example,
+``pip install torch --index-url https://download.pytorch.org/whl/cu128``).
+
+Installing with conda-forge
+---------------------------
+
+.. code-block:: console
+
+   conda install -c conda-forge auto3d
+   pip install aimnet   # adds the AIMNet2 potential family
+
+.. note::
+
+   **The conda-forge package omits ``aimnet`` by design.** Because
+   ``nvalchemi-toolkit-ops`` is pip-only, the conda-forge build ships with
+   ``torchani`` (``ani2x`` and ``ani2xt``) and native ASE-free thermochemistry
+   working out of the box. Running ``pip install aimnet`` inside the same conda
+   environment enables AIMNet2. For packagers, see :doc:`guides/conda_build`.
+
+To create a dedicated conda environment from the repository's environment file:
+
+.. code-block:: console
 
    git clone https://github.com/isayevlab/Auto3D_pkg.git
    cd Auto3D_pkg
-   conda env create --file installation.yml --name auto3D
-   conda activate auto3D
+   conda env create --file installation.yml --name auto3d
+   conda activate auto3d
 
-.. note::
+Optional Extras
+---------------
 
-   **The conda-forge package does not include the AIMNet2 engines.**
+Install optional extras with standard bracket syntax:
 
-   ``aimnet`` cannot be packaged for conda-forge (its own dependency
-   ``nvalchemi-toolkit-ops`` is pip-only), so from 3.1.1 the conda package
-   ships without it: ANI2x/ANI2xt and the ASE thermochemistry APIs work out
-   of the box, and requesting an AIMNet engine reports exactly what to do.
-   Add AIMNet2 inside the environment with:
+.. list-table::
+   :header-rows: 1
+   :widths: 16 42 42
 
-   .. code:: console
+   * - Extra
+     - Command
+     - Purpose
+   * - ``[ani]``
+     - ``pip install "Auto3D[ani]>=4.0"``
+     - TorchANI ``ani2x`` (8-model ensemble) and bundled ``ani2xt`` potentials.
+   * - ``[ase]``
+     - ``pip install "Auto3D[ase]>=4.0"``
+     - Optional ASE interoperability via :mod:`Auto3D.ase`
+       (``Auto3DCalculator``, ``ASEBFGSRelaxer``, ``mol_to_atoms``). Native
+       thermochemistry does **not** require ASE.
+   * - ``[tui]``
+     - ``pip install "Auto3D[tui]>=4.0"``
+     - Optional interactive 4-tab Textual terminal workbench
+       (``textual>=8.0.0``; ``auto3d tui`` / ``auto3d inspect -i``).
+   * - ``[dev]``
+     - ``pip install -e ".[dev]"``
+     - Testing, typing, and linting tools (``pytest``, ``mypy``, ``ruff``,
+       ``nbmake``, ``pre-commit``).
+   * - ``[docs]``
+     - ``pip install -e ".[docs]"``
+     - Sphinx documentation build stack (Furo, ``nbsphinx``, ``sphinx-design``).
 
-      pip install aimnet
+Commercial OpenEye Toolkits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   Install it with ``conda install -c conda-forge auto3d``. The
-   pip-inside-conda route above is the alternative when you want the AIMNet2
-   engines installed in one step. If
-   you are packaging Auto3D rather than installing it, see
-   :doc:`howto/conda_build`.
+To enable the optional ``omega`` isomer backend and ``oechem`` tautomer backend:
 
-Optional Dependencies Installation
-----------------------------------
+.. code-block:: console
 
-By installing Auto3D with the above minimum dependencies, you can use
-Auto3D with RDKit and `AIMNet2 <https://github.com/isayevlab/AIMNet2>`__ as the
-isomer engine and optimization engine, respectively. Two additional
-optimization engines are available: ANI-2x and ANI-2xt, which can be
-installed by:
-
-.. code:: console
-
-   conda activate auto3D
-   conda install -c conda-forge torchani
-
-   # or, equivalently, the pip extra
-   pip install "Auto3D[ani]>=3.0"
-
-One additional isomer engine is available: OpenEye toolkit. It's a
-commercial software from `OpenEye
-Software <https://www.eyesopen.com/omega>`__. It can be installed by
-
-.. code:: console
-
-   conda activate auto3D
    conda install -c openeye openeye-toolkits
+   export OE_LICENSE=/path/to/oe_license.txt
 
-To calculate thermodynamic properties (such as Gibbs free energy,
-enthalpy, entropy, geometry optimization) with Auto3D,
-`ASE <https://ase-lib.org/>`__ needs to be installed:
+Verify Installation
+-------------------
 
-.. code:: console
+Run ``auto3d doctor`` to inspect Python, CPU/RAM, detected GPUs, installed
+core/optional packages, potential weight caches, and registered plugin groups
+without initializing PyTorch or CUDA:
 
-   # The pip extra is the reliable route: it pins ase>=3.23.0.
-   pip install "Auto3D[ase]>=3.0"
+.. code-block:: console
 
-   # conda works too, but pin the floor yourself:
-   conda install -c conda-forge "ase>=3.23.0"
+   auto3d --version
+   auto3d doctor
+   auto3d potentials list
+   auto3d potentials test aimnet2 --device cpu
+
+On air-gapped systems, prefetch weights once on a connected machine before
+running with ``--offline`` (see :doc:`guides/hpc`):
+
+.. code-block:: console
+
+   auto3d potentials fetch --all-featured

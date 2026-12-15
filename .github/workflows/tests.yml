@@ -3,24 +3,20 @@ name: Tests
 on:
   pull_request:
   schedule:
-    # Monthly on main: the full interpreter matrix, the slow tier and mypy.
-    # Pull requests run the gates below on every push; a merge commit is not run
-    # again because branch protection requires the branch to be up to date, so
-    # the tree that merges is the tree that was tested (41 of 41 merge commits
-    # over 55 days had the PR head's tree).
+    # Monthly on main: the full interpreter matrix (Python 3.11-3.13, with and
+    # without torchani). Pull requests run the gates below on every push; a
+    # merge commit is not run again because branch protection requires the
+    # branch to be up to date, so the tree that merges is the tree that was
+    # tested.
     #
-    # This cron used to be weekly, and it also served a second purpose that it
-    # no longer can: refreshing the model-weight cache inside the 7-day window
-    # GitHub evicts unused entries in. That job is now cache-keepalive.yml,
-    # which does only that and takes seconds. Moving this one to monthly
-    # without that workflow in place would make the first pull request after a
-    # quiet week pay a cold AIMNet2 download.
+    # Model-weight cache refresh inside GitHub's 7-day eviction window is
+    # handled separately by cache-keepalive.yml.
     #
-    # What a pull request no longer covers, and therefore waits up to a month
-    # for: the 3.13 legs, the no-torchani leg at 3.12, and mypy. The two
-    # per-pull-request legs still run 3.11 without torchani and 3.12 with it,
-    # but only over the smoke set; everything else is checked once, at 3.12
-    # with torchani, in the slow tier.
+    # What a pull request skips and therefore leaves for the monthly schedule:
+    # the 3.13 legs and the 3.12 no-torchani leg. Every pull request runs the
+    # full fast unit/contract suite on Python 3.11 (without torchani) and
+    # Python 3.12 (with torchani + blocking mypy), the no-aimnet conda-package
+    # check, ruff check/format, and all slow NNP integration shards.
     - cron: '23 5 1 * *'
   workflow_dispatch:
 
@@ -66,10 +62,9 @@ jobs:
       # the optional torchani dependency, and 3.12 with it (where mypy runs).
       # Both ani=false legs used to run; over 55 days they never disagreed, and
       # the only leg-specific failure was on ani=false (two tests missing an
-      # importorskip), which the floor leg still catches. The weekly run adds
-      # 3.12 without torchani and 3.13 with and without it: pyproject.toml
-      # advertises 3.13 and nothing verified it.
-      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,dev"}]}' || '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,dev"},{"python":"3.13","ani":false,"extras":"ase,dev"},{"python":"3.13","ani":true,"extras":"ase,ani,dev"}]}') }}
+      # importorskip), which the floor leg still catches. The monthly run adds
+      # 3.12 without torchani and 3.13 with and without it.
+      matrix: ${{ fromJSON(github.event_name == 'pull_request' && '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,tui,dev"}]}' || '{"include":[{"python":"3.11","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":false,"extras":"ase,dev"},{"python":"3.12","ani":true,"extras":"ase,ani,tui,dev"},{"python":"3.13","ani":false,"extras":"ase,dev"},{"python":"3.13","ani":true,"extras":"ase,ani,tui,dev"}]}') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -112,20 +107,15 @@ jobs:
         # comes from the top of this file, which is where the reason for
         # pinning it is written down.
         #
-        # `--index-strategy unsafe-best-match` is load-bearing, not tuning:
-        # uv's default stops at the first index that has a package at all, and
-        # the PyTorch index carries a `requests` (2.28.1) far below this
-        # project's floor, so the default resolves nothing and the install
-        # fails outright. The flag makes uv consider every version on every
-        # index -- which is exactly the posture `pip --extra-index-url` has had
-        # here all along, so it is not a regression, but the name is a warning
-        # rather than decoration and the alternative (pinning the CPU index to
-        # torch alone in pyproject.toml) would hand contributors on GPU boxes a
-        # CPU torch.
+        # `--index-strategy unsafe-best-match` makes uv consider every version
+        # across both PyPI and PyTorch's CPU wheel index rather than stopping at
+        # the first index that lists a package -- matching `pip --extra-index-url`
+        # so transitive packages published on both indexes resolve cleanly while
+        # torch arrives as its `+cpu` build.
         #
         # The resolution is unchanged, checked rather than assumed: uv and pip
-        # both land on torch 2.13.0+cpu and torchani 2.9.0, with no `nvidia_*`
-        # and no `triton`, and a freeze of each environment differs in nothing.
+        # both land on the `+cpu` torch build with no `nvidia_*` and no `triton`,
+        # and a freeze of each environment differs in nothing.
         run: |
           # No `pip install --upgrade pip` first: the only thing pip installs
           # here is uv, which the bundled pip handles, and the self-upgrade was
@@ -141,67 +131,33 @@ jobs:
         # --continue-on-collection-errors on the fast run hides a module that
         # fails to import, so assert collection cleanliness separately.
         run: pytest tests/ --collect-only -q
-      - name: Run the smoke set
-        # `-m "not slow"` is the smoke set: tests/conftest.py marks everything
-        # without `@pytest.mark.smoke` as slow, so this selects the roughly 115
-        # tests that are allowed on the pull-request path and the other ~2340
-        # run in the slow tier. tests/conftest.py explains what that costs; the
-        # short version is that a non-smoke regression is still caught on every
-        # pull request, but at 3.12-with-torchani only rather than on both legs.
-        #
-        # --durations=15 earns its log lines, because this set has to be
-        # curated by hand and the cost of a candidate cannot be guessed from a
-        # developer box. Two ways that goes wrong, both measured: the most
-        # expensive test here is 19 s on a runner and 2 s on a 128-core
-        # desktop, and the second most expensive is 6 s on a runner and well
-        # under a second inside a full-suite run, where an earlier test had
-        # already paid the import it is really charged for. Thinning the set
-        # re-attributes every fixed cost like that, so the only durations worth
-        # trusting are the ones this step prints. Printing them every time is
-        # what keeps "is this still worth keeping" answerable without
-        # repeating the whole measurement.
-        run: pytest tests/ -q -m "not slow" --continue-on-collection-errors --durations=15
+      - name: Run fast unit and contract suite
+        # Runs every non-slow test in tests/ (default pyproject.toml addopts
+        # also sets -m 'not slow'). Real-NNP / GPU / multi-second integration
+        # tests carry @pytest.mark.slow and run in the `slow-shards` tier below.
+        run: pytest tests/ -q -m "not slow" --durations=15
 
-      # Here rather than in `lint`, because this job is the only one that
-      # installs the dependencies. mypy resolves a third-party import to `Any`
-      # when the package is absent, so a dep-free run cannot see a wrong tensor,
-      # array or ASE argument at all -- it reported 40 errors where a run with
-      # the extras present reports 66, and the 26 it missed are precisely the
-      # ones a type checker is worth having here for.
-      #
-      # Only on the `ani` leg: near-identical reports are noise, and this is the
-      # leg with the most complete type information. Running it under 3.12 does
-      # not weaken the floor -- `python_version = "3.11"` in pyproject.toml is
-      # what decides the semantics checked, not the interpreter.
-      #
-      # Not on pull requests. The step ends in `|| true`, so it has never been
-      # able to fail one; what it produced was a count against a known backlog,
-      # on a path where 20 s is a sixth of the leg's budget. The signal is only
-      # worth having when somebody is going to read it, which is when the
-      # backlog is worked on -- so it stays on the weekly run and on manual
-      # dispatch, where nothing is waiting on the answer. Flipping `|| true`
-      # off is still what gates moving it back: a step that can fail a pull
-      # request belongs on a pull request.
-      - name: mypy (non-blocking until type debt is cleared)
-        if: matrix.ani && github.event_name != 'pull_request'
-        run: mypy src/Auto3D/ || true
+      # Run mypy in the `test` job (not `lint`) because third-party stubs and
+      # types (torch, rdkit, numpy, ase, torchani, textual) are installed here.
+      # Blocking with zero type errors across src/Auto3D/.
+      - name: mypy
+        if: matrix.ani
+        run: mypy --no-incremental src/Auto3D/
 
   no-aimnet:
-    # The conda-forge package will ship Auto3D's dependency set minus aimnet
-    # plus torchani and ase -- aimnet cannot be packaged for conda-forge (its
-    # dependency nvalchemi-toolkit-ops is pip-only). conda-recipe/meta.yaml is
-    # updated to that shape as part of the 3.1.1 release. This job emulates
-    # that environment and is the enforcement mechanism for the no-aimnet
-    # path: without it, the path rots the first time someone adds a
-    # module-level `import aimnet`.
+    # The 4.0 conda-forge package is ASE-free (native thermochemistry has no
+    # ASE dependency) and ships Auto3D's core dependency set minus aimnet plus
+    # torchani -- aimnet cannot be packaged for conda-forge (its dependency
+    # nvalchemi-toolkit-ops is pip-only). This job emulates that environment
+    # and enforces the no-aimnet path so a module-level `import aimnet` cannot
+    # merge.
     #
-    # `pip uninstall -y aimnet` below leaves aimnet's own transitive
+    # `uv pip uninstall --system aimnet` leaves aimnet's own transitive
     # dependencies installed, so this emulation cannot catch code that leans
     # on a package that only arrives via aimnet's dependency tree -- the
     # genuine conda build is the true gate for that.
     #
-    # It is a required check on `main`, so a module-level `import aimnet`
-    # cannot merge.
+    # It is a required check on `main`.
     name: no-aimnet (conda package environment)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -230,40 +186,38 @@ jobs:
         run: |
           pip install "uv==${UV_VERSION}"
           uv pip install --system --index-strategy unsafe-best-match \
-            -e ".[ani,ase,dev]" \
+            -e ".[ani,dev]" \
             --extra-index-url https://download.pytorch.org/whl/cpu
           uv pip uninstall --system aimnet
       - name: Bare import works without aimnet
         run: python -c "import Auto3D"
       - name: Whole-suite collection stays clean without aimnet
         run: pytest tests/ --collect-only -q
-      - name: No-aimnet behavior tests
-        run: pytest tests/test_no_aimnet.py -q
-      - name: The CLI runs ANI engines without aimnet, and refuses AIMNET with exit 3
-        # test_no_aimnet.py checks engine resolution in isolation. `auto3d run
-        # --engine ANI2xt` still exited 3 from 3.1.1 to 3.2.3, because the CLI
-        # resolved its default engine before applying the flag. These tests
-        # drive the command itself, here with aimnet actually absent.
-        run: pytest tests/test_cli_exit_codes.py -q -k "without_aimnet"
-      - name: ANI2xt still constructs (bundled weights, no download)
-        run: pytest "tests/test_model_factory.py" -q -k "ani2xt"
+      - name: Potential registry, CLI, and boundary tests without aimnet
+        run: >-
+          pytest tests/test_potentials_security.py tests/test_cli_docs.py
+          tests/test_architecture_boundaries.py -m "not slow" -q
+      - name: CLI refuses aimnet2 with exit 3 and runs ani2xt without aimnet
+        # Verify the CLI itself with aimnet actually absent: requesting aimnet2
+        # exits 3 (DependencyError), while ani2xt constructs from bundled
+        # weights with no download and passes its methane smoke test.
+        run: |
+          set +e
+          auto3d potentials test aimnet2 --device cpu
+          rc=$?
+          set -e
+          if [ "$rc" -ne 3 ]; then
+            echo "::error::expected exit 3 when aimnet is absent, got $rc"
+            exit 1
+          fi
+          auto3d potentials test ani2xt --device cpu
 
   slow-shards:
     name: slow shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    # The slow tier set the critical path of all 8 runs measured across two
-    # weeks, PR and scheduled alike: a median 505 s against 207 s for the
-    # runner-up, with `pytest -m slow` itself 81% of the job. The time is
-    # spread evenly inside each heavy file, so there was no single test to
-    # speed up -- four shards on four runners take the tier to roughly 235 s,
-    # which is then what the whole run costs.
-    #
-    # Sharding across jobs rather than with xdist inside one job is the point,
-    # not an accident. Each shard gets its own runner and its own filesystem,
-    # so the modules that still write job directories into tests/files/ cannot
-    # interfere with anything; and the end-to-end tests fork worker processes
-    # of their own, which on 4 vCPUs would be competing with xdist workers for
-    # the same cores and could turn a timing test into a flake.
+    # Sharding the slow NNP integration tier across runners keeps each runner
+    # isolated (its own filesystem and CPU cores for multiprocess pipeline
+    # workers) and keeps wall time well inside the 20-minute timeout.
     #
     # Shard names must stay distinct from each other. publish.yml's release
     # gate reduces a commit's check runs with
@@ -271,70 +225,29 @@ jobs:
     # would collapse to whichever finished last and a red shard could be
     # masked by a green one. The protected name lives on the single `slow`
     # check below instead.
-    #
-    # These tests are NNP inference on CPU, so their wall time tracks whatever
-    # share of the runner we get. Three consecutive runs of the same commit
-    # took 6m21s, 17m57s and 6m52s for the whole tier: the middle one exceeded
-    # the old 20-minute ceiling and was canceled *after* every test had passed,
-    # reporting a red slow tier for code that was fine. A job that fails on
-    # runner luck teaches people to ignore it, which is worse than a job that
-    # is slow. For the whole tier, 45 minutes was about 5x its median and 2.5x
-    # that worst observed run. A shard is a quarter of the tests plus the same
-    # fixed ~100 s of setup, install and model warm, so 20 minutes holds both
-    # of those ratios rather than tightening them.
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      # Two lists that have to move in lockstep: `select` names the files a
-      # shard runs, and the last leg takes `tests/` minus exactly those files.
-      # The asymmetry is the thing to remember -- a file named in a shard but
-      # left out of the ignore list merely runs twice, while a file in the
-      # ignore list that no shard names runs *never*, silently. Adding a slow
-      # test to a file that appears in neither list needs no change here at
-      # all: the catch-all picks it up. Re-balance when the catch-all grows
-      # past the heaviest named shard; the medians below are what the split is
-      # fitted to.
+      # Two lists that move in lockstep: named legs select specific slow test
+      # modules, and the catch-all `rest` leg takes `tests/` minus exactly
+      # those files (currently covering `tests/test_thermo.py` plus any slow
+      # test added to other modules). `.github/scripts/assert_slow_shards_partition.py`
+      # asserts exact partition, pairwise disjointness, no orphan ignores, and
+      # non-empty collection on every shard.
       matrix:
         include:
-          # 120 s of tests, the heaviest file in the tier.
-          - shard: "1 of 4 (end-to-end pipeline)"
-            group: pipeline-e2e
-            select: tests/test_pipeline_e2e.py
-          # 93 s. Deliberately not with the file above: those two alone are
-          # 53% of the tier, so they have to land on different runners. Safe to
-          # isolate because test_auto3D.py runs every pipeline test through the
-          # job_dir/isolated_input fixtures, so it writes no job directories or
-          # output SDFs into tests/files/ -- the reason the tier stopped being
-          # limited to three files in the first place.
-          - shard: "2 of 4 (main and smiles2mols)"
-            group: auto3d
-            select: tests/test_auto3D.py
-          # 41 + 33 + 28 = 102 s, the three next-heaviest files. test_thermo.py
-          # stages its opt_geometry inputs in tmp_path, so it is isolable for
-          # the same reason test_auto3D.py is.
-          - shard: "3 of 4 (workers, compile, thermo)"
-            group: workers-thermo
-            select: tests/test_worker_lifecycle.py tests/test_compile_values.py tests/test_thermo.py
-          # The other 22 files, about 85 s, plus anything added later.
-          #
-          # test_SPE.py, test_isomer_engine.py and test_tauto.py all live here,
-          # in the order a full run gives them. They are the three modules that
-          # still write job directories into tests/files/ rather than going
-          # through the job_dir/isolated_input fixtures, so what protects them
-          # is main()'s microsecond-resolution job naming, serial execution and
-          # the autouse GPU-teardown fixture the `slow` marker applies --
-          # assessed at 70-80% confidence, not guaranteed. One shard, same
-          # order, so that is unchanged; separate shards would also be safe
-          # from each other, but there is no reason to find out.
-          - shard: "4 of 4 (everything else)"
+          - shard: "1 of 3 (orchestration and API end-to-end)"
+            group: orchestration-api
+            select: tests/test_orchestration_api.py
+          - shard: "2 of 3 (NNP potentials and security)"
+            group: potentials-security
+            select: tests/test_potentials_security.py
+          - shard: "3 of 3 (thermochemistry and catch-all)"
             group: rest
             select: >-
               tests/
-              --ignore=tests/test_pipeline_e2e.py
-              --ignore=tests/test_auto3D.py
-              --ignore=tests/test_worker_lifecycle.py
-              --ignore=tests/test_compile_values.py
-              --ignore=tests/test_thermo.py
+              --ignore=tests/test_orchestration_api.py
+              --ignore=tests/test_potentials_security.py
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -358,9 +271,8 @@ jobs:
         # unsafe-best-match`, for the reasons spelled out on the `test` job's
         # install step. Both flags are load-bearing there and here.
         #
-        # This is the install that pays for itself four times over: it is the
-        # same work on four runners, in front of the tier the whole run's gate
-        # waits on.
+        # This install runs on every slow shard runner in front of the NNP
+        # integration tier that the release gate waits on.
         run: |
           pip install "uv==${UV_VERSION}"
           # ase for thermo, ani for the torchani-gated slow tests, dev for
@@ -383,22 +295,8 @@ jobs:
         # once, so the union still matches and a runner still installs this
         # project to run no tests.
         #
-        # Today every leg selects whole files, where that case is reachable
-        # only by renaming a file the catch-all then picks back up, and pytest's
-        # exit 5 in the test step catches it anyway -- late, after the install
-        # and the model warm, and without saying which selection emptied. The
-        # assertion is here because the obvious next step for balancing this
-        # tier is to select a test *class* (`<file>::<Class>`), and a class is
-        # one edit away from holding no slow tests: every test in it gaining
-        # the `smoke` marker is enough, and nothing about the partition would
-        # look wrong. That was measured and declined -- the balance it buys is
-        # smaller than the runner-speed variation between legs -- so the guard
-        # is the half of it worth keeping, and it is cheap either way.
-        #
-        # Before the model warm and the test run, so a broken selection
-        # reports in half a minute instead of behind a suite. On the catch-all
-        # leg only: every leg would compute the same answer, and this is the
-        # leg that owns the ignore list.
+        # Runs on the catch-all leg before the model warm and test run so a
+        # broken shard selection fails fast and names the exact violation.
         if: matrix.group == 'rest'
         run: python .github/scripts/assert_slow_shards_partition.py
       - name: Warm the AIMNet2 model cache (hard failure if unreachable)
@@ -410,13 +308,13 @@ jobs:
           for attempt in 1 2 3; do
             python - <<'PY' && break
           import sys
-          import torch
-          from Auto3D.engines.model_factory import create_model
+          from Auto3D import load_potential
           try:
-              create_model("AIMNET", torch.device("cpu"))
-              create_model("aimnet2-nse", torch.device("cpu"))
+              load_potential("aimnet2", device="cpu")
+              load_potential("aimnet2-nse", device="cpu")
+              load_potential("aimnet2-pd", device="cpu")
           except Exception as exc:
-              print(f"::warning::AIMNet2 model unavailable on this attempt: {exc}")
+              print(f"::warning::AIMNet2 potential unavailable on this attempt: {exc}")
               sys.exit(1)
           print("AIMNet2 model cache warm")
           PY
@@ -427,54 +325,18 @@ jobs:
             sleep $((attempt * 20))
           done
       - name: Run slow NNP + pipeline tests
-        # matrix.select expands unquoted on purpose: it is one or more paths,
-        # plus the catch-all leg's --ignore flags, and the shell has to word
-        # split it into pytest arguments. Every value is a literal written
-        # above. Explicit paths also override `testpaths`, which is why a
-        # targeted shard collects in a fraction of a second.
-        #
-        # A shard whose files were all renamed away would collect nothing;
-        # pytest exits 5 for that and nothing here suppresses it, so such a
-        # shard reports red rather than passing empty. The partition check
-        # above now refuses that case by name, before the install.
-        #
-        # `--durations` because this tier sets the whole run's critical path and
-        # nothing else records where its time goes. Two things it makes visible
-        # that were previously guessed at, both of which cost real effort to
-        # learn the hard way: which shard is heaviest and by how much, and that
-        # one test -- test_ani2xt_compiled_matches_eager_on_cpu, measured at
-        # 33-43 s -- is about a tenth of the tier on its own. Balance claims
-        # about these shards should be read out of this output rather than
-        # apportioned from a developer box, where the same file's classes
-        # divide 58/42 against 46/54 on a runner. Top 25 rather than all of
-        # them: a split is decided by the heavy tests, and the catch-all
-        # collects 2,295.
+        # matrix.select expands unquoted on purpose so pytest receives each path
+        # and --ignore flag as its own argument. --durations=25 records where
+        # CPU NNP integration wall time goes across shards.
         run: pytest ${{ matrix.select }} -m slow -q --durations=25
 
-      # Executes one notebook for real. Here rather than in the docs workflow
-      # because every one of the 20 needs a neural network potential, and this
-      # is the only job with the model cache and the `ani` extra. On the
-      # catch-all shard only -- it is the lightest one, and the notebook is
-      # three seconds of signal that does not need running four times.
-      #
-      # One, and the selection was measured on a CPU box with CUDA hidden --
-      # which is what a runner is -- rather than on a machine with a GPU. The
-      # dividing line is not notebook size, it is whether the notebook runs an
-      # optimization:
-      #
-      #   single_point_energy   (calc_spe, 4 records)     5.9 s
-      #   geometry_optimization (opt_geometry, 4 records)  > 600 s
-      #
-      # The same optimization notebook takes 74 s on a GPU, which is how it
-      # first looked affordable. Every other notebook either optimizes or runs
-      # `main()` end to end, so all of them land on the wrong side of that line;
-      # those paths are covered by the slow test tier above instead.
-      #
-      # What this closes: this notebook calling a function Auto3D no longer has,
-      # or passing an argument it no longer accepts, now fails here. What it
-      # does not: the other 19 are still parse-checked only, so the guard in
-      # tests/test_notebook_properties.py remains the only thing covering all
-      # 20 -- and it catches a wrong SD property name, not a wrong call.
+      # Executes the single-point energy notebook for real via nbmake. Runs on
+      # the catch-all shard only (which already restores the model cache and
+      # installs [ase,ani,dev]) so it runs once per CI run. The other 11
+      # example notebooks run geometry optimization or end-to-end conformer
+      # generation (`optimize_geometry` / `generate_conformers`), which are
+      # covered by the slow test tier above and AST/import-verified by
+      # tests/test_cli_docs.py.
       - name: Execute the single-point notebook
         if: matrix.group == 'rest'
         run: |
@@ -542,14 +404,8 @@ jobs:
       - name: ruff check
         run: ruff check src/Auto3D/ tests/
 
-      # CONTRIBUTING.md has told contributors to run `ruff format src/ tests/`
-      # since long before anything checked. Nothing did, so the tree drifted
-      # until the documented command produced a 169-file diff -- at which point
-      # nobody could follow the instruction on an ordinary pull request, and the
-      # drift compounded. The gate is the half that makes the instruction true.
-      #
-      # Unlike the mypy step, this one does NOT end in `|| true`. It starts from
-      # zero and the fix is one command, so there is no debt to grandfather.
+      # `ruff format --check` is a blocking gate on every pull request so
+      # formatting matches CI and `.pre-commit-config.yaml`.
       - name: ruff format
         run: ruff format --check src/ tests/
 
@@ -643,18 +499,20 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      # One leg per extras set actually installed anywhere, because the
-      # resolution is a property of the extras and not of the job: `ase,ani,dev`
-      # covers all four slow shards, `ani,ase,dev` plus the uninstall covers
-      # no-aimnet, and `ase,ani,docs` covers both documentation jobs. The fast
-      # `test` legs are pip and are not uv's to get wrong.
+      # One leg per extras set installed by CI jobs: `ase,ani,tui,dev` covers
+      # the `ani=true` test legs, `ase,ani,dev` covers the slow shards,
+      # `ani,dev` plus uninstalling aimnet covers `no-aimnet`, and
+      # `ase,ani,docs` covers both docs jobs.
       matrix:
         include:
+          - label: test-ani
+            extras: "ase,ani,tui,dev"
+            drop_aimnet: false
           - label: slow-shards
             extras: "ase,ani,dev"
             drop_aimnet: false
           - label: no-aimnet
-            extras: "ani,ase,dev"
+            extras: "ani,dev"
             drop_aimnet: true
           - label: docs
             extras: "ase,ani,docs"

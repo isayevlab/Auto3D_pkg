@@ -75,18 +75,12 @@ jobs:
             --extra-index-url https://download.pytorch.org/whl/cpu
 
       - name: Build Sphinx documentation
-        # One build, teed once. A second `make html` is incremental, the
-        # doctrees from the first are still on disk, so its log cannot contain
-        # the first build's diagnostics; the old "check for warnings" step
-        # grepped an empty log. The grep is the gate because sphinx-build
-        # returns 0 for ERROR-level messages unless warnings are fatal, and
-        # autodoc reports a module it cannot import at WARNING level, which is
-        # exactly what a rename under src/ causes and exactly what an
-        # ERROR-only grep missed: the API page could vanish and the job stayed
-        # green.
+        # Build with -W --keep-going so any warning or autodoc import failure
+        # turns the job red (matching .readthedocs.yaml's fail_on_warning: true)
+        # while still reporting every diagnostic in one pass.
         run: |
           set -o pipefail
-          make -C docs html 2>&1 | tee docs/build.log
+          SPHINXOPTS="-W --keep-going" make -C docs html 2>&1 | tee docs/build.log
           if grep -q "ERROR" docs/build.log; then
             echo "::error::the documentation build reported an error"
             exit 1
@@ -98,7 +92,7 @@ jobs:
 
   linkcheck:
     name: Check Links
-    # Weekly and on demand, and allowed to be red: external link rot is not a
+    # Monthly and on demand, and allowed to be red: external link rot is not a
     # property of a pull request's diff, which is why this job used to be wired
     # to pass unconditionally, at 4 minutes of runner time and 4 minutes of
     # merge delay on every pull request for a result nobody could act on. On a

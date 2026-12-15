@@ -1,107 +1,104 @@
-.. Auto3D documentation master file, created by
-   sphinx-quickstart on Thu Aug 31 21:10:46 2023.
-   You can adapt this file completely to your liking, but it should at least
-   contain the root `toctree` directive.
+Auto3D 4.0 Documentation
+========================
 
-Welcome to Auto3D's documentation!
-==================================
+**Auto3D** generates low-energy 3D molecular conformers, single-point energies,
+optimized geometries, tautomer ensembles, and ideal-gas RRHO/qRRHO
+thermochemistry directly from SMILES strings, RDKit molecules, or SDF files.
+Powered by neural network potentials (AIMNet2 by default, including open-shell
+``aimnet2-nse`` and palladium ``aimnet2-pd``, plus optional TorchANI
+``ani2x``/``ani2xt`` and custom PyTorch potentials), Auto3D scales from a single
+inline SMILES in Python to multi-GPU HPC virtual screening libraries.
 
-.. note::
-   **AIMNet2 clarification**: The default model in Auto3D is AIMNet2 since version 2.2.1. If you specify ``optimizing_engine="AIMNET"``, it uses AIMNet2. The old AIMNet model has been deprecated since Auto3D 2.2.1. Specialized AIMNet2 registry models (``aimnet2-2025``, ``aimnet2-nse``, ``aimnet2-pd``) are also available -- run ``auto3d models list``.
+.. grid:: 1 2 3 3
+   :gutter: 3
 
-**Auto3D**
-==========
+   .. grid-item-card:: Installation
+      :link: installation
+      :link-type: doc
 
-.. image:: https://img.shields.io/badge/pypi-url-informational
-   :target: https://pypi.org/project/Auto3D/
-   :alt: pypi_link
+      Install Auto3D with ``pip``, ``uv``, or ``conda-forge``, add optional
+      extras, and verify your setup with ``auto3d doctor``.
 
-.. image:: https://img.shields.io/pypi/v/Auto3D
-   :alt: PyPI
+   .. grid-item-card:: Quickstart
+      :link: quickstart
+      :link-type: doc
 
-.. image:: https://img.shields.io/pypi/dm/Auto3D
-   :alt: PyPI - Downloads
+      Run your first conformer search in 5 minutes with side-by-side Python and
+      CLI examples, presets, Boltzmann weights, and ``auto3d inspect``.
 
-.. image:: https://img.shields.io/pypi/l/Auto3D
-   :alt: PyPI - License
+   .. grid-item-card:: Python API
+      :link: reference/api
+      :link-type: doc
 
-.. raw:: html
+      Typed, lazy-loaded ``Auto3D`` workflows, immutable Pydantic configs,
+      ergonomic result objects, and conformer analysis utilities.
 
-   <img width="1109" alt="image" src="https://user-images.githubusercontent.com/60156077/180329514-c72d7b92-91a8-431b-9339-1445d5cacd20.png">
+   .. grid-item-card:: CLI & TUI
+      :link: reference/cli
+      :link-type: doc
 
-Introduction
-============
+      Full ``auto3d`` CLI reference, RFC-8259 ``--json`` envelopes, stdio
+      piping, live Rich dashboard, and the optional Textual TUI workbench.
 
-**Auto3D** is a Python package for generating low-energy conformers from
-SMILES/SDF. It automates the stereoisomer enumeration and duplicate
-filtering process, 3D building process, fast geometry optimization and
-ranking process using ANI and AIMNet neural network atomistic
-potentials. Auto3D can be imported as a Python library, or be executed
-from the terminal.
+   .. grid-item-card:: Thermochemistry
+      :link: guides/thermochemistry
+      :link-type: doc
 
+      Native ASE-free CODATA 2018 RRHO, Truhlar qRRHO, and Grimme (2012) qRRHO
+      free energies, Hessians, saddle diagnostics, and Gibbs re-ranking.
 
-Contents
-==================
+   .. grid-item-card:: Plugins & Custom Potentials
+      :link: guides/plugins
+      :link-type: doc
+
+      Extend Auto3D via ``Auto3D.plugins`` and 5 ``importlib.metadata``
+      entry-point groups, or run your own PyTorch potentials.
+
 .. toctree::
    :maxdepth: 2
    :caption: Getting Started
 
    installation
-   migration
-   migration-3.0
-   usage
-   cli
-   advanced_usage
-   howto/index
+   quickstart
 
 .. toctree::
    :maxdepth: 2
-   :caption: Basic Tutorials
+   :caption: Guides
+
+   guides/workflows
+   guides/thermochemistry
+   guides/chemistry
+   guides/custom_potentials
+   guides/plugins
+   guides/hpc
+   guides/integrations
+   guides/troubleshooting
+   guides/conda_build
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Tutorials
 
    example/quickstart
-   example/tutorial
-   example/performance_tuning
-   example/large_scale_processing
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Drug Discovery
-
-   example/virtual_screening
-   example/tautomer_protomer_analysis
-   example/stereochemistry
-   example/docking_integration
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Computational Chemistry
-
-   example/reaction_thermodynamics
-   example/boltzmann_populations
-   example/strain_energy
-   example/molecular_descriptors
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Integration Workflows
-
-   example/md_preparation
-   example/qm_refinement
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Additional Examples
-
    example/single_point_energy
    example/geometry_optimization
    example/thermodynamic_calculation
-   example/tautomer
-   example/tautomer_with_userNNP
-   example/using_custom_NNP
+   example/tautomer_analysis
+   example/open_shell_and_organometallics
+   example/custom_potentials_and_plugins
+   example/boltzmann_populations
+   example/reaction_thermodynamics
+   example/stereochemistry_and_strain
+   example/drug_discovery_and_descriptors
+   example/performance_and_integrations
 
 .. toctree::
    :maxdepth: 2
    :caption: Reference
 
-   api
-   citation
+   reference/cli
+   reference/tui
+   reference/configuration
+   reference/api
+   reference/architecture
+   reference/citation

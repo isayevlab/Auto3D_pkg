@@ -1,124 +1,248 @@
-"""A named-backend registry, with no knowledge of what is registered.
-
-Auto3D has two families of swappable backend -- neural network potentials and
-isomer engines -- and until now each carried its own bespoke lookup: a dict plus
-an if-chain for models, a tuple plus an if/elif ladder for isomer engines. Adding
-a model backend meant editing five places and an isomer backend six, and one of
-those places was the *presentation* layer, where `ENGINE_INFO` kept a parallel
-table of display metadata that nothing checked against the set of real backends.
-A backend registered without an entry there simply stopped appearing in
-`auto3d models info`.
-
-This module is the shared half of both. It deliberately does **not** own
-construction: a model adapter is built with ``(device, compile_model)`` and an
-isomer engine with eight-odd keyword arguments, so a signature both satisfy would
-be a bag of keywords that hides what each backend needs and stops a type checker
-helping. Each factory resolves through the registry and then calls its own
-constructor.
-
-It is also not a plugin system. Auto3D already accepts a third-party model as a
-file path -- ``--engine /path/to/my_nnp.pt``, checked against the ``CustomNNP``
-contract at load -- so entry-point discovery would add only *named, installable*
-backends, and would mean freezing ``ModelAdapter`` as a public interface while it
-is still gaining members. A registry is what such a loader would populate, so
-this does not foreclose it.
-"""
+"""Generic thread-safe typed backend registry with lazy entry-point plugin discovery."""
 
 from __future__ import annotations
 
+import importlib.metadata
+import threading
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, overload
 
 from Auto3D.foundation.exceptions import ConfigurationError
+from Auto3D.foundation.logging import get_logger
 
 T = TypeVar("T")
+M = TypeVar("M")
+
+logger = get_logger(__name__)
 
 
-@dataclass(frozen=True)
-class Entry(Generic[T]):
-    """One registered backend: the thing itself, plus how to talk about it.
-
-    ``info`` is free-form per-registry metadata -- for models it is what
-    ``auto3d models info`` prints. It lives here rather than in a table beside
-    the registry because a second table keyed by the same names is exactly the
-    drift this module exists to remove.
-    """
+@dataclass(frozen=True, slots=True)
+class Entry(Generic[T, M]):
+    """A registered value paired with its canonical name, metadata, and aliases."""
 
     name: str
     value: T
+    meta: M
     aliases: tuple[str, ...] = ()
-    info: Any = None
 
 
-class Registry(Generic[T]):
-    """Names to backends, with one place that explains an unknown name.
+class Registry(Generic[T, M]):
+    """Thread-safe named-backend registry supporting aliases, case folding, and entry points."""
 
-    Args:
-        kind: What is being registered, used in error messages -- "optimizing
-            engine", "isomer engine". Phrased as a noun so the message reads as
-            a sentence.
-        case_insensitive: Fold names before lookup. Models resolve
-            case-insensitively (``--engine ani2x`` works) while isomer engine
-            types are exact lowercase; both behaviors are current and tested, so
-            the difference is configuration here rather than something this
-            module decides.
-    """
-
-    def __init__(self, kind: str, *, case_insensitive: bool = False) -> None:
+    def __init__(
+        self,
+        kind: str = "entry",
+        *,
+        case_insensitive: bool = False,
+        entry_point_group: str | None = None,
+    ) -> None:
         self._kind = kind
         self._case_insensitive = case_insensitive
-        self._entries: dict[str, Entry[T]] = {}
+        self._entry_point_group = entry_point_group
+        self._lock = threading.RLock()
+        self._discovery_cond = threading.Condition()
+        self._discovering_thread: int | None = None
+        self._entries: dict[str, Entry[T, M]] = {}
         self._lookup: dict[str, str] = {}
+        self._discovered = False
 
     def _key(self, name: str) -> str:
-        return name.upper() if self._case_insensitive else name
+        if not isinstance(name, str):
+            raise ConfigurationError(
+                f"{self._kind} name must be a string, got {type(name).__name__} ({name!r})."
+            )
+        return name.casefold() if self._case_insensitive else name
+
+    def _ensure_discovered(self) -> None:
+        if self._discovered or self._entry_point_group is None:
+            return
+        tid = threading.get_ident()
+        with self._discovery_cond:
+            while not self._discovered:
+                if self._discovering_thread is None:
+                    self._discovering_thread = tid
+                    break
+                if self._discovering_thread == tid:
+                    return
+                self._discovery_cond.wait()
+            else:
+                return
+
+        succeeded = False
+        try:
+            eps = tuple(importlib.metadata.entry_points(group=self._entry_point_group))
+            succeeded = True
+            for ep in eps:
+                try:
+                    loaded = ep.load()
+                    if isinstance(loaded, Entry):
+                        self._register_plugin_entry(loaded)
+                    elif callable(loaded) and not isinstance(loaded, type):
+                        result = loaded(self)
+                        if isinstance(result, Entry):
+                            self._register_plugin_entry(result)
+                    else:
+                        logger.warning(
+                            "Ignoring %s entry point %r (%s): expected Entry or registrar callable.",
+                            self._kind,
+                            ep.name,
+                            self._entry_point_group,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to load %s entry point %r (%s): %s",
+                        self._kind,
+                        ep.name,
+                        self._entry_point_group,
+                        exc,
+                    )
+        finally:
+            with self._discovery_cond:
+                if succeeded:
+                    self._discovered = True
+                self._discovering_thread = None
+                self._discovery_cond.notify_all()
+
+    def _register_plugin_entry(self, entry: Entry[T, M]) -> None:
+        try:
+            self.register(
+                entry.name,
+                entry.value,
+                meta=entry.meta,
+                aliases=entry.aliases,
+                discover=False,
+            )
+        except ConfigurationError as exc:
+            logger.warning("Skipping duplicate %s plugin entry %r: %s", self._kind, entry.name, exc)
+
+    def _remove_canonical_unlocked(self, canonical: str) -> None:
+        entry = self._entries.pop(canonical, None)
+        if entry is None:
+            return
+        for candidate in (entry.name, *entry.aliases):
+            self._lookup.pop(self._key(candidate), None)
+
+    @overload
+    def register(
+        self,
+        name: str,
+        value: T,
+        meta: M,
+        *,
+        aliases: tuple[str, ...] = (),
+        replace: bool = False,
+        discover: bool | None = None,
+    ) -> None: ...
+
+    @overload
+    def register(
+        self: Registry[T, None],
+        name: str,
+        value: T,
+        meta: None = None,
+        *,
+        aliases: tuple[str, ...] = (),
+        replace: bool = False,
+        discover: bool | None = None,
+    ) -> None: ...
 
     def register(
         self,
         name: str,
         value: T,
+        meta: Any = None,
         *,
         aliases: tuple[str, ...] = (),
-        info: Any = None,
+        replace: bool = False,
+        discover: bool | None = None,
     ) -> None:
-        """Add a backend. Registering a name twice is an error, not an overwrite.
+        """Register ``value`` under ``name`` (and optional ``aliases``).
 
-        A plain dict silently replaces, which turns a duplicate -- two modules
-        registering the same name, or one imported twice under different paths --
-        into a backend that works or does not depending on import order.
+        When ``replace=True``, any existing entry (and all of its aliases) registered
+        under ``name`` is cleanly removed before registering the new entry. Collisions
+        with other entries always raise :class:`ConfigurationError`.
+
+        When ``discover`` is ``True`` (or ``None`` with ``replace=True``), entry-point
+        plugins are discovered first outside the lock before mutating registry state.
+        Built-in import-time registrations default to lazy (no entry-point scan).
         """
-        for candidate in (name, *aliases):
+        alias_tuple = tuple(aliases)
+        seen_keys: set[str] = set()
+        for candidate in (name, *alias_tuple):
             key = self._key(candidate)
-            if key in self._lookup:
+            if key in seen_keys:
                 raise ConfigurationError(
-                    f"{self._kind} {candidate!r} is already registered "
-                    f"(as {self._lookup[key]!r}); names must be unique."
+                    f"{self._kind} {candidate!r} is duplicated within the same registration."
                 )
-        self._entries[name] = Entry(name=name, value=value, aliases=aliases, info=info)
-        for candidate in (name, *aliases):
-            self._lookup[self._key(candidate)] = name
+            seen_keys.add(key)
 
-    def entry(self, name: str) -> Entry[T]:
-        """The full :class:`Entry`, for a caller that needs ``info`` too."""
+        if discover is True or (discover is None and replace):
+            self._ensure_discovered()
+
+        with self._lock:
+            replaced_canonical = self._lookup.get(self._key(name)) if replace else None
+
+            for candidate in (name, *alias_tuple):
+                key = self._key(candidate)
+                existing = self._lookup.get(key)
+                if existing is not None and existing != replaced_canonical:
+                    raise ConfigurationError(
+                        f"{self._kind} {candidate!r} is already registered "
+                        f"(as {existing!r}); names must be unique."
+                    )
+
+            if replaced_canonical is not None:
+                self._remove_canonical_unlocked(replaced_canonical)
+
+            self._entries[name] = Entry(name=name, value=value, meta=meta, aliases=alias_tuple)
+            for candidate in (name, *alias_tuple):
+                self._lookup[self._key(candidate)] = name
+
+    def unregister(self, name: str) -> bool:
+        """Remove the entry registered under ``name`` (or alias) and all of its aliases."""
         key = self._key(name)
-        if key not in self._lookup:
-            raise ConfigurationError(
-                f"Unknown {self._kind} {name!r}. Available: "
-                + ", ".join(repr(n) for n in self.available())
-                + "."
-            )
-        return self._entries[self._lookup[key]]
+        self._ensure_discovered()
+        with self._lock:
+            canonical = self._lookup.get(key)
+            if canonical is None:
+                return False
+            self._remove_canonical_unlocked(canonical)
+            return True
+
+    def entry(self, name: str) -> Entry[T, M]:
+        """Return the :class:`Entry` for ``name`` or raise :class:`ConfigurationError`."""
+        key = self._key(name)
+        self._ensure_discovered()
+        with self._lock:
+            if key not in self._lookup:
+                available = ", ".join(repr(n) for n in sorted(self._entries))
+                raise ConfigurationError(f"Unknown {self._kind} {name!r}. Available: {available}.")
+            return self._entries[self._lookup[key]]
 
     def resolve(self, name: str) -> T:
-        """The registered value, or a ``ConfigurationError`` naming the alternatives."""
+        """Return the registered value for ``name``."""
         return self.entry(name).value
 
-    def available(self) -> list[str]:
-        """Registered names, canonical spelling only, in registration order."""
-        return list(self._entries)
+    def entries(self) -> tuple[Entry[T, M], ...]:
+        """Return all registered canonical entries sorted by name."""
+        self._ensure_discovered()
+        with self._lock:
+            return tuple(self._entries[name] for name in sorted(self._entries))
 
-    def __contains__(self, name: str) -> bool:
-        return self._key(name) in self._lookup
+    def names(self) -> list[str]:
+        """Return canonical registered names sorted alphabetically."""
+        self._ensure_discovered()
+        with self._lock:
+            return sorted(self._entries)
+
+    def __contains__(self, name: object) -> bool:
+        if not isinstance(name, str):
+            return False
+        self._ensure_discovered()
+        with self._lock:
+            return self._key(name) in self._lookup
 
     def __len__(self) -> int:
-        return len(self._entries)
+        self._ensure_discovered()
+        with self._lock:
+            return len(self._entries)
