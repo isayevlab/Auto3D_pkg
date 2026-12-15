@@ -128,6 +128,7 @@ class TestOfflineCacheAndChecksumDiagnostics:
     def test_offline_true_raises_immediate_potential_load_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("aimnet")
         empty_cache = tmp_path / "empty_cache"
         empty_cache.mkdir()
         monkeypatch.setenv("AIMNET_CACHE_DIR", str(empty_cache))
@@ -147,6 +148,13 @@ class TestOfflineCacheAndChecksumDiagnostics:
     def test_warm_cache_sha256_passes_offline_and_cache_status(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Bundled ani2xt weights report cached=True even when aimnet is not installed.
+        ani2xt_status = potential_cache_status("ani2xt")
+        assert ani2xt_status.cached is True
+        assert ani2xt_status.path is not None and ani2xt_status.path.is_file()
+
+        pytest.importorskip("aimnet")
+
         payload = b"verified-model-bytes"
         digest = hashlib.sha256(payload).hexdigest()
         cache_dir = tmp_path / "cache"
@@ -175,11 +183,6 @@ class TestOfflineCacheAndChecksumDiagnostics:
         assert status_bad.cached is False
         assert "SHA-256" in status_bad.detail
 
-        # Bundled ani2xt weights report cached=True.
-        ani2xt_status = potential_cache_status("ani2xt")
-        assert ani2xt_status.cached is True
-        assert ani2xt_status.path is not None and ani2xt_status.path.is_file()
-
     def test_supports_fp64_preload_configuration_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -204,7 +207,7 @@ class TestOfflineCacheAndChecksumDiagnostics:
     def test_remote_url_vs_local_cache_checksum_diagnostics(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import aimnet.calculators.model_registry as aimnet_reg
+        aimnet_reg = pytest.importorskip("aimnet.calculators.model_registry")
 
         cache_dir = tmp_path / "cache"
         cache_dir.mkdir()

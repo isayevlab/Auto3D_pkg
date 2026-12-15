@@ -121,13 +121,13 @@ def capture_logs_for_dashboard(
     root = logging.getLogger(LOGGER_ROOT)
     removed: list[logging.Handler] = []
     for handler in list(root.handlers):
-        if (
-            isinstance(handler, logging.StreamHandler)
-            and not isinstance(handler, logging.FileHandler)
-            and getattr(handler, "stream", None) is sys.stderr
+        if isinstance(handler, logging.StreamHandler) and not isinstance(
+            handler, logging.FileHandler
         ):
-            root.removeHandler(handler)
-            removed.append(handler)
+            stream = getattr(handler, "stream", None)
+            if stream is sys.stderr or getattr(stream, "closed", False):
+                root.removeHandler(handler)
+                removed.append(handler)
 
     dashboard_handler = DashboardLogHandler(on_advisory, verbose=verbose)
     root.addHandler(dashboard_handler)

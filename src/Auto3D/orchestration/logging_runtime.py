@@ -240,13 +240,13 @@ class RunLogger:
             self._previous_level = root.level
             if not self._mirror_stderr:
                 for handler in list(root.handlers):
-                    if (
-                        isinstance(handler, logging.StreamHandler)
-                        and not isinstance(handler, logging.FileHandler)
-                        and getattr(handler, "stream", None) is sys.stderr
+                    if isinstance(handler, logging.StreamHandler) and not isinstance(
+                        handler, logging.FileHandler
                     ):
-                        root.removeHandler(handler)
-                        self._suppressed_stderr_handlers.append(handler)
+                        stream = getattr(handler, "stream", None)
+                        if stream is sys.stderr or getattr(stream, "closed", False):
+                            root.removeHandler(handler)
+                            self._suppressed_stderr_handlers.append(handler)
             self._handler = DropOnFullQueueHandler(self._queue, file_only=True)
             root.addHandler(self._handler)
             if root.level == logging.NOTSET or root.level > self._log_level:

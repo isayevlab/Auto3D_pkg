@@ -54,7 +54,40 @@ def _has_json_flag(argv: Sequence[str]) -> bool:
     return False
 
 
-def _infer_click_command(exc: click.ClickException | None) -> str | None:
+def _collect_click_types(attr: str) -> tuple[type[BaseException], ...]:
+    """Return Click exception classes from ``click`` and any Click vendored by Typer."""
+    import importlib
+
+    types: list[type[BaseException]] = []
+    candidate_mods: list[Any] = [click]
+    for base in TyperGroup.__mro__:
+        mod_name = getattr(base, "__module__", "")
+        if not mod_name or mod_name == "builtins":
+            continue
+        pkg_name = mod_name.rsplit(".", 1)[0]
+        for name in (mod_name, pkg_name, f"{pkg_name}.exceptions"):
+            mod = sys.modules.get(name)
+            if mod is not None and mod not in candidate_mods:
+                candidate_mods.append(mod)
+    for mod_name in ("typer._click", "typer._click.exceptions"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if mod not in candidate_mods:
+            candidate_mods.append(mod)
+    for mod in candidate_mods:
+        cls = getattr(mod, attr, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in types:
+            types.append(cls)
+    return tuple(types)
+
+
+_CLICK_EXCEPTION_TYPES: tuple[type[BaseException], ...] = _collect_click_types("ClickException")
+_CLICK_ABORT_TYPES: tuple[type[BaseException], ...] = _collect_click_types("Abort")
+
+
+def _infer_click_command(exc: BaseException | None) -> str | None:
     ctx = getattr(exc, "ctx", None) if exc is not None else None
     if ctx is None:
         return None
@@ -96,25 +129,28 @@ class _Auto3DTyperGroup(TyperGroup):
                 windows_expand_args=windows_expand_args,
                 **extra,
             )
-        except click.ClickException as exc:
+        except _CLICK_EXCEPTION_TYPES as exc:
             cmd_name = _infer_click_command(exc)
             hint = (
                 f"Run 'auto3d {cmd_name} --help' to check valid options."
                 if cmd_name
                 else "Run 'auto3d --help' to check valid options."
             )
+            exit_code = int(getattr(exc, "exit_code", 2))
+            format_message = getattr(exc, "format_message", None)
+            err_msg = str(format_message()) if callable(format_message) else str(exc)
             emit_json(
                 {
                     "command": cmd_name,
                     "success": False,
-                    "exit_code": exc.exit_code,
+                    "exit_code": exit_code,
                     "error_type": type(exc).__name__,
-                    "error": exc.format_message(),
+                    "error": err_msg,
                     "hint": hint,
                 }
             )
-            sys.exit(exc.exit_code)
-        except click.Abort:
+            sys.exit(exit_code)
+        except _CLICK_ABORT_TYPES:
             emit_json(
                 {
                     "command": None,

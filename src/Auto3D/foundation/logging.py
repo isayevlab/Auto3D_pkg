@@ -33,7 +33,17 @@ def configure_logging(verbose: bool = False, quiet: bool = False) -> logging.Log
     root = logging.getLogger(LOGGER_ROOT)
     root.setLevel(level)
 
-    if not root.handlers:
+    has_stream = False
+    for existing in list(root.handlers):
+        if isinstance(existing, logging.StreamHandler) and not isinstance(
+            existing, logging.FileHandler
+        ):
+            has_stream = True
+            stream = getattr(existing, "stream", None)
+            if stream is not sys.stderr or getattr(stream, "closed", False):
+                existing.setStream(sys.stderr)
+
+    if not root.handlers and not has_stream:
         handler = logging.StreamHandler(sys.stderr)
         handler.setLevel(logging.NOTSET)
         handler.setFormatter(logging.Formatter("%(message)s"))
