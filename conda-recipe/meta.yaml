@@ -6,10 +6,10 @@ package:
   version: {{ version }}
 
 source:
-  # Fill sha256 from the PyPI JSON API after publishing Auto3D 4.0.0 to PyPI
-  # (never hash a locally built sdist; conda-forge verifies against PyPI).
+  # PyPI sdist for 4.0.0, published 2026-12-16. Verified against the PyPI JSON
+  # API and a download of this source URL rather than a local build.
   url: https://pypi.org/packages/source/{{ name[0] }}/{{ name }}/auto3d-{{ version }}.tar.gz
-  sha256: REPLACE_WITH_PYPI_4_0_0_SDIST_SHA256
+  sha256: 1db7aedfecaba47ec85a5948d8707967f6e34e716cd29ec336353736a923ce2a
 
 build:
   # Auto3D is pure Python (py3-none-any), so this is noarch even though
