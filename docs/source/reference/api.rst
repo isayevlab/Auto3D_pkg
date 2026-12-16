@@ -17,6 +17,8 @@ Python API divided into four surfaces:
 Top-Level End-User API (``Auto3D``)
 -----------------------------------
 
+.. py:module:: Auto3D
+
 Workflows
 ~~~~~~~~~
 
@@ -123,6 +125,8 @@ Exceptions
 
 Plugin & Extensibility SDK (``Auto3D.plugins``)
 -----------------------------------------------
+
+.. py:module:: Auto3D.plugins
 
 All protocols, descriptors, built-in engine implementations, and registrars for
 extending Auto3D live in :mod:`Auto3D.plugins` (pure stdlib at import time).
@@ -265,6 +269,8 @@ Registrars & Discovery
 Optional ASE Interoperability (``Auto3D.ase``)
 ----------------------------------------------
 
+.. py:module:: Auto3D.ase
+
 Requires ``pip install "Auto3D[ase]>=4.0"``. Native thermochemistry in Auto3D
 does not depend on ASE.
 
@@ -280,6 +286,8 @@ does not depend on ASE.
 
 Conformer & Boltzmann Analysis (``Auto3D.domain.analysis``)
 -----------------------------------------------------------
+
+.. py:module:: Auto3D.domain.analysis
 
 Pure-RDKit analysis utilities backing ``auto3d inspect`` and programmatic
 Boltzmann ensemble filtering/export (zero PyTorch).

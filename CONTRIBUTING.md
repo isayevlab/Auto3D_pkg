@@ -96,7 +96,7 @@ Every pull request must pass all blocking CI checks:
 ```bash
 # 1. Lint and format check (ruff is pinned at 0.15.9 across pyproject.toml, pre-commit, and CI)
 ruff check src/Auto3D/ tests/
-ruff format --check src/Auto3D/ tests/
+ruff format --check src/ tests/
 
 # 2. Strict static type checking (blocking with 0 errors across src/Auto3D/)
 mypy --no-incremental src/Auto3D/
@@ -133,6 +133,12 @@ The required checks on `main` are:
   `.github/scripts/assert_slow_shards_partition.py`, and executes
   `example/single_point_energy.ipynb` with `nbmake`.
 
+Additionally, `.github/workflows/docs.yml` runs **`Build Documentation`** with
+warnings treated as errors on documentation/source PRs, and `tests.yml` runs
+`uv pin change detection` / `uv pin resolution` whenever `UV_VERSION` changes
+(keep `UV_VERSION` synchronized between `.github/workflows/tests.yml` and
+`.github/workflows/docs.yml`).
+
 ### Running Targeted Tests
 
 ```bash
@@ -140,7 +146,7 @@ The required checks on `main` are:
 pytest tests/test_foundation_io.py
 
 # Run one test function or class
-pytest tests/test_foundation_io.py::TestConfig::test_selection_config
+pytest tests/test_foundation_io.py::TestAuto3DConfig::test_selection_exclusivity_presets_and_validated_overrides
 
 # Run a single @pytest.mark.slow test (clear default addopts filter with -m "")
 pytest -m "" tests/test_orchestration_api.py::TestRealNNPEndToEnd
@@ -160,7 +166,7 @@ pytest --cov=Auto3D tests/
   `tests/test_architecture_boundaries.py`.
 - **Always pass `removeHs=False`** to `Chem.SDMolSupplier(path, removeHs=False)`
   when reading 3D conformers.
-- Keep test inputs small under `tests/files/` or construct them via helpers in
+- Construct test inputs programmatically using `tmp_path` and helpers in
   `tests/helpers.py`.
 
 Example:
@@ -200,7 +206,8 @@ L6 cli/ + Auto3D/__main__.py
 Key invariants:
 
 - `L0 foundation/` never imports `rdkit`, `torch`, `numpy`, or `ase`.
-- `L1 io/` and `L2 domain/` never import `torch` or `ase`.
+- `L1 io/` never imports `numpy`, `torch`, `ase`, or `textual`; `L2 domain/` never imports `torch`, `ase`, `rich`, or `textual`.
+- Optional runtime extras stay strictly isolated: `ase` is allowed only in `engines/thermo/ase_bridge.py`, and `textual` is allowed only under `cli/tui/`.
 - `Auto3D`, `Auto3D.plugins`, and `Auto3D.ase` stay pure stdlib at import time
   via PEP 562 lazy `__getattr__`.
 - Core runtime dependencies stay at 8 packages (`numpy`, `rdkit`, `torch`,
@@ -227,7 +234,11 @@ External packages can declare entry points in their own `pyproject.toml`:
 my-nnp = "my_package.auto3d_plugin:SPEC"
 ```
 
-Verify discovery with `auto3d plugins` (zero-torch inspection).
+Verify discovery with `auto3d plugins` (zero-torch inspection). For the other
+four entry-point groups (`optimizers`, `isomers`, `tautomers`, `thermo`), expose
+an `Auto3D.plugins.Entry(...)` or a registrar function — see
+[docs/source/guides/plugins.rst](docs/source/guides/plugins.rst) for complete
+examples.
 
 ## Benchmarking
 
@@ -259,7 +270,7 @@ sphinx-build -b html -W --keep-going docs/source docs/build/html
 - Install `ase` and `ani` alongside `docs` so `autodoc` can import every
   optional module cleanly.
 - Use Google-style docstrings for public functions and classes.
-- Every `Chem.SDMolSupplier(...)` example in `docs/` must pass `removeHs=False`.
+- Every `Chem.SDMolSupplier(...)` example in docs, `README.md`, and `example/` must pass `removeHs=False`.
 
 ## Submitting Changes
 
@@ -278,7 +289,7 @@ sphinx-build -b html -W --keep-going docs/source docs/build/html
 
 ### PR Checklist
 
-- [ ] `ruff check src/Auto3D/ tests/` and `ruff format --check src/Auto3D/ tests/` pass
+- [ ] `ruff check src/Auto3D/ tests/` and `ruff format --check src/ tests/` pass
 - [ ] `mypy --no-incremental src/Auto3D/` passes with 0 errors
 - [ ] `pytest tests/` passes (and `pytest -m slow tests/` when touching NNP/pipeline/thermo paths)
 - [ ] `sphinx-build -b html -W --keep-going docs/source docs/build/html` passes when touching public APIs or docs

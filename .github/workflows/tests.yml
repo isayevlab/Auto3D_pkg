@@ -128,8 +128,7 @@ jobs:
             -e ".[${{ matrix.extras }}]" \
             --extra-index-url https://download.pytorch.org/whl/cpu
       - name: Verify every test module imports
-        # --continue-on-collection-errors on the fast run hides a module that
-        # fails to import, so assert collection cleanliness separately.
+        # Assert test collection cleanliness explicitly before running the suite.
         run: pytest tests/ --collect-only -q
       - name: Run fast unit and contract suite
         # Runs every non-slow test in tests/ (default pyproject.toml addopts
@@ -256,14 +255,14 @@ jobs:
       - name: Cache downloaded model weights
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          # AIMNet2 weights download to ~/.cache/aimnet; torchani/torch.hub
-          # weights (ANI2x) land in ~/.cache/torch. Cache both so the slow
-          # suite does not re-download on every run. Every shard restores the
-          # same 31 MB entry, which is a cache hit and no network.
+          # AIMNet2 weights download to ~/.cache/aimnet; TorchANI 2.8+ state
+          # dicts (ANI2x) land in ~/.local/share/Torchani. Cache both so the
+          # slow suite does not re-download on every run. Every shard restores
+          # the same entry (cache hit, zero network).
           path: |
             ~/.cache/aimnet
-            ~/.cache/torch
-          key: nnp-model-cache-v1
+            ~/.local/share/Torchani
+          key: nnp-model-cache-v2
       - name: Install
         # One project install for every extra at once, with PyTorch's CPU wheel
         # index as an extra index so the resolved torch arrives as its `+cpu`
@@ -390,8 +389,7 @@ jobs:
       # `ruff format --check` is a gate: ruff promotes formatting-style changes
       # into its stable style across minor releases, with settings unchanged.
       # An unpinned install turns any such release into a red build on whichever
-      # unrelated pull request happens to be open that day -- the same
-      # fails-on-luck failure mode the slow job's timeout comment describes.
+      # unrelated pull request happens to be open that day.
       #
       # Bumping it is a deliberate act: raise all three pins together --
       # `pyproject.toml`'s dev extra, this job, and `rev` in

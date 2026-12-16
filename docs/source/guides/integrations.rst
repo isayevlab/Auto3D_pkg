@@ -28,7 +28,9 @@ AutoDock Vina
        pdb = f"{name}_{idx}.pdb"
        pdbqt = f"{name}_{idx}.pdbqt"
        Chem.MolToPDBFile(mol, pdb)
-       subprocess.run(["obabel", pdb, "-O", pdbqt, "-p", "7.4"], check=True)
+       # Omit `-p 7.4` so OpenBabel preserves Auto3D's optimized explicit-H coordinates;
+       # assign desired protonation states before conformer generation.
+       subprocess.run(["obabel", pdb, "-O", pdbqt], check=True)
 
 Schrödinger Glide and CCDC GOLD
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -60,6 +62,7 @@ GROMACS (via ACPYPE)
 
 .. code-block:: console
 
+   # `-n 0` assumes a neutral ligand; pass `-n <formal_charge>` for ions
    acpype -i ligand.mol -c bcc -n 0
 
 OpenMM (via OpenFF)
@@ -110,7 +113,11 @@ ORCA
    mol = next(Chem.SDMolSupplier("conformers.sdf", removeHs=False))
    conf = mol.GetConformer()
    charge = Chem.GetFormalCharge(mol)
-   mult = int(mol.GetProp(PropertyKey.MULTIPLICITY)) if mol.HasProp(PropertyKey.MULTIPLICITY) else 1
+   mult = (
+       int(mol.GetProp(PropertyKey.MULTIPLICITY))
+       if mol.HasProp(PropertyKey.MULTIPLICITY)
+       else sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()) + 1
+   )
 
    with open("molecule.inp", "w", encoding="utf-8") as fh:
        fh.write("! wB97X-D3 def2-TZVP Opt Freq\n\n")
@@ -126,15 +133,21 @@ Gaussian
 .. code-block:: python
 
    from rdkit import Chem
+   from Auto3D import PropertyKey
 
    mol = next(Chem.SDMolSupplier("conformers.sdf", removeHs=False))
    conf = mol.GetConformer()
    charge = Chem.GetFormalCharge(mol)
+   mult = (
+       int(mol.GetProp(PropertyKey.MULTIPLICITY))
+       if mol.HasProp(PropertyKey.MULTIPLICITY)
+       else sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()) + 1
+   )
 
    with open("molecule.gjf", "w", encoding="utf-8") as fh:
        fh.write("%nprocshared=8\n%mem=16GB\n")
        fh.write("#p wB97XD/def2TZVP Opt Freq\n\n")
-       fh.write(f"{mol.GetProp('_Name')}\n\n{charge} 1\n")
+       fh.write(f"{mol.GetProp('_Name')}\n\n{charge} {mult}\n")
        for atom in mol.GetAtoms():
            pos = conf.GetAtomPosition(atom.GetIdx())
            fh.write(f"{atom.GetSymbol():2s} {pos.x:12.6f} {pos.y:12.6f} {pos.z:12.6f}\n")
@@ -147,12 +160,18 @@ Psi4
 
    import psi4
    from rdkit import Chem
+   from Auto3D import PropertyKey
 
    mol = next(Chem.SDMolSupplier("conformers.sdf", removeHs=False))
    conf = mol.GetConformer()
    charge = Chem.GetFormalCharge(mol)
+   mult = (
+       int(mol.GetProp(PropertyKey.MULTIPLICITY))
+       if mol.HasProp(PropertyKey.MULTIPLICITY)
+       else sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()) + 1
+   )
 
-   lines = [f"{charge} 1"]
+   lines = [f"{charge} {mult}"]
    for atom in mol.GetAtoms():
        pos = conf.GetAtomPosition(atom.GetIdx())
        lines.append(f"{atom.GetSymbol():2s} {pos.x:12.6f} {pos.y:12.6f} {pos.z:12.6f}")
@@ -164,12 +183,15 @@ Optional ASE Interoperability (``Auto3D[ase]``)
 
 Install ``pip install "Auto3D[ase]>=4.0"`` to wrap any Auto3D
 :class:`~Auto3D.plugins.Potential` as an ASE ``Calculator`` for ASE molecular
-dynamics, NEB, or custom workflows:
+dynamics, NEB, or custom workflows (or use :class:`~Auto3D.ase.ASEBFGSRelaxer`
+from :mod:`Auto3D.ase` for ASE-backed BFGS stationary-point relaxation in
+:func:`~Auto3D.compute_thermo`):
 
 .. code-block:: python
 
+   import numpy as np
    from Auto3D import generate_conformers, load_potential
-   from Auto3D.ase import Auto3DCalculator, mol_to_atoms
+   from Auto3D.ase import ASEBFGSRelaxer, Auto3DCalculator, mol_to_atoms
 
    mol = generate_conformers("CCO", top_k=1, device="cpu").lowest_energy()
    atoms = mol_to_atoms(mol)
@@ -177,7 +199,7 @@ dynamics, NEB, or custom workflows:
    atoms.calc = Auto3DCalculator(potential, charge=0, multiplicity=1)
 
    print("Energy (eV):", atoms.get_potential_energy())
-   print("Max force (eV/A):", abs(atoms.get_forces()).max())
+   print("Max force (eV/A):", np.linalg.norm(atoms.get_forces(), axis=1).max())
 
 Machine Learning Datasets and 3D Descriptors
 --------------------------------------------
@@ -213,12 +235,32 @@ or SDF files:
    with open("conformer_dataset.json", "w", encoding="utf-8") as fh:
        json.dump(dataset, fh, indent=2)
 
+Zero-Boilerplate Exports, Notebooks, and Rich Rendering
+-------------------------------------------------------
+
+For tabular ML/BI pipelines and interactive exploration, Auto3D provides
+built-in exports and display hooks without custom SDF parsing:
+
+- **CLI export**: ``auto3d inspect out.sdf --export data.csv`` (also supports
+  ``.tsv``, ``.sdf``, and ``.json``) writes canonical :class:`~Auto3D.PropertyKey`
+  columns directly from any Auto3D SDF.
+- **Python result exports**: every workflow result exposes
+  ``result.to_records()`` (flat JSON-safe dicts ready for ``pandas.DataFrame``),
+  ``result.to_json()`` (structured metadata JSON), and ``result.to_sdf(...)``
+  (atomic SDF writer).
+- **Jupyter and Rich terminals**: result objects implement ``_repr_html_()``
+  for rich HTML summary tables in Jupyter notebooks and ``__rich__()`` for
+  formatted console tables with ``rich.print(result)``.
+
 Unix Pipelines, Snakemake, and Nextflow
 ---------------------------------------
 
-Every core Auto3D CLI command supports standard-stream piping (``-`` for stdin
-and ``-o -`` for stdout SDF) as well as strict RFC-8259 ``--json`` envelopes
-(with third-party stdout chatter quarantined to stderr):
+Core structure-producing Auto3D CLI commands support standard-stream piping
+(``-`` for stdin and ``-o -`` for stdout SDF, while
+``auto3d tautomers enumerate -o -`` streams SMILES rather than SDF; read-only
+commands ``auto3d inspect`` and ``auto3d validate`` accept ``-`` on stdin
+without ``-o -``), as well as strict RFC-8259 ``--json`` envelopes (with
+third-party stdout chatter quarantined to stderr):
 
 **Unix pipes**
 

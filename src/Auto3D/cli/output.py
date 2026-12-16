@@ -6,7 +6,6 @@ import contextlib
 import io
 import json
 import math
-import os
 import sys
 from collections.abc import Iterator
 from typing import IO, Any, Final, TextIO
@@ -55,20 +54,18 @@ def restore_stdout() -> Iterator[None]:
 
 @contextlib.contextmanager
 def suppress_foreign_stdout(
-    enabled: bool | None = None,
     *,
     quiet: bool = False,
     json_output: bool = False,
 ) -> Iterator[None]:
     """Contain third-party ``sys.stdout`` writes cleanly across quiet and JSON runs.
 
-    - Under ``quiet`` (or legacy ``enabled=True``): buffer foreign stdout and flush to
-      stderr only if an exception escapes.
+    - Under ``quiet``: buffer foreign stdout and flush to stderr only if an
+      exception escapes.
     - Under ``json_output`` without ``quiet``: ensure ``reserve_stdout()`` is active so
       foreign prints go to stderr rather than corrupting stdout JSON.
     """
-    should_suppress = enabled if enabled is not None else quiet
-    if should_suppress:
+    if quiet:
         captured = io.StringIO()
         try:
             with contextlib.redirect_stdout(captured):
@@ -205,11 +202,6 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
-def is_color_disabled() -> bool:
-    """Return True when ``NO_COLOR`` is set in the process environment."""
-    return os.environ.get("NO_COLOR", "") != ""
-
-
 def print_success(message: str | Text) -> None:
     """Print a success line to stdout (document stream) with dynamic text escaped."""
     if isinstance(message, Text):
@@ -218,28 +210,12 @@ def print_success(message: str | Text) -> None:
         console.print(f"[green]✓[/green] {escape_markup(message)}")
 
 
-def print_info(message: str | Text) -> None:
-    """Print an informational diagnostic line to stderr with dynamic text escaped."""
-    if isinstance(message, Text):
-        error_console.print(Text.assemble(("ℹ ", "cyan"), message))
-    else:
-        error_console.print(f"[cyan]ℹ[/cyan] {escape_markup(message)}")
-
-
 def print_warning(message: str | Text) -> None:
     """Print a warning diagnostic line to stderr with dynamic text escaped."""
     if isinstance(message, Text):
         error_console.print(Text.assemble(("⚠ ", "yellow"), message))
     else:
         error_console.print(f"[yellow]⚠[/yellow] {escape_markup(message)}")
-
-
-def print_error(message: str | Text) -> None:
-    """Print an error diagnostic line to stderr with dynamic text escaped."""
-    if isinstance(message, Text):
-        error_console.print(Text.assemble(("✗ ", "red"), message))
-    else:
-        error_console.print(f"[red]✗[/red] {escape_markup(message)}")
 
 
 __all__ = [
@@ -253,9 +229,6 @@ __all__ = [
     "error_console",
     "escape_markup",
     "format_duration",
-    "is_color_disabled",
-    "print_error",
-    "print_info",
     "print_success",
     "print_warning",
     "reserve_stdout",

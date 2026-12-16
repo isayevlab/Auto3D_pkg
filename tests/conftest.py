@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import multiprocessing as mp
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 from helpers import make_3d_mol
@@ -32,22 +31,10 @@ def _reset_process_state() -> Iterator[None]:
             )
 
 
-@pytest.fixture(scope="session")
-def files_dir() -> Path:
-    """Return the path to the static ``tests/files/`` data directory."""
-    return Path(__file__).resolve().parent / "files"
-
-
 @pytest.fixture()
 def water_mol() -> Chem.Mol:
     """Fresh 3D water molecule with explicit hydrogens."""
     return make_3d_mol("O", name="water", seed=42)
-
-
-@pytest.fixture()
-def methane_mol() -> Chem.Mol:
-    """Fresh 3D methane molecule with explicit hydrogens."""
-    return make_3d_mol("C", name="methane", seed=42)
 
 
 @pytest.fixture()

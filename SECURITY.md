@@ -46,7 +46,7 @@ When using Auto3D:
 2. **Validate untrusted inputs**: Run `auto3d validate` / `validate_input` before processing untrusted SMILES/SDF files.
 3. **Only load trusted custom potentials**: Export custom models as TorchScript archives (required by default); never enable `allow_unsafe_pickle=True` on untrusted `.pt` files.
 4. **Isolate untrusted workloads**: Run in sandboxed or containerized environments with least-privilege filesystem permissions.
-5. **Use offline mode on air-gapped hosts**: Pre-populate `~/.cache/aimnet` (or `AIMNET_CACHE_DIR`) via `auto3d potentials fetch` and run with `--offline` / `AUTO3D_OFFLINE=1`.
+5. **Use offline mode on air-gapped hosts**: Pre-populate `~/.cache/aimnet` (or `AIMNET_CACHE_DIR`) via `auto3d potentials fetch aimnet2` (or `auto3d potentials fetch --all-featured`) and run with `--offline` / `AUTO3D_OFFLINE=1`.
 
 ## Security Model & Known Considerations
 
@@ -66,9 +66,11 @@ TorchScript-by-default loading policy:
    than invoking Python `pickle` deserialization.
 3. **Explicit opt-in for trusted eager checkpoints**: Callers who need to load
    a trusted eager `nn.Module` checkpoint saved with `torch.save` must
-   explicitly pass `allow_unsafe_pickle=True` to `load_custom_module` /
-   `load_potential`. When opted in, Auto3D emits a `UserWarning` explicitly
-   noting that pickle deserialization can execute arbitrary code, loads via
+   explicitly pass `allow_unsafe_pickle=True` to `load_potential`,
+   `test_potential`, `generate_conformers`, or `load_custom_module` (the CLI
+   intentionally does not expose an unsafe-pickle flag). When opted in, Auto3D
+   emits a `UserWarning` explicitly noting that pickle deserialization can
+   execute arbitrary code, loads via
    `torch.load(path, map_location=device, weights_only=False)`, and verifies
    that the result is an `nn.Module` satisfying the `CustomModule` contract.
 
@@ -99,8 +101,10 @@ prevent current-working-directory hijacking:
   using stdlib `hashlib` before loading.
 - **Atomic writes & path guards**: Output files are written atomically via
   temporary siblings, existing targets are refused unless `overwrite=True` /
-  `--force`, and `job_name` rejects path separators, control characters, and
-  `..` traversal components.
+  `--force`, overwriting the active input file is always refused even with
+  `overwrite=True`, YAML configs are parsed strictly via `yaml.safe_load`, and
+  `job_name` rejects path separators, control characters, bare `.`, and `..`
+  traversal components.
 
 ## Acknowledgments
 

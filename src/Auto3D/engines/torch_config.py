@@ -20,7 +20,6 @@ _CUDA_INDEX_RE = re.compile(r"^cuda:(\d+)$")
 __all__ = [
     "TorchConfig",
     "apply_torch_config",
-    "configure_torch",
     "resolve_devices",
     "resolve_single_device",
 ]
@@ -97,9 +96,6 @@ def apply_torch_config(config: TorchConfig | None = None, *, allow_tf32: bool = 
     if cfg.deterministic is not None:
         torch.use_deterministic_algorithms(cfg.deterministic, warn_only=cfg.deterministic_warn_only)
         torch.backends.cudnn.deterministic = cfg.deterministic
-
-
-configure_torch = apply_torch_config
 
 
 def _validate_cuda_index(index: int) -> torch.device:

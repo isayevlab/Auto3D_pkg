@@ -40,10 +40,34 @@ every common molecular input type with unambiguous dispatch:
      - In-memory (zero disk)
      - Named SMILES mapping preserving custom molecule IDs.
 
+.. note::
+
+   File-based tautomer generation (``generate_tautomers(Path(...))`` or
+   ``generate_conformers(Path(...), config=Auto3DConfig(tautomers=TautomerConfig(enabled=True)))``)
+   requires a ``.smi`` file; passing an ``.sdf`` path raises
+   :class:`~Auto3D.ConfigurationError` (in-memory ``Chem.Mol`` inputs work
+   regardless).
+
 3D structure workflows (:func:`~Auto3D.compute_energy`,
 :func:`~Auto3D.optimize_geometry`, :func:`~Auto3D.compute_thermo`) accept
 ``Path`` (``.sdf``), a single 3D ``Chem.Mol``, or ``Sequence[Chem.Mol]`` with
-explicit hydrogens.
+explicit hydrogens. Post-hoc selection workflows also accept workflow result
+objects directly: :func:`~Auto3D.select_tautomers` accepts
+:class:`~Auto3D.ConformerResult` or :class:`~Auto3D.ThermoResult`, and
+:func:`~Auto3D.rank_conformers` accepts :class:`~Auto3D.ConformerResult`,
+:class:`~Auto3D.OptimizeResult`, or :class:`~Auto3D.ThermoResult`.
+
+.. code-block:: python
+
+   from pathlib import Path
+   from Auto3D import compute_energy, optimize_geometry
+
+   # Single-point re-scoring (no forces/backward pass) and batched 3D optimization
+   energies = compute_energy(Path("conformers.sdf"), potential="aimnet2-2025")
+   optimized = optimize_geometry(Path("initial_3d.sdf"), potential="aimnet2", force_tol=0.005)
+
+Every workflow reads and writes canonical :class:`~Auto3D.PropertyKey` SDF tags;
+see :doc:`../reference/configuration` for the full SDF property schema.
 
 In-Memory vs. File Execution
 ----------------------------
@@ -162,7 +186,8 @@ mutually exclusive:
 Load configurations from ``.yaml``, ``.yml``, ``.json``, or ``.toml`` via
 :meth:`~Auto3D.Auto3DConfig.from_file` (or format-specific ``from_yaml``,
 ``from_json``, ``from_toml``) and export via ``to_file`` / ``to_yaml`` /
-``to_json``:
+``to_json`` (``to_file`` writes ``.yaml``, ``.yml``, or ``.json`` only; TOML
+is read-only):
 
 .. tab-set::
 
@@ -196,13 +221,14 @@ File runs support three execution modes via ``ComputeConfig(execution=...)``,
   file runs (enabling multi-GPU parallelism and process isolation), and
   automatically switches to ``"inprocess"`` when a non-picklable Python object
   is injected (such as a live ``Potential`` instance, custom
-  ``conformer_filter``, or closure ``stepper_factory``).
+  ``conformer_filter``, or closure ``stepper_factory``) or when called inside a
+  daemonic process.
 - ``"inprocess"``: executes all chunks sequentially inside the current process
   on the first resolved device. Useful for interactive debugging, notebooks,
   small batches, or injected Python objects.
 - ``"multiprocess"``: forces spawned producer/consumer workers across chunks
   and GPUs. Raises :class:`~Auto3D.ConfigurationError` if a non-picklable
-  object is injected.
+  object is injected or if invoked inside a daemonic process.
 
 .. note::
 
@@ -244,10 +270,10 @@ Structured Telemetry: ``EventBus`` and Callbacks
 
 Workflows emit typed, pickle-safe events (:class:`~Auto3D.RunStartedEvent`,
 :class:`~Auto3D.StageEvent`, :class:`~Auto3D.ProgressEvent`,
-:class:`~Auto3D.ItemProgressEvent`, :class:`~Auto3D.AdvisoryEvent`). You can
-pass either a simple ``progress=`` callback for optimizer steps or an
-``on_event=`` sink (including :meth:`~Auto3D.EventBus.emit`) for full pipeline
-observability:
+:class:`~Auto3D.ItemProgressEvent`, :class:`~Auto3D.WorkerStatusEvent`,
+:class:`~Auto3D.AdvisoryEvent`). You can pass either a simple ``progress=``
+callback for optimizer steps or an ``on_event=`` sink (including
+:meth:`~Auto3D.EventBus.emit`) for full pipeline observability:
 
 .. code-block:: python
 
@@ -315,6 +341,7 @@ energy-partitioned heavy-atom RMSD deduplication, and ``top_k`` or
    confs = generate_conformers(Path("ligands.smi"), window_kcal_mol=6.0)
 
    # 2. Compute Gibbs free energies at 298.15 K
+   assert confs.output_path is not None
    thermo = compute_thermo(confs.output_path, model="truhlar", relative_gibbs=True)
 
    # 3. Re-rank and deduplicate strictly on Gibbs free energy (g_hartree)

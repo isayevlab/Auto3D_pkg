@@ -49,16 +49,23 @@ deduplication preserve distinct pyramidal P(III)/As(III) invertomers.
 **Post-optimization chirality and connectivity gating**
 
 After neural-network geometry optimization (and after stationary-point
-relaxation in thermochemistry), Auto3D compares the final 3D stereochemical
-descriptors and bond connectivity against the pre-optimization structure:
+relaxation in thermochemistry), Auto3D runs two independent geometric checks:
+it compares final 3D stereochemical descriptors against the pre-optimization
+geometry, and it validates final 3D interatomic distances against UFF
+covalent-radius bounds for the molecule's bond graph (elements absent from
+``UFF_BOND_RADII``, such as ``Pd``, have their pairs skipped with a warning):
 
 - Conformers whose tetrahedral (including P(III)/As(III)) or double-bond
-  stereochemistry inverted are stamped with ``stereo_changed=true`` and dropped
-  automatically during conformer ranking.
+  stereochemistry inverted are stamped with ``stereo_changed=True`` (parsed
+  case-insensitively on read; serialized as JSON ``true`` in ``--json`` and
+  ``.json`` exports) and dropped automatically during conformer ranking.
 - Conformers with broken or newly formed covalent bonds are likewise excluded
   from ranked ensembles.
-- Inspect flagged structures with ``auto3d inspect output.sdf --failed-only``
-  or filter them out with ``--exclude-stereo-changed``.
+- Because ``auto3d run`` already drops flagged structures from its ranked
+  output SDF, ``auto3d inspect <file.sdf> --failed-only`` and
+  ``--exclude-stereo-changed`` apply to unranked outputs such as
+  ``auto3d optimize``, ``auto3d thermo``, or ``optimized.sdf`` archived inside
+  ``intermediates.tar.gz`` when running with ``--keep-intermediates``.
 
 Tautomer Workflows
 ------------------
@@ -89,13 +96,15 @@ CLI:
       .. code-block:: python
 
          from Auto3D import (
+             Auto3DConfig,
              EnergyBasis,
+             SelectionConfig,
+             TautomerConfig,
              compute_thermo,
              enumerate_tautomers,
              generate_conformers,
              generate_tautomers,
              select_tautomers,
-             Auto3DConfig,
          )
 
          # 1. Fast 2D tautomer enumeration (no PyTorch)
@@ -112,7 +121,10 @@ CLI:
              print(mol.GetProp("id"), mol.GetProp("tautomer_rel_kcal_mol"), "kcal/mol")
 
          # 3. Gibbs free-energy tautomer ranking
-         cfg = Auto3DConfig(tautomers={"enabled": True}, selection={"top_k": 3})
+         cfg = Auto3DConfig(
+             tautomers=TautomerConfig(enabled=True),
+             selection=SelectionConfig(top_k=3),
+         )
          confs = generate_conformers({"pyridone": "Oc1ccccn1"}, config=cfg)
          thermo = compute_thermo(confs.to_mols(), potential="aimnet2")
          gibbs_tauts = select_tautomers(
@@ -139,9 +151,11 @@ CLI:
 The default ``rdkit`` tautomer backend applies Auto3D's transition-graph
 stereochemistry policy, retaining stereocenters not touched by proton transfer
 while properly handling centers whose hybridization changes during
-tautomerization. If commercial OpenEye Toolkits are installed, select
-``backend="oechem"`` (optionally setting ``TautomerConfig(backend="oechem",
-options={"pka_norm": True})`` for pH ~7.4 pKa normalization).
+tautomerization. If commercial OpenEye Toolkits (and a valid ``OE_LICENSE``)
+are available, you can select ``backend="oechem"``. By default, ``oechem``
+enables pH ~7.4 pKa normalization (pass ``TautomerConfig(backend="oechem",
+options={"pka_norm": False})`` to disable it) and does not apply Auto3D's
+transition-graph stereochemistry preservation policy.
 
 Open-Shell Radicals, Diradicals, and Triplets
 ---------------------------------------------
@@ -167,8 +181,11 @@ Auto3D resolves spin multiplicity (:math:`2S + 1`) per molecule in two ways:
    closed-shell valence form (such as triplet dioxygen ``O=O`` or triplet
    carbenes) and for open-shell singlet diradicals. Auto3D logs an advisory when
    it encounters closed-shell-drawn triplet diatomics (``O=O``, ``S=S``,
-   ``O=S``) or when a closed-shell potential is asked to evaluate an open-shell
-   molecule.
+   ``O=S``). Open-shell handling on non-spin potentials depends on the backend:
+   ``ani2x`` and ``ani2xt`` reject open-shell molecules with
+   :class:`~Auto3D.ConfigurationError`, whereas single-channel AIMNet2
+   potentials (``aimnet2``, ``aimnet2-2025``, ``aimnet2-pd``) log a warning and
+   evaluate them as closed-shell singlets.
 
 .. tab-set::
 
@@ -223,7 +240,10 @@ analytic Hessians for thermochemistry:
    planar Pd(II)), supply initial 3D coordinates in an ``.sdf`` file with
    explicit hydrogens and optimize directly with :func:`~Auto3D.optimize_geometry`
    / ``auto3d optimize`` or evaluate thermochemistry with
-   :func:`~Auto3D.compute_thermo` / ``auto3d thermo``.
+   :func:`~Auto3D.compute_thermo` / ``auto3d thermo``. Note that post-optimization
+   connectivity validation (``check_connectivity``) skips ``Pd``-containing
+   atom pairs with a warning because ``Pd`` is not tabulated in
+   ``UFF_BOND_RADII``.
 
 Drug Discovery and Virtual Screening Pipelines
 ----------------------------------------------

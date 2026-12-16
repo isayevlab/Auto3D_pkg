@@ -3,23 +3,39 @@
 from __future__ import annotations
 
 import sys
+import tomllib
 from importlib.metadata import version as get_version
 from pathlib import Path
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 # Ensure in-tree package sources are importable for autodoc/autosummary.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 # -- Project information -----------------------------------------------------
 
 project = "Auto3D"
-copyright = "IsayevLab"
+copyright = "2022–2026, IsayevLab"
 author = "Zhen Liu; Tetiana Zubatiuk; Adrian Roitberg; Olexandr Isayev"
 
-try:
-    release = get_version("Auto3D")
-except Exception:
-    release = "4.0.0"
 
+def _resolve_release() -> str:
+    pyproject_path = _REPO_ROOT / "pyproject.toml"
+    try:
+        with pyproject_path.open("rb") as fh:
+            data = tomllib.load(fh)
+        project_version = data.get("project", {}).get("version")
+        if isinstance(project_version, str) and project_version.strip():
+            return project_version.strip()
+    except Exception:
+        pass
+    try:
+        return get_version("Auto3D")
+    except Exception:
+        return "4.0.0"
+
+
+release = _resolve_release()
 version = ".".join(release.split(".")[:2])
 
 # -- General configuration ---------------------------------------------------
@@ -66,6 +82,7 @@ linkcheck_ignore: list[str] = [
     r"https://doi\.org/10\.1021/acs\.jctc\.0c00121",
     r"https://doi\.org/10\.1002/anie\.202516763",
     r"https://doi\.org/10\.1039/D4SC08572H",
+    r"https://doi\.org/10\.26434/chemrxiv-2025-n36r6",
 ]
 
 # -- Autodoc & Autosummary ---------------------------------------------------

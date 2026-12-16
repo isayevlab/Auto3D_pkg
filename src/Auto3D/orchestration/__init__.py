@@ -23,7 +23,6 @@ __all__ = [
     "validate_environment",
     "validate_file_for_potential",
     "validate_file_for_spec",
-    "validate_mols_for_potential",
     # Resources
     "ComputeBudget",
     "CpuMemoryProbe",
@@ -84,10 +83,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "validate_file_for_potential",
     ),
     "validate_file_for_spec": ("Auto3D.orchestration.preflight", "validate_file_for_spec"),
-    "validate_mols_for_potential": (
-        "Auto3D.orchestration.preflight",
-        "validate_mols_for_potential",
-    ),
     "ComputeBudget": ("Auto3D.orchestration.resources", "ComputeBudget"),
     "CpuMemoryProbe": ("Auto3D.orchestration.resources", "CpuMemoryProbe"),
     "GpuProbe": ("Auto3D.orchestration.resources", "GpuProbe"),
@@ -144,9 +139,6 @@ if TYPE_CHECKING:
         validate_file_for_potential as validate_file_for_potential,
     )
     from Auto3D.orchestration.preflight import validate_file_for_spec as validate_file_for_spec
-    from Auto3D.orchestration.preflight import (
-        validate_mols_for_potential as validate_mols_for_potential,
-    )
     from Auto3D.orchestration.resources import ComputeBudget as ComputeBudget
     from Auto3D.orchestration.resources import CpuMemoryProbe as CpuMemoryProbe
     from Auto3D.orchestration.resources import GpuProbe as GpuProbe

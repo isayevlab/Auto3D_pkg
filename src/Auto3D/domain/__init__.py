@@ -23,7 +23,6 @@ __all__ = [
     # Embedding
     "CONFORMER_RANDOM_SEED",
     "EMBED_BATCH_SIZE",
-    "EMBED_TIMEOUT_S",
     "MAX_CONFORMERS_CAP",
     "SpeciesSkipped",
     "available_cpu_count",
@@ -186,7 +185,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Embedding
     "CONFORMER_RANDOM_SEED": ("Auto3D.domain.embedding", "CONFORMER_RANDOM_SEED"),
     "EMBED_BATCH_SIZE": ("Auto3D.domain.embedding", "EMBED_BATCH_SIZE"),
-    "EMBED_TIMEOUT_S": ("Auto3D.domain.embedding", "EMBED_TIMEOUT_S"),
     "MAX_CONFORMERS_CAP": ("Auto3D.domain.embedding", "MAX_CONFORMERS_CAP"),
     "SpeciesSkipped": ("Auto3D.domain.embedding", "SpeciesSkipped"),
     "available_cpu_count": ("Auto3D.domain.embedding", "available_cpu_count"),
@@ -382,9 +380,6 @@ if TYPE_CHECKING:
     )
     from Auto3D.domain.embedding import (
         EMBED_BATCH_SIZE as EMBED_BATCH_SIZE,
-    )
-    from Auto3D.domain.embedding import (
-        EMBED_TIMEOUT_S as EMBED_TIMEOUT_S,
     )
     from Auto3D.domain.embedding import (
         MAX_CONFORMERS_CAP as MAX_CONFORMERS_CAP,

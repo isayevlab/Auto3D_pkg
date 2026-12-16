@@ -3,11 +3,13 @@ CLI Reference
 
 Invoke Auto3D from the command line as ``auto3d`` or via Python's module entry
 point ``python -m Auto3D``. Every metadata, configuration, plugin, and
-diagnostic command runs without importing PyTorch or RDKit.
+diagnostic command runs without importing PyTorch or RDKit. For the live Rich
+run dashboard, ``auto3d inspect`` walkthrough, and the optional 4-tab Textual
+workbench, see :doc:`tui`.
 
 .. code-block:: console
 
-   auto3d --version
+   auto3d --version    # or auto3d -V
    auto3d --help
    python -m Auto3D --help
 
@@ -90,8 +92,11 @@ Standard Streams (``-`` / ``-o -``) and ``--set`` Overrides
 **Dotted configuration overrides (``--set``)**
 
 On ``auto3d run`` and ``auto3d tautomers generate``, pass repeatable
-``--set section.key=value`` options (parsed with ``yaml.safe_load``) to
-override any field in :class:`~Auto3D.Auto3DConfig`:
+``--set section.key=value`` options to override any field in
+:class:`~Auto3D.Auto3DConfig`. Values are parsed with a strict YAML loader that
+keeps ``on``/``off``/``yes``/``no`` and date-like strings as strings (only
+``true``/``false`` parse as booleans). Precedence is
+``defaults / --preset / --config < --set (in order) < explicit CLI flags``:
 
 .. code-block:: console
 
@@ -351,7 +356,7 @@ structures (default output ``<stem>_<pot>_G.sdf``).
    * - ``--relative-gibbs / --no-relative-gibbs``
      - ``False``
      - Stamp ``g_rel_kcal_mol`` per molecule group.
-   * - ``--multiplicity`` / ``--allow-tf32`` / ``--offline``
+   * - ``--multiplicity`` / ``--allow-tf32 / --no-allow-tf32`` / ``--offline``
      - *auto* / ``False``
      - Spin override, TF32 toggle, and offline mode.
    * - ``--progress`` / ``--json`` / ``-v`` / ``-q``
@@ -362,9 +367,11 @@ structures (default output ``<stem>_<pot>_G.sdf``).
 ~~~~~~~~~~~~~~~~~~~~
 
 - ``auto3d tautomers generate [INPUT_FILE] [-s SMILES]``: enumerates tautomers,
-  generates 3D conformers, and selects the top distinct tautomers (supports all
-  ``run`` options plus ``--conformer-k`` to control conformers retained per
-  tautomer prior to tautomer ranking).
+  generates 3D conformers, and selects the top distinct tautomers. Supports all
+  ``run`` options *except* ``--enumerate-tautomers / --no-enumerate-tautomers``
+  (tautomer enumeration is always enabled), plus ``--conformer-k`` to control
+  conformers retained per tautomer prior to tautomer ranking (where
+  ``-k/--top-k`` and ``-w/--window`` select the final tautomers).
 - ``auto3d tautomers select INPUT_FILE``: selects distinct tautomers from an
   existing 3D SDF (or ``-``) with ``-k/--top-k``, ``-w/--window``,
   ``--basis electronic|gibbs``, ``-o/--output``, ``-f/--force``, ``--json``.
@@ -437,10 +444,11 @@ Exits ``0`` when valid and ``2`` when validation errors are found.
 
 - ``auto3d tui [PATH] [-v]``: launch the optional 4-tab Textual workbench
   (requires ``Auto3D[tui]``). When ``PATH`` is provided, routes ``.sdf`` files
-  to **Inspector**, ``.smi``/``.smiles`` and
+  to **Inspector** (loading the file directly), ``.smi``/``.smiles`` and
   ``.yaml``/``.yml``/``.json``/``.toml`` files to **Run Builder**,
   ``.log``/``.txt`` files to **Logs**, and job directories to **Logs** (when
-  ``Auto3D.log`` is present) or **Inspector**.
+  ``Auto3D.log`` is present) or to **Inspector** ready for a file path when
+  ``Auto3D.log`` is absent.
 - ``auto3d doctor [--json] [-q] [-v]``: zero-torch, zero-RDKit environment,
   GPU, package, weight-cache, plugin, and environment-variable report.
 
@@ -459,7 +467,7 @@ Potentials, Plugins, and Config Commands
   verification run with zero PyTorch/CUDA imports; cold AIMNet2 downloads
   invoke ``aimnet`` (which imports PyTorch) and ``ani2x`` downloads via
   ``torchani``.
-- ``auto3d potentials test NAME [-d DEVICE] [--dtype float32|float64] [--compile] [--offline] [--json]``:
+- ``auto3d potentials test NAME [-d DEVICE] [--dtype float32|float64] [--compile / --no-compile] [--offline] [--json]``:
   run a single-methane energy and force smoke check.
 
 ``auto3d plugins``
@@ -473,17 +481,26 @@ Potentials, Plugins, and Config Commands
 ``auto3d config``
 ~~~~~~~~~~~~~~~~~
 
-- ``auto3d config init [PATH] [-o PATH] [-p quick|balanced|thorough] [--format yaml|json] [-f] [--json]``
+- ``auto3d config init [PATH] [-o PATH] [-p|--preset quick|balanced|thorough] [--format yaml|json] [-f] [--json]``
+  (default preset: ``balanced``)
 - ``auto3d config show [PATH] [--preset quick|balanced|thorough] [--resolved] [--json]``
 - ``auto3d config validate CONFIG_FILE [--partial | --template] [--json]``
-- ``auto3d config schema [-o PATH] [-f]``
+- ``auto3d config schema [-o PATH|-] [-f]`` (writes to ``stdout`` when ``-o``
+  is omitted or ``-o -`` is passed)
+
+.. note::
+
+   All CLI subcommands accept ``-q/--quiet`` and ``-v/--verbose`` diagnostic
+   flags (except ``auto3d tui``, which accepts ``-v/--verbose``).
 
 RFC-8259 ``--json`` Output Envelopes
 ------------------------------------
 
 Every ``--json`` command emits strict RFC-8259 JSON (``allow_nan=False``) to
 ``stdout`` with ``command`` and ``success`` fields, while quarantining foreign
-library stdout prints to ``stderr``:
+library stdout prints to ``stderr``. ``exit_code`` is always included on error
+envelopes as well as workflow, fetch, and validation commands (metadata
+commands omit ``exit_code`` on success):
 
 .. code-block:: json
 
@@ -529,14 +546,15 @@ Environment Variables
    * - ``AIMNET_CACHE_DIR``
      - Overrides the AIMNet2 weight cache directory (default ``~/.cache/aimnet``).
    * - ``TORCHANI_DATA_DIR``
-     - Overrides the TorchANI data/weights directory.
+     - Overrides the TorchANI data/weights directory (default
+       ``~/.local/share/Torchani``).
    * - ``AUTO3D_PROGRESS``
      - Forces progress display ``on|1|true|yes`` or ``off|0|false|no`` when
        ``--progress auto`` is active.
    * - ``AUTO3D_OFFLINE``
-     - When set to ``1`` (or another truthy value), sets CLI ``--offline`` by
-       default across commands (and is exported as ``1`` while ``--offline`` is
-       active).
+     - Read-only toggle: when set to ``1``, ``true``, ``yes``, or ``on``
+       (case-insensitive), enables CLI ``--offline`` by default across
+       commands.
    * - ``OE_LICENSE``
      - Path to OpenEye license file required by ``omega`` and ``oechem`` backends.
    * - ``NO_COLOR`` / ``FORCE_COLOR``
@@ -577,10 +595,14 @@ Exit Codes
      - Potential load/download/checksum failure or non-finite numerical output.
    * - ``6``
      - ``EXIT_PARTIAL``
-     - Partial success: some molecules succeeded and some failed/skipped.
+     - Partial failure across workflow and ``potentials fetch`` commands
+       (some targets succeeded and some failed/skipped), as well as total
+       failure in ``auto3d energy``.
    * - ``7``
      - ``EXIT_OPTIMIZATION``
-     - Total optimization failure (0 molecules converged/succeeded).
+     - ``OptimizationError`` (including CUDA out-of-memory during batch
+       optimization) and total workflow failure (0 molecules succeeded) in
+       ``run``, ``optimize``, ``thermo``, and ``tautomers generate/select``.
    * - ``130``
      - ``EXIT_INTERRUPTED``
      - Interrupted by ``SIGINT`` (Ctrl-C).

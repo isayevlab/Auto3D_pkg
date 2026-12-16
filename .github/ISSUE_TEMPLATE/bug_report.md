@@ -1,33 +1,31 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: Report a bug in Auto3D 4.0
 title: ''
-labels: ''
+labels: bug
 assignees: ''
 
 ---
 
 **Describe the bug**
-A clear and concise description of what the bug is.
+A clear and concise description of what happened and what you expected to happen.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+**Minimal reproduction**
+Provide the exact CLI command or minimal Python snippet (and small SMILES/SDF input if relevant):
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+```bash
+# CLI command or Python snippet
+```
 
+**Error output / traceback**
+Paste the full error message, traceback, or `--json` output here.
 
+**Environment**
+Paste the output of `auto3d doctor` (or `auto3d --version` and your OS/Python/PyTorch/RDKit/AIMNet/TorchANI versions):
 
-**System information:**
- - Operating System:
-- Auto3D version:
-- Python version:
-- RDKit version:
-- PyTorch version:
+```text
+# Output of `auto3d doctor`
+```
 
 **Additional context**
-Add any other context about the problem here.
+Add any other context (e.g., GPU model, SLURM/HPC environment, custom potential, or config file).

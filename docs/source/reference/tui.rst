@@ -12,18 +12,22 @@ Rich Live Run Dashboard
 
 During interactive terminal runs (``auto3d run``, ``auto3d energy``,
 ``auto3d optimize``, ``auto3d thermo``, ``auto3d tautomers generate``),
-``RunDashboard`` consumes typed :data:`~Auto3D.foundation.events.RunEvent`
-telemetry and renders a live Rich layout on ``stderr``:
+``RunDashboard`` consumes typed ``RunEvent`` telemetry and renders a live Rich
+layout on ``stderr``:
 
-- **Run header**: command, input label, active potential, resolved device(s),
-  memory budget/source, molecule/chunk counts, atom batch size, and selection
-  criterion.
+- **Run header**: Auto3D version, command, input label, active potential,
+  resolved device(s) with memory budget (GB), selection criterion,
+  molecule/chunk counts, and elapsed time.
 - **Stage timeline**: live spinner and elapsed timings across ``Preflight``,
   ``Plan``, ``Tautomers``, ``Isomers``, ``Load Potential``, ``Optimize`` /
   ``Energy`` / ``Thermo``, ``Rank & Dedup``, and ``Finalize``.
-- **Per-job optimization progress**: active/converged/dropped conformer counts,
-  step counters, step throughput, median :math:`F_{\max}`, and multi-GPU worker
-  status.
+- **Batch optimization telemetry**: per-device/job bucket progress, step
+  counters, converged/active/dropped/``NaN`` (``non_finite``) conformer counts,
+  median :math:`F_{\max}` (eV/Å), step throughput, active atom batch size
+  (``batch_atoms``), and multi-GPU worker status.
+- **Item telemetry**: per-molecule progress, active item ID, sub-stage detail,
+  ok/fail/TS/skip counters, throughput, and ETA during per-molecule stages
+  (``isomers``, ``energy``, and ``thermo``).
 - **Advisory feed**: captures parent ``Auto3D`` log warnings/errors (and
   ``INFO`` under ``-v``) without tearing Rich ``Live`` frames, displaying the
   most recent advisories cleanly inside the dashboard.
@@ -34,9 +38,9 @@ telemetry and renders a live Rich layout on ``stderr``:
 ``UiMode`` Auto-Degradation
 ---------------------------
 
-Auto3D resolves one of four display modes (:class:`~Auto3D.cli.ui_mode.UiMode`)
-in strict priority order so interactive terminals stay rich while CI logs,
-SLURM batch scripts, and Unix pipelines stay clean and parseable:
+Auto3D resolves one of four display modes (``UiMode``) in strict priority order
+so interactive terminals stay rich while CI logs, SLURM batch scripts, and Unix
+pipelines stay clean and parseable:
 
 .. list-table::
    :header-rows: 1
@@ -105,7 +109,8 @@ When filtered to one molecule (or when the SDF contains one molecule),
 - Ranked conformer table with absolute energy, relative energy (kcal/mol),
   Boltzmann percentage, proportional Unicode population bar, symmetry-aware
   heavy-atom RMSD to the lowest-energy conformer, final :math:`F_{\max}`, and
-  status badges (``✓``, ``TS``, ``stereo``, ``osc``, ``not conv``)
+  status badges (``✓``, ``TS``, ``stereo``, ``osc``, ``not conv``,
+  ``opt:<reason>``, ``thermo:<reason>``)
 - **Thermochemistry breakdown panel** (``E``, ``ZPE``, ``H``, ``S``, ``G``,
   thermo model, imaginary modes) whenever thermochemistry properties are present
 
@@ -158,21 +163,68 @@ full-screen terminal workbench:
    auto3d inspect conformers.sdf -i
 
 When ``PATH`` is provided, ``auto3d tui`` routes ``.sdf`` files to
-**Inspector**, ``.smi``/``.smiles`` and ``.yaml``/``.yml``/``.json``/``.toml``
-files to **Run Builder**, ``.log``/``.txt`` files to **Logs**, and job
-directories to **Logs** (when ``Auto3D.log`` is present) or **Inspector**.
+**Inspector** (loading the file directly), ``.smi``/``.smiles`` and
+``.yaml``/``.yml``/``.json``/``.toml`` files to **Run Builder**,
+``.log``/``.txt`` files to **Logs**, and job directories to **Logs** (when
+``Auto3D.log`` is present) or to **Inspector** ready for a file path when
+``Auto3D.log`` is absent.
 
 The Textual workbench is organized into four tabs:
 
-1. **Inspector**: interactive molecule & conformer browser displaying Boltzmann
-   populations, :math:`N_{\text{eff}}`, thermochemistry properties, filter
-   controls, and a **rotatable 3D Unicode Braille molecular preview** rendered
-   with depth-sorted bonds and CPK atom colors.
-2. **Run Builder**: interactive form for assembling ``Auto3DConfig`` presets,
-   selecting input files, potential, device, and selection criteria, and
-   launching runs with live progress feedback.
-3. **Models & Hardware**: live view of featured and plugin potentials,
-   18-column Periodic Table element coverage, local weight cache readiness,
-   and detected CPU/RAM/GPU resources.
-4. **Logs**: scrollable diagnostic and structured run log stream for active
-   and completed sessions.
+1. **1 Inspector**: interactive molecule and conformer browser with search,
+   basis (``Auto`` / ``E`` / ``G``), sort (``Energy`` / ``Boltzmann`` /
+   ``Fmax`` / ``Index``), temperature, converged-only, and exclude-TS controls;
+   side-by-side **2D and rotatable 3D Unicode Braille molecular previews**
+   (depth-sorted bonds, CPK atom coloring, explicit-H toggle); four detail
+   sub-tabs (**Structure**, **Energy & Boltzmann**, **Thermochemistry**, and
+   **SD Properties**); and an atomic **Export** modal writing filtered ``.sdf``
+   or ``.csv`` files.
+2. **2 Run Builder**: interactive form for ``quick``/``balanced``/``thorough``
+   presets, loading ``.yaml``/``.yml``/``.json``/``.toml`` configs and saving
+   ``.yaml`` configs, a live :class:`~Auto3D.Auto3DConfig` validation badge,
+   input **Validate** preflight checks, auto/file/inline-SMILES input modes, a
+   copy-pasteable ``auto3d run`` CLI preview (for shell or SLURM jobs),
+   background execution with live telemetry, and an **Open in Inspector**
+   handoff upon completion.
+3. **3 Models & HW**: registered potentials table with capabilities and cache
+   readiness, an 18-column Periodic Table element coverage view, a 5-registry
+   plugin summary (``potentials``, ``optimizers``, ``isomers``, ``tautomers``,
+   ``thermo``), a zero-CUDA hardware probe card (CPU, RAM, and ``nvidia-smi``
+   GPUs), and **Fetch Weights** and **Run CH₄ Smoke Test** actions.
+4. **4 Logs**: live run event, stage-milestone, and diagnostic advisory stream
+   with severity filters (``ALL``, ``WARNING+``, ``ERROR``), **Open Log** file
+   viewer (up to 5,000 lines from ``Auto3D.log`` or a job directory), and
+   **Clear** controls.
+
+Keybindings & Command Palette
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Single-key shortcuts pause automatically while typing in an ``Input`` field or
+while a modal dialog is open:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Key
+     - Action
+   * - ``1`` / ``2`` / ``3`` / ``4``
+     - Switch to **1 Inspector**, **2 Run Builder**, **3 Models & HW**, or
+       **4 Logs**.
+   * - ``h`` / ``l``
+     - Rotate Inspector 3D Braille structure yaw by ``-15°`` / ``+15°``.
+   * - ``k`` / ``j``
+     - Rotate Inspector 3D Braille structure pitch by ``+15°`` / ``-15°``.
+   * - ``H``
+     - Toggle explicit hydrogens in the Inspector 3D Braille view.
+   * - ``e``
+     - Open the Inspector **Export** modal (``.sdf`` / ``.csv``).
+   * - ``Escape``
+     - Close the active modal dialog.
+   * - ``q``
+     - Quit the workbench.
+   * - ``Ctrl+P``
+     - Open Textual's **Command Palette** with custom Auto3D commands: tab
+       switches (**Inspector Tab**, **Run Builder Tab**, **Models & Hardware
+       Tab**, **Logs & Diagnostics Tab**), **Export Filtered SDF/CSV**,
+       **Toggle Inspector E/G Basis**, and **Reset 3D View**.

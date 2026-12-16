@@ -13,7 +13,8 @@ Entry-Point Groups and Payload Contracts
 Auto3D discovers plugins lazily the first time a registry is queried (for
 example via ``auto3d plugins``, ``auto3d potentials list``, or running a
 workflow). Each entry-point group accepts either a direct object or a registrar
-callable ``register(registry)``:
+function ``register(registry)`` (registrar callables must be functions, not
+class objects—Auto3D checks ``not isinstance(loaded, type)``):
 
 .. list-table::
    :header-rows: 1
@@ -36,12 +37,12 @@ callable ``register(registry)``:
        returning an :class:`~Auto3D.plugins.Entry`
    * - ``auto3d.isomers``
      - 3D isomer/conformer backends
-     - :class:`~Auto3D.plugins.Entry` ``[IsomerBackendFactory, str | None]``
+     - :class:`~Auto3D.plugins.Entry` ``[type[IsomerBackend] | Callable[[], IsomerBackend], str | None]``
      - ``fn(registry)`` calling ``registry.register(name, cls_or_factory, meta=...)``
        or returning an :class:`~Auto3D.plugins.Entry`
    * - ``auto3d.tautomers``
      - Tautomer enumeration backends
-     - :class:`~Auto3D.plugins.Entry` ``[TautomerBackendFactory, str | None]``
+     - :class:`~Auto3D.plugins.Entry` ``[type[TautomerBackend] | Callable[[], TautomerBackend], str | None]``
      - ``fn(registry)`` calling ``registry.register(name, cls_or_factory, meta=...)``
        or returning an :class:`~Auto3D.plugins.Entry`
    * - ``auto3d.thermo``
@@ -88,14 +89,15 @@ touching global registries:
 - **``conformer_filter``** (:class:`~Auto3D.plugins.ConformerFilter`): passed
   to :func:`~Auto3D.generate_conformers` or :func:`~Auto3D.rank_conformers` to
   replace or wrap :class:`~Auto3D.plugins.RMSDConformerFilter`.
-- **``stepper_factory``** (:data:`~Auto3D.plugins.StepperFactory`): passed to
-  :func:`~Auto3D.generate_conformers` or :func:`~Auto3D.optimize_geometry` to
-  supply a custom :class:`~Auto3D.plugins.StepOptimizer`.
+- **``stepper_factory`` / ``optimizer``** (:data:`~Auto3D.plugins.StepperFactory`):
+  pass ``stepper_factory=...`` to :func:`~Auto3D.generate_conformers` or
+  ``optimizer=...`` to :func:`~Auto3D.optimize_geometry` to supply a custom
+  :class:`~Auto3D.plugins.StepOptimizer`.
 - **``relaxer``** (:class:`~Auto3D.plugins.SingleMolRelaxer`): passed to
   :func:`~Auto3D.compute_thermo` to replace :class:`~Auto3D.plugins.NativeBFGSRelaxer`
   or :class:`~Auto3D.plugins.NoOpRelaxer`.
-- **``thermo_model``** (:class:`~Auto3D.plugins.ThermoModel`): passed directly
-  to :func:`~Auto3D.compute_thermo(..., model=my_model)`.
+- **``model``** (:class:`~Auto3D.plugins.ThermoModel`): passed directly to
+  :func:`~Auto3D.compute_thermo` (for example ``compute_thermo(..., model=my_model)``).
 - **``potential``** (:class:`~Auto3D.plugins.Potential`): pass a live potential
   instance to ``generate_conformers``, ``optimize_geometry``,
   ``compute_energy``, or ``compute_thermo``.
@@ -188,12 +190,31 @@ list`` and ``auto3d plugins`` remain instant:
        from Auto3D.plugins import BaseAutogradPotential, MolecularBatch
 
        class _AcmeNet(nn.Module):
-           def forward(self, coords: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-               return 0.01 * ((coords * mask.unsqueeze(-1)) ** 2).sum(dim=(1, 2))
+           """Translationally/rotationally invariant pairwise toy potential."""
+
+           def forward(
+               self,
+               coords: torch.Tensor,
+               species: torch.Tensor,
+               mask: torch.Tensor,
+           ) -> torch.Tensor:
+               eye = torch.eye(coords.shape[1], dtype=torch.bool, device=coords.device).unsqueeze(0)
+               pair_mask = mask.unsqueeze(2) & mask.unsqueeze(1) & (~eye)
+               diff = coords.unsqueeze(2) - coords.unsqueeze(1)
+               dist_sq = (diff * diff).sum(dim=-1)
+               dist = torch.sqrt(torch.where(pair_mask, dist_sq + 1e-12, torch.ones_like(dist_sq)))
+               # Preserve tetrahedral methane geometry (C-H ~1.09 A, H-H ~1.78 A)
+               is_h = species == 1
+               hh = is_h.unsqueeze(2) & is_h.unsqueeze(1)
+               ch = is_h.unsqueeze(2) ^ is_h.unsqueeze(1)
+               r_eq = torch.where(hh, 1.78, torch.where(ch, 1.09, 1.54)).to(dtype=coords.dtype)
+               k = torch.where(hh, 0.5, 4.0).to(dtype=coords.dtype)
+               pair_e = torch.where(pair_mask, k * (dist - r_eq) ** 2, torch.zeros_like(dist))
+               return 0.5 * pair_e.sum(dim=(1, 2))
 
        class _AcmePotential(BaseAutogradPotential):
            def _energy_graph(self, batch: MolecularBatch) -> torch.Tensor:
-               return self._model(batch.coords, batch.atom_mask)
+               return self._model(batch.coords, batch.species, batch.atom_mask)
 
        return _AcmePotential(ACME_SPEC, _AcmeNet().to(device), device, compile_model=compile_model)
 
@@ -238,6 +259,14 @@ list`` and ``auto3d plugins`` remain instant:
        meta="ACME low-cutoff Grimme qRRHO model",
    )
 
+.. note::
+
+   :class:`~Auto3D.plugins.GrimmeQRRHOModel` reports ``model.name == "grimme"``
+   on SDF ``thermo_model`` tags unless subclassed with a custom ``name``
+   attribute. Auto3D's ``create_thermo_model`` inspects the factory's signature
+   to forward ``low_freq_cutoff_cm`` when accepted and validate ``model_options``
+   against the factory's keyword parameters.
+
 **4. ``tests/test_plugin.py``**
 
 .. code-block:: python
@@ -266,6 +295,7 @@ list`` and ``auto3d plugins`` remain instant:
            assert smoke["canonical_name"] == "acme-nnp"
 
            confs = generate_conformers("C", potential="acme-nnp", device="cpu", top_k=1)
+           assert len(confs) == 1
            thermo = compute_thermo(
                confs.to_mols(),
                potential="acme-nnp",
@@ -273,6 +303,7 @@ list`` and ``auto3d plugins`` remain instant:
                device="cpu",
            )
            assert thermo.n_succeeded == 1
+           assert not thermo.records[0].projection.projection_warning
        finally:
            unregister_potential("acme-nnp")
            unregister_thermo_model("acme-qrrho")

@@ -48,6 +48,7 @@ __all__ = [
     "register_potential_family",
     "resolve_potential",
     "unregister_potential",
+    "unregister_potential_family",
 ]
 
 
@@ -617,3 +618,8 @@ def unregister_potential(name: str) -> bool:
 def register_potential_family(family: PotentialFamily, *, replace: bool = False) -> None:
     """Register a custom :class:`PotentialFamily` in the default registry."""
     POTENTIALS.register_family(family, replace=replace)
+
+
+def unregister_potential_family(prefix: str) -> bool:
+    """Unregister a dynamic :class:`PotentialFamily` by ``prefix`` from the default registry."""
+    return POTENTIALS.unregister_family(prefix)

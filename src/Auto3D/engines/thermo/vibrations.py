@@ -31,7 +31,6 @@ from Auto3D.foundation.logging import get_logger
 logger = get_logger(__name__)
 
 # Vibrational classification and projection thresholds.
-IMAGINARY_MODE_CUTOFF_CM: Final[float] = DEFAULT_IMAG_CUTOFF_CM
 LINEAR_AXIS_ROTATION_GATE: Final[float] = 1e-8
 PROJECTION_RESIDUAL_FRACTION: Final[float] = 0.05
 LINEARITY_MARGINAL_RATIO: Final[float] = 0.5
@@ -62,7 +61,6 @@ __all__ = [
     "BENT_RECLASSIFIED",
     "CLASSICAL_ROTOR_FLOOR_AMU_A2_K",
     "DEFAULT_IMAG_CUTOFF_CM",
-    "IMAGINARY_MODE_CUTOFF_CM",
     "LINEARITY_MARGINAL_RATIO",
     "LINEARITY_MAX_PERP_ANGSTROM",
     "LINEARITY_MOMENT_RATIO",
