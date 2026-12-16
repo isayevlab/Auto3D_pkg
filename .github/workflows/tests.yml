@@ -400,12 +400,12 @@ jobs:
       - name: Install tooling
         run: pip install ruff==0.15.9
       - name: ruff check
-        run: ruff check src/Auto3D/ tests/
+        run: ruff check src/Auto3D/ tests/ example/ docs/source/conf.py
 
       # `ruff format --check` is a blocking gate on every pull request so
       # formatting matches CI and `.pre-commit-config.yaml`.
       - name: ruff format
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ example/ docs/source/conf.py
 
   # The two jobs below exist because `UV_VERSION` is a pin nothing re-checks.
   # The dependency sets uv and pip resolve were proven identical once, by a

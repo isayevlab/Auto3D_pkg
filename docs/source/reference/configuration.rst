@@ -352,6 +352,8 @@ All config models inherit common helpers:
   auto3d.schema.json`` for editor autocompletion in VS Code / YAML Language
   Server).
 
+.. _sdf-property-schema:
+
 Canonical SDF Property Keys (``PropertyKey``)
 ---------------------------------------------
 

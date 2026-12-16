@@ -85,8 +85,8 @@ jobs:
         # twine's own reader, run before PyPI's: a README it cannot render is
         # rejected at upload, after the artifact has been built and stored.
         run: |
-          python -m pip install twine
-          python -m twine check dist/*
+          python -m pip install twine "readme_renderer[md]"
+          python -m twine check --strict dist/*
 
       - name: Install the wheel into a clean environment and smoke-test it
         # The conda recipe runs `import Auto3D`, `auto3d --help`, and
@@ -103,8 +103,9 @@ jobs:
 
           print(Auto3D.__version__)
           pkg_root = Path(Auto3D.__file__).resolve().parent
+          marker = pkg_root / "py.typed"
+          assert marker.is_file(), f"missing PEP 561 marker: {marker}"
           for rel in (
-              "py.typed",
               "engines/potentials/backends/ani2xt_no_repulsion.pt",
               "cli/tui/theme.tcss",
           ):
@@ -146,8 +147,8 @@ jobs:
       # ghcr.io/pypa/gh-action-pypi-publish:<sha>. Upstream publishes images
       # tagged by VERSION only, so no such image exists and the pull fails with
       # `manifest unknown` -- after a successful build, before PyPI is ever
-      # contacted. Verified against the registry: the v1.14.2 and v1.14.1 SHA
-      # tags both 404, while `v1.14.2` and `v1.14.1` both resolve.
+      # contacted. Verified against the registry: commit-SHA tags 404 while
+      # version tags (`v1.14.3`, `v1.14.2`) resolve.
       #
       # checkout/setup-python/upload-artifact above stay SHA-pinned: they are
       # JavaScript actions, where the ref selects code rather than an image.

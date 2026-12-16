@@ -8,9 +8,9 @@ Self-contained, runnable notebooks and scripts covering the Auto3D 4.0 Python AP
   - The first call to an AIMNet2 potential downloads SHA-256-verified weights into `~/.cache/aimnet` (pre-fetch with `auto3d potentials fetch aimnet2` for offline environments).
   - By default (`device="auto"`), Auto3D selects CUDA when available and CPU otherwise. Pass `device="cpu"` or `device="cuda:0"` to pin hardware explicitly.
 - **Optional extras**:
-  - `pip install "Auto3D[ani]"` — TorchANI potentials (`ani2x`, `ani2xt`).
-  - `pip install "Auto3D[ase]"` — Optional ASE interoperability (`Auto3D.ase`: `Auto3DCalculator`, `ASEBFGSRelaxer`, `mol_to_atoms`). Native thermochemistry (`compute_thermo`) is completely ASE-free.
-  - `pip install "Auto3D[tui]"` — Interactive Textual terminal UI (`auto3d tui`, `auto3d inspect <file.sdf> -i`).
+  - `pip install "Auto3D[ani]>=4.0"` — TorchANI potentials (`ani2x`, `ani2xt`).
+  - `pip install "Auto3D[ase]>=4.0"` — Optional ASE interoperability (`Auto3D.ase`: `Auto3DCalculator`, `ASEBFGSRelaxer`, `mol_to_atoms`). Native thermochemistry (`compute_thermo`) is completely ASE-free.
+  - `pip install "Auto3D[tui]>=4.0"` — Interactive Textual terminal UI (`auto3d tui`, `auto3d inspect <file.sdf> -i`).
 
 ## Notebooks
 

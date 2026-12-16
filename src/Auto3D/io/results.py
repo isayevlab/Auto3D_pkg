@@ -320,7 +320,7 @@ class _MolResultMixin:
     def energies(
         self,
         *,
-        basis: EnergyBasis = EnergyBasis.ELECTRONIC,
+        basis: EnergyBasis | Literal["electronic", "gibbs"] = EnergyBasis.ELECTRONIC,
         unit: EnergyUnit = "hartree",
     ) -> tuple[float | None, ...]:
         """Return per-record energies in ``unit`` for ``basis`` (``None`` where absent)."""
@@ -335,7 +335,7 @@ class _MolResultMixin:
     def relative_energies(
         self,
         *,
-        basis: EnergyBasis = EnergyBasis.ELECTRONIC,
+        basis: EnergyBasis | Literal["electronic", "gibbs"] = EnergyBasis.ELECTRONIC,
         unit: EnergyUnit = "kcal/mol",
     ) -> dict[str, tuple[float | None, ...]]:
         """Return per-molecule relative energies referenced to each molecule's minimum."""
@@ -358,7 +358,7 @@ class _MolResultMixin:
         self,
         *,
         temperature_k: float = STANDARD_TEMPERATURE_K,
-        basis: EnergyBasis = EnergyBasis.ELECTRONIC,
+        basis: EnergyBasis | Literal["electronic", "gibbs"] = EnergyBasis.ELECTRONIC,
     ) -> dict[str, tuple[float, ...]]:
         """Return normalized Boltzmann weights per molecule group at ``temperature_k``."""
         if (
@@ -397,7 +397,7 @@ class _MolResultMixin:
         self,
         mol_id: str | None = None,
         *,
-        basis: EnergyBasis = EnergyBasis.ELECTRONIC,
+        basis: EnergyBasis | Literal["electronic", "gibbs"] = EnergyBasis.ELECTRONIC,
     ) -> Chem.Mol:
         """Return the lowest-energy molecule overall (``mol_id=None``) or for ``mol_id``."""
         resolved_basis = _resolve_basis(basis)
@@ -428,7 +428,7 @@ class _MolResultMixin:
     def lowest_by_molecule(
         self,
         *,
-        basis: EnergyBasis = EnergyBasis.ELECTRONIC,
+        basis: EnergyBasis | Literal["electronic", "gibbs"] = EnergyBasis.ELECTRONIC,
     ) -> dict[str, Chem.Mol]:
         """Return a mapping of ``mol_id -> lowest-energy Mol`` for each group with finite energy."""
         resolved_basis = _resolve_basis(basis)

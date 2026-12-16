@@ -189,10 +189,10 @@ def enumerate_tautomers(
     options: Mapping[str, Any] | None = None,
     on_event: EventSink | None = None,
 ) -> list[MolRecord]:
-    """Enumerate 2D tautomers for a file ``Path`` or in-memory :data:`ConformerInput`.
+    """Enumerate 2D tautomers for a file :class:`pathlib.Path` or in-memory molecular input.
 
-    Returns ``@tautN``-named :class:`MolRecord` entries in input order without 3D
-    embedding or PyTorch imports.
+    Returns ``@tautN``-named :class:`~Auto3D.plugins.MolRecord` entries in input order
+    without 3D embedding or PyTorch imports.
     """
     validated_opts = validate_mapping_options(options, "options")
     taut_cfg = TautomerConfig(

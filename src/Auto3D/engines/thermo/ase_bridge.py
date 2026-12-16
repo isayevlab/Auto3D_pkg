@@ -195,7 +195,7 @@ class _Auto3DCalculatorImpl(_ASECalculatorBase):
 if TYPE_CHECKING:
 
     class Auto3DCalculator(_Auto3DCalculatorImpl):
-        """ASE ``Calculator`` wrapping any Auto3D :class:`Potential`.
+        """ASE ``Calculator`` wrapping any Auto3D :class:`~Auto3D.plugins.Potential`.
 
         Stores ``charge`` and ``multiplicity`` inside ASE's ``self.parameters`` with
         ``discard_results_on_any_change = True`` so cached energies and forces always
@@ -220,7 +220,7 @@ else:
             base_cls = object
 
         class Auto3DCalculator(_Auto3DCalculatorImpl, base_cls):
-            """ASE ``Calculator`` wrapping any Auto3D :class:`Potential`.
+            """ASE ``Calculator`` wrapping any Auto3D :class:`~Auto3D.plugins.Potential`.
 
             Stores ``charge`` and ``multiplicity`` inside ASE's ``self.parameters`` with
             ``discard_results_on_any_change = True`` so cached energies and forces always

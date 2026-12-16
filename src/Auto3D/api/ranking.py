@@ -193,7 +193,7 @@ def rank_conformers(
     """Rank and deduplicate 3D conformers by electronic or Gibbs free energy.
 
     Defaults to ``top_k=1`` when neither ``top_k`` nor ``window_kcal_mol`` is provided.
-    Accepts an ``.sdf`` :class:`Path`, RDKit ``Chem.Mol`` object(s), or an existing
+    Accepts an ``.sdf`` :class:`pathlib.Path`, RDKit ``Chem.Mol`` object(s), or an existing
     :class:`ConformerResult`, :class:`OptimizeResult`, or :class:`ThermoResult`.
     """
     started = time.monotonic()

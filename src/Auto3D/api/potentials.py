@@ -60,7 +60,12 @@ def load_potential(
     offline: bool = False,
     allow_unsafe_pickle: bool = False,
 ) -> Potential:
-    """Load (or retrieve from cache) a neural network :class:`Potential` for ``potential``."""
+    """Load (or retrieve from cache) a neural network :class:`~Auto3D.plugins.Potential`.
+
+    Custom ``.pt`` files require TorchScript archives by default; pass
+    ``allow_unsafe_pickle=True`` only for trusted eager pickled checkpoints (enables
+    ``torch.load(..., weights_only=False)`` and emits a ``UserWarning``).
+    """
     name = _require_potential_name(potential)
 
     from Auto3D.engines.torch_config import TorchConfig, apply_torch_config
@@ -88,12 +93,16 @@ def list_potentials(*, include_unavailable: bool = True) -> tuple[PotentialSpec,
 
 
 def get_potential_info(potential: str) -> PotentialSpec:
-    """Resolve ``potential`` and return its :class:`PotentialSpec` without loading weights."""
+    """Resolve ``potential`` and return its :class:`~Auto3D.plugins.PotentialSpec` without loading weights."""
     return _get_potential_info(_require_potential_name(potential))
 
 
 def fetch_potential(potential: str) -> CacheStatus:
-    """Download and verify weights for ``potential`` without loading PyTorch."""
+    """Download and verify cached weights for ``potential`` without instantiating a model.
+
+    Warm AIMNet2 caches verify SHA-256 checksums without loading PyTorch; cold
+    downloads invoke the backend downloader.
+    """
     name = _require_potential_name(potential)
     resolved = preflight_potential(name, offline=False)
     return potential_cache_status(resolved.canonical)
@@ -108,7 +117,12 @@ def test_potential(
     offline: bool = False,
     allow_unsafe_pickle: bool = False,
 ) -> dict[str, Any]:
-    """Preflight, load, and run a single-methane energy/force smoke test on ``potential``."""
+    """Preflight, load, and run a single-methane energy/force smoke test on ``potential``.
+
+    Custom ``.pt`` files require TorchScript archives by default; pass
+    ``allow_unsafe_pickle=True`` only for trusted eager pickled checkpoints (enables
+    ``torch.load(..., weights_only=False)`` and emits a ``UserWarning``).
+    """
     name = _require_potential_name(potential)
     resolved = preflight_potential(name, offline=offline)
 

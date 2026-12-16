@@ -19,11 +19,12 @@ def validate_input(
     require_3d: bool = False,
     allow_duplicate_names: bool = False,
 ) -> ValidationResult:
-    """Validate a file :class:`Path` (``.smi``/``.sdf``) or in-memory molecular input.
+    """Validate a file :class:`pathlib.Path` (``.smi``/``.sdf``) or in-memory molecular input.
 
-    When ``potential`` is supplied (as a potential name/path string or :class:`PotentialSpec`),
-    also verifies element coverage, formal charge support, and open-shell compatibility
-    against the potential's capabilities without loading weights or importing PyTorch.
+    When ``potential`` is supplied (as a potential name/path string or
+    :class:`~Auto3D.plugins.PotentialSpec`), also verifies element coverage, formal
+    charge support, and open-shell compatibility against the potential's capabilities
+    without loading weights or importing PyTorch.
     """
     supported_elements: frozenset[int] | None = None
     supports_charge = True

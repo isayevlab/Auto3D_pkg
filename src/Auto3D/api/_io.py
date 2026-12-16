@@ -507,7 +507,7 @@ def skipped_to_failures(
     *,
     stage: str | StageId = StageId.PREFLIGHT,
 ) -> tuple[FailedRecord, ...]:
-    """Convert classified :class:`SkippedRecord` items into canonical :class:`FailedRecord`s."""
+    """Convert classified :class:`SkippedRecord` items into canonical :class:`FailedRecord` instances."""
     stage_name = stage.value if isinstance(stage, StageId) else stage
     return tuple(
         FailedRecord(
