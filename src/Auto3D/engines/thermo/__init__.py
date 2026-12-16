@@ -46,7 +46,6 @@ __all__ = [
     "BENT_RECLASSIFIED",
     "CLASSICAL_ROTOR_FLOOR_AMU_A2_K",
     "DEFAULT_IMAG_CUTOFF_CM",
-    "IMAGINARY_MODE_CUTOFF_CM",
     "LINEARITY_MARGINAL_RATIO",
     "LINEAR_AXIS_ROTATION_GATE",
     "PROJECTION_RESIDUAL_FRACTION",
@@ -123,7 +122,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "CLASSICAL_ROTOR_FLOOR_AMU_A2_K",
     ),
     "DEFAULT_IMAG_CUTOFF_CM": ("Auto3D.engines.thermo.vibrations", "DEFAULT_IMAG_CUTOFF_CM"),
-    "IMAGINARY_MODE_CUTOFF_CM": ("Auto3D.engines.thermo.vibrations", "IMAGINARY_MODE_CUTOFF_CM"),
     "LINEARITY_MARGINAL_RATIO": ("Auto3D.engines.thermo.vibrations", "LINEARITY_MARGINAL_RATIO"),
     "LINEAR_AXIS_ROTATION_GATE": ("Auto3D.engines.thermo.vibrations", "LINEAR_AXIS_ROTATION_GATE"),
     "PROJECTION_RESIDUAL_FRACTION": (
@@ -218,9 +216,6 @@ if TYPE_CHECKING:
         CLASSICAL_ROTOR_FLOOR_AMU_A2_K as CLASSICAL_ROTOR_FLOOR_AMU_A2_K,
     )
     from Auto3D.engines.thermo.vibrations import DEFAULT_IMAG_CUTOFF_CM as DEFAULT_IMAG_CUTOFF_CM
-    from Auto3D.engines.thermo.vibrations import (
-        IMAGINARY_MODE_CUTOFF_CM as IMAGINARY_MODE_CUTOFF_CM,
-    )
     from Auto3D.engines.thermo.vibrations import (
         LINEAR_AXIS_ROTATION_GATE as LINEAR_AXIS_ROTATION_GATE,
     )

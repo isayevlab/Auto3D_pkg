@@ -17,7 +17,7 @@ imports a higher layer:
          │
    L5  Auto3D.api             Public Python workflows + Auto3D / Auto3D.plugins / Auto3D.ase
          │
-   L4  Auto3D.orchestration   ChunkPlanner, InProcessExecutor, MultiprocessExecutor, Supervisor
+   L4  Auto3D.orchestration   ChunkPlanner, InProcessExecutor, MultiprocessExecutor, WorkerSupervisor
          │
    L3  Auto3D.engines         Potentials, Batch FIRE opt, Isomers/Tautomers, Native Thermo
          │
@@ -111,11 +111,12 @@ tab-completion paths are strictly separated from compute kernels:
 All long-running pipeline stages emit frozen, ``slots=True``, pickle-safe event
 dataclasses (:class:`~Auto3D.RunStartedEvent`, :class:`~Auto3D.StageEvent`,
 :class:`~Auto3D.ProgressEvent`, :class:`~Auto3D.ItemProgressEvent`,
-:class:`~Auto3D.foundation.events.WorkerStatusEvent`,
-:class:`~Auto3D.AdvisoryEvent`). In multiprocess runs, worker events stream
-back over a bounded manager queue to the parent's :class:`~Auto3D.EventBus` or
-``on_event`` sink. Every sink invocation is wrapped in exception isolation so
-downstream UI/logging failures can never disrupt scientific computation.
+:class:`~Auto3D.WorkerStatusEvent`, :class:`~Auto3D.AdvisoryEvent`). In
+multiprocess runs, worker events stream back over a multiprocessing manager
+queue (alongside a bounded worker log queue) to the parent's ``on_event`` sink
+(e.g. :meth:`~Auto3D.EventBus.emit` on an :class:`~Auto3D.EventBus`). Every
+sink invocation is wrapped in exception isolation so downstream UI/logging
+failures can never disrupt scientific computation.
 
 Process Lifecycle and Filesystem Safety
 ---------------------------------------
@@ -126,9 +127,11 @@ Process Lifecycle and Filesystem Safety
 - **No orphaned workers**: every spawned child worker calls
   ``exit_when_parent_dies()``, arming Linux ``prctl(PR_SET_PDEATHSIG, SIGTERM)``
   alongside a cross-platform parent-process watchdog thread.
-- **Graceful ``SIGTERM`` shutdown**: ``sigterm_raises()`` translates ``SIGTERM``
-  on the main thread into ``SystemExit(143)`` so ``finally`` cleanup blocks and
-  worker teardown execute cleanly under SLURM/PBS preemption.
+- **Graceful ``SIGTERM`` shutdown**: ``sigterm_raises()`` installs a ``SIGTERM``
+  handler on the main thread when ``SIGTERM`` is at its default disposition
+  (``signal.SIG_DFL``), translating ``SIGTERM`` into ``SystemExit(143)`` so
+  ``finally`` cleanup blocks and worker teardown execute cleanly under
+  SLURM/PBS preemption.
 - **Atomic writes & isolated workspaces**: every SDF, config, CSV, archive, and
   schema output is written via temporary files in the target directory and
   atomically renamed; file pipelines claim a provably fresh ``job_dir`` via

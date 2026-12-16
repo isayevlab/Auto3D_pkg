@@ -32,7 +32,6 @@ __all__ = [
     "validate_environment",
     "validate_file_for_potential",
     "validate_file_for_spec",
-    "validate_mols_for_potential",
 ]
 
 
@@ -162,17 +161,6 @@ def validate_environment(
         resolve_devices(config.compute.device)
 
     return resolved
-
-
-def validate_mols_for_potential(
-    mols: Sequence[Chem.Mol],
-    resolved: ResolvedPotential,
-    *,
-    on_event: EventSink | None = None,
-) -> None:
-    """Validate ``mols`` against ``resolved.spec.capabilities``."""
-    validate_molecules(mols, resolved.spec)
-    emit_compatibility_advisories(mols, resolved.spec, on_event=on_event)
 
 
 def validate_file_for_spec(

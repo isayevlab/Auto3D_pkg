@@ -133,7 +133,9 @@ If relaxation fails to reach ``force_tol`` within ``max_steps``, or if
 post-relaxation stereochemistry or bond connectivity changes, the molecule's
 original coordinates are preserved, stale thermo properties are cleared, and
 ``thermo_failed`` is stamped with ``"not_converged"``, ``"stereo_changed"``, or
-``"connectivity"``.
+``"connectivity"``. More generally, ``thermo_failed`` is ``""`` on clean
+minima, ``"transition_state"`` on saddle points, or a skip reason / exception
+class name (for example ``"NumericalError"``) when evaluation fails.
 
 Analytic vs. Autograd Hessians
 ------------------------------
@@ -149,6 +151,14 @@ Auto3D selects the Hessian strategy automatically from the potential's
   and custom PyTorch potentials. When ``supports_fp64=True``, Auto3D promotes
   model weights to float64 and evaluates exact second derivatives via
   ``torch.autograd.functional.hessian``.
+
+.. tip::
+
+   Automatic float64 promotion applies when passing a potential name string
+   (e.g. ``potential="ani2xt"``). If you pass a pre-loaded autograd
+   :class:`~Auto3D.plugins.Potential` instance to :func:`~Auto3D.compute_thermo`,
+   load it in double precision explicitly via
+   ``load_potential(..., dtype="float64")``.
 
 Eckart/Sayvetz Projection and Linearity Handling
 ------------------------------------------------
@@ -194,8 +204,8 @@ Projected modes are analyzed against ``imag_cutoff_cm`` (default ``50.0``
 
    - ``spectrum.is_transition_state = True`` (and ``is_higher_order_saddle = True``
      if ``n_removed >= 2``)
-   - SDF properties ``is_transition_state=true`` and
-     ``thermo_failed=transition_state``
+   - SDF properties ``is_transition_state=True`` (serialized as JSON ``true``
+     in ``--json`` and ``.json`` exports) and ``thermo_failed=transition_state``
    - Thermodynamic terms are still reported on the remaining real modes for
      transition-state barrier analysis, while conformer ranking automatically
      excludes ``thermo_failed`` records from minimum ensembles.
@@ -221,12 +231,13 @@ for an asymmetric conformer):
 **Atomic mass convention**
 
 Unlabeled atoms use RDKit's most-abundant isotope masses (matching Gaussian and
-ORCA ``!Mass2016``), stamped in ``thermo_convention`` as
-``"most-abundant-isotope masses"``. Atoms with explicit RDKit isotope labels
+ORCA ``!Mass2016``), while atoms with explicit RDKit isotope labels
 (``atom.SetIsotope(2)`` for deuterium, ``atom.SetIsotope(13)`` for
-:sup:`13`\ C, etc.) use their exact isotope mass and report
-``"isotope-labeled masses"``, enabling direct kinetic isotope effect (KIE)
-calculations.
+:sup:`13`\ C, etc.) use their exact isotope mass, enabling direct kinetic
+isotope effect (KIE) calculations. ``thermo_convention`` records this as part
+of a composite semicolon-delimited string—for example
+``"qRRHO-Truhlar(100cm-1); 1 atm; most-abundant-isotope masses"`` versus
+``"qRRHO-Truhlar(100cm-1); 1 atm; isotope-labeled masses"``.
 
 Per-Molecule Temperatures
 -------------------------
@@ -253,9 +264,10 @@ per-molecule :class:`~Auto3D.MolThermoResult` diagnostic records:
 
 .. code-block:: python
 
+   from pathlib import Path
    from Auto3D import EnergyBasis, compute_thermo, rank_conformers
 
-   thermo = compute_thermo(conformers_sdf, potential="aimnet2", relative_gibbs=True)
+   thermo = compute_thermo(Path("conformers.sdf"), potential="aimnet2", relative_gibbs=True)
 
    # Vectorized accessors across all records
    print("G (Ha):", thermo.gibbs_hartree)
@@ -279,7 +291,9 @@ per-molecule :class:`~Auto3D.MolThermoResult` diagnostic records:
 
    # Re-rank conformers on Gibbs free energy
    ranked = rank_conformers(thermo, top_k=5, basis=EnergyBasis.GIBBS)
-   gibbs_weights = ranked.boltzmann_weights(basis=EnergyBasis.GIBBS)
+   # boltzmann_weights defaults to temperature_k=298.15 (does not read SDF temperature_k);
+   # pass temperature_k=... explicitly for non-standard temperatures.
+   gibbs_weights = ranked.boltzmann_weights(basis=EnergyBasis.GIBBS, temperature_k=298.15)
 
 Optional ASE Interoperability (``Auto3D[ase]``)
 -----------------------------------------------
@@ -299,6 +313,7 @@ helpers:
 
 .. code-block:: python
 
+   import numpy as np
    from Auto3D import load_potential
    from Auto3D.ase import ASEBFGSRelaxer, Auto3DCalculator, mol_to_atoms
 
@@ -306,7 +321,7 @@ helpers:
    atoms = mol_to_atoms(mol)
    atoms.calc = Auto3DCalculator(pot, charge=0, multiplicity=1)
    print("E (eV):", atoms.get_potential_energy())
-   print("Max force (eV/A):", abs(atoms.get_forces()).max())
+   print("Max force (eV/A):", np.linalg.norm(atoms.get_forces(), axis=1).max())
 
    # Or inject ASEBFGSRelaxer into compute_thermo:
    # thermo = compute_thermo(mol, potential=pot, relaxer=ASEBFGSRelaxer())

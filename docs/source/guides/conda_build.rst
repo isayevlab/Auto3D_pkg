@@ -14,7 +14,11 @@ Auto3D as a user, see :doc:`../installation`.
    ``torchani`` (``ani2x``/``ani2xt``). Native thermochemistry in Auto3D 4.0
    is ASE-free, so ``ase`` is not a mandatory conda runtime dependency (users
    who need ASE interop can install ``ase >=3.23.0`` separately). Users add
-   AIMNet2 inside the same conda environment with ``pip install aimnet``.
+   AIMNet2 inside the same conda environment with ``pip install aimnet``
+   (requires Python 3.11–3.14; ``aimnet``'s dependency
+   ``nvalchemi-toolkit-ops`` does not yet support Python 3.15+). A fully
+   conda-native AIMNet2 install requires conda-forge feedstocks for
+   ``nvalchemi-toolkit-ops`` and ``aimnet``.
 
 The Recipe
 ----------
@@ -38,12 +42,14 @@ Building Locally
    conda build conda-recipe/ -c conda-forge
 
 The build's test phase runs completely offline: it imports ``Auto3D`` (pure
-stdlib at import time) and executes offline CLI smoke checks (``auto3d --help``
-and potential listing). It deliberately omits ``pip check`` because the PyPI
+stdlib at import time) and executes four offline CLI smoke checks
+(``auto3d --version``, ``auto3d --help``, ``auto3d potentials list``, and
+``auto3d doctor``). It deliberately omits ``pip check`` because the PyPI
 metadata declares ``aimnet`` while the conda package intentionally omits it.
 
 To test against your local working tree instead of a published sdist,
-temporarily replace ``source:`` with ``path: ..`` and remove ``sha256``.
+temporarily replace the ``url`` and ``sha256`` keys under ``source:`` with
+``path: ..``.
 
 Updating the Recipe for a Release
 ---------------------------------
@@ -81,6 +87,9 @@ Updating the Recipe for a Release
       PY
 
    Expect ``['aimnet']`` on the first line and ``['torchani']`` on the second.
+   Note that this snippet compares package names only—compare minimum version
+   specifiers between ``pyproject.toml`` and ``conda-recipe/meta.yaml``
+   manually.
 4. Open the feedstock PR **from a fork** of ``conda-forge/auto3d-feedstock``,
    never from a branch pushed directly to the feedstock repository (direct
    pushes trigger channel uploads before review).

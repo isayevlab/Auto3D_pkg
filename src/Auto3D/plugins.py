@@ -125,6 +125,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "Auto3D.engines.potentials.registry",
         "register_potential_family",
     ),
+    "unregister_potential_family": (
+        "Auto3D.engines.potentials.registry",
+        "unregister_potential_family",
+    ),
     "list_potentials": ("Auto3D.api.potentials", "list_potentials"),
     "register_optimizer": ("Auto3D.engines.batch_opt.steppers", "register_optimizer"),
     "unregister_optimizer": ("Auto3D.engines.batch_opt.steppers", "unregister_optimizer"),
@@ -183,6 +187,9 @@ if TYPE_CHECKING:
         register_potential_family as register_potential_family,
     )
     from Auto3D.engines.potentials.registry import unregister_potential as unregister_potential
+    from Auto3D.engines.potentials.registry import (
+        unregister_potential_family as unregister_potential_family,
+    )
     from Auto3D.engines.potentials.spec import CacheStatus as CacheStatus
     from Auto3D.engines.potentials.spec import Capabilities as Capabilities
     from Auto3D.engines.potentials.spec import DependencySpec as DependencySpec
@@ -219,16 +226,6 @@ else:
             globals()[name] = value
             return value
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def unregister_potential_family(prefix: str) -> bool:
-    """Unregister a dynamic :class:`PotentialFamily` by ``prefix`` from the default registry."""
-    from Auto3D.engines.potentials import registry as _pot_registry
-
-    fn = getattr(_pot_registry, "unregister_potential_family", None)
-    if callable(fn):
-        return bool(fn(prefix))
-    return _pot_registry.POTENTIALS.unregister_family(prefix)
 
 
 def __dir__() -> list[str]:

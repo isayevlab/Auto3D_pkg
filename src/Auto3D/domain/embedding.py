@@ -28,7 +28,6 @@ from Auto3D.io.records import has_dummy_atoms
 logger = get_logger(__name__)
 
 CONFORMER_RANDOM_SEED: Final[int] = DEFAULT_RANDOM_SEED
-EMBED_TIMEOUT_S: Final[int] = DEFAULT_EMBED_TIMEOUT_S
 EMBED_BATCH_SIZE: Final[int] = 100
 MAX_CONFORMERS_CAP: Final[int] = 1000
 PARALLEL_EMBED_MAX_WORKERS: Final[int] = 32

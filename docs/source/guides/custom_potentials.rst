@@ -43,20 +43,25 @@ Minimal Example
 
 .. code-block:: python
 
-   from pathlib import Path
    import torch
    import torch.nn as nn
 
 
-   class HarmonicDemoPotential(nn.Module):
-       """Minimal custom potential illustrating Auto3D's (coords, species, charges) contract."""
+   class PairwiseDemoPotential(nn.Module):
+       """Minimal translationally/rotationally invariant custom potential."""
 
        __constants__ = ["coord_pad", "species_pad"]
+       cov_radii: torch.Tensor
 
        def __init__(self) -> None:
            super().__init__()
            self.coord_pad: float = 0.0
            self.species_pad: int = -1
+           # Covalent radii (Angstrom) indexed by atomic number Z (0..118)
+           radii = torch.full((119,), 0.77, dtype=torch.float32)
+           radii[0] = 0.0
+           radii[1], radii[6], radii[7], radii[8] = 0.31, 0.76, 0.71, 0.66
+           self.register_buffer("cov_radii", radii)
 
        def forward(
            self,
@@ -64,14 +69,31 @@ Minimal Example
            species: torch.Tensor,
            charges: torch.Tensor,
        ) -> torch.Tensor:
-           # Mask padded atoms so they never contribute to energy or forces
-           mask = (species != self.species_pad).unsqueeze(-1)
-           real_coords = coords * mask
-           # Simple harmonic well centered at origin (returns shape (B,) in eV)
-           return 0.01 * (real_coords**2).sum(dim=(1, 2)) + 0.0 * charges
+           # Mask padded atoms and self-pairs before sqrt so autograd never sees sqrt(0)
+           valid = species != self.species_pad
+           z = species.clamp(min=0, max=118)
+           eye = torch.eye(species.shape[1], dtype=torch.bool, device=coords.device).unsqueeze(0)
+           pair_mask = valid.unsqueeze(2) & valid.unsqueeze(1) & (~eye)
+
+           diff = coords.unsqueeze(2) - coords.unsqueeze(1)
+           dist_sq = (diff * diff).sum(dim=-1)
+           dist = torch.sqrt(torch.where(pair_mask, dist_sq + 1e-8, torch.ones_like(dist_sq)))
+
+           r_cov = self.cov_radii.to(dtype=coords.dtype)[z]
+           r_eq = r_cov.unsqueeze(2) + r_cov.unsqueeze(1)
+
+           # Smooth Morse bonding well (1,2 covalent bonds) + soft non-bonded steric repulsion
+           morse = (1.0 - torch.exp(-1.8 * (dist - r_eq))) ** 2 - 1.0
+           r_on, r_off = 1.15 * r_eq, 1.35 * r_eq
+           t = ((dist - r_on) / (r_off - r_on).clamp(min=1e-4)).clamp(min=0.0, max=1.0)
+           switch = 0.5 * (1.0 + torch.cos(3.141592653589793 * t))
+           steric = 0.2 * (1.0 - switch) * (1.35 * r_eq + 0.25 - dist).clamp(min=0.0) ** 2
+
+           pair_e = torch.where(pair_mask, switch * morse + steric, torch.zeros_like(dist))
+           return 0.5 * pair_e.sum(dim=(1, 2)) + 0.01 * (charges.to(dtype=coords.dtype) ** 2)
 
 
-   model = HarmonicDemoPotential().eval()
+   model = PairwiseDemoPotential().eval()
 
    # Preferred: save as TorchScript archive (no pickle execution on load)
    scripted = torch.jit.script(model)
@@ -80,8 +102,10 @@ Minimal Example
 At load time, Auto3D inspects ``coord_pad``, ``species_pad``, and the
 ``forward`` signature (catching swapped argument orders such as
 ``(species, coords, charges)`` immediately with a descriptive
-:class:`~Auto3D.PotentialLoadError`) and verifies that the returned energy
-tensor has shape ``(batch_size,)``.
+:class:`~Auto3D.PotentialLoadError`). At forward time (exercised immediately by
+:func:`~Auto3D.test_potential` / ``auto3d potentials test``), Auto3D verifies
+that the returned energy is a floating-point ``torch.Tensor`` of shape
+``(batch_size,)``.
 
 TorchScript vs. Eager ``torch.load`` Security Model
 ---------------------------------------------------
@@ -99,10 +123,18 @@ default:
    not a TorchScript archive, Auto3D raises :class:`~Auto3D.PotentialLoadError`
    by default instead of invoking Python ``pickle`` deserialization. To load a
    trusted eager ``nn.Module`` saved with ``torch.save``, explicitly opt in
-   with ``allow_unsafe_pickle=True`` (for example via
-   ``load_potential("./my_potential.pt", allow_unsafe_pickle=True)`` or
-   ``load_custom_module(path, device, allow_unsafe_pickle=True)``). When opted
-   in, Auto3D emits a ``UserWarning`` and loads the checkpoint via
+   with ``allow_unsafe_pickle=True`` via the public APIs
+   :func:`~Auto3D.load_potential`, :func:`~Auto3D.test_potential`, or
+   :func:`~Auto3D.generate_conformers` (for example
+   ``load_potential("./my_potential.pt", allow_unsafe_pickle=True)``,
+   ``test_potential("./my_potential.pt", allow_unsafe_pickle=True)``, or
+   ``generate_conformers("CCO", potential="./my_potential.pt", allow_unsafe_pickle=True)``).
+   CLI commands and the other 3D workflows (:func:`~Auto3D.compute_energy`,
+   :func:`~Auto3D.optimize_geometry`, :func:`~Auto3D.compute_thermo`,
+   :func:`~Auto3D.generate_tautomers`) do not accept ``allow_unsafe_pickle``;
+   export to TorchScript or pass a pre-loaded :class:`~Auto3D.plugins.Potential`
+   instance from ``load_potential(...)`` instead. When opted in, Auto3D emits a
+   ``UserWarning`` and loads the checkpoint via
    ``torch.load(path, map_location=device, weights_only=False)``. Because pickle
    deserialization can execute arbitrary code, **never enable
    ``allow_unsafe_pickle=True`` on untrusted ``.pt`` files**, and ensure the
@@ -139,7 +171,8 @@ Stat-Based Cache Invalidation
 -----------------------------
 
 Loaded custom potentials are cached in memory keyed by
-``(resolved_path, (st_mtime_ns, st_size, st_ino), device, compile_model, double)``.
+``("custom", resolved_path, (st_mtime_ns, st_size, st_ino), device, compile_model, double, allow_unsafe_pickle, deterministic)``,
+where ``deterministic`` reflects ``torch.are_deterministic_algorithms_enabled()``.
 If you retrain and overwrite ``./my_potential.pt`` in the same Python session or
 Jupyter kernel, Auto3D automatically detects the updated file stat tuple, evicts
 the stale cache entry, and loads the new weights. Call
@@ -157,7 +190,7 @@ finite energies, and finite autograd forces) before running a large batch:
 
       .. code-block:: console
 
-         # Inspect resolved spec and cache status
+         # Inspect resolved spec and cache status (zero-torch: shows default custom capabilities without loading the .pt file)
          auto3d potentials info ./my_potential.pt
 
          # Run a single-methane energy & force smoke test (float32 or float64)
@@ -175,7 +208,7 @@ finite energies, and finite autograd forces) before running a large batch:
          report = test_potential("./my_potential.pt", device="cpu")
          print(report)
 
-         result = generate_conformers("CCO", potential="./my_potential.pt", top_k=3)
+         result = generate_conformers("CCO", potential="./my_potential.pt", device="cpu", top_k=3)
          print(result.summary())
 
 When to Graduate to a Plugin

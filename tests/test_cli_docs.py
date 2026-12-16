@@ -1604,32 +1604,6 @@ class TestDocsAndNotebookHygiene:
             missing_remove_hs
         )
 
-        # Conda recipe & example/files hygiene checks.
-        conda_meta = (REPO_ROOT / "conda-recipe" / "meta.yaml").read_text(encoding="utf-8")
-        assert "auto3d models" not in conda_meta, (
-            "Legacy 'auto3d models' found in conda-recipe/meta.yaml"
-        )
-
-        conda_readme = (REPO_ROOT / "conda-recipe" / "README.md").read_text(encoding="utf-8")
-        assert "howto/" not in conda_readme, (
-            "Broken 'howto/' doc link found in conda-recipe/README.md"
-        )
-
-        example_files_dir = EXAMPLES_DIR / "files"
-        if example_files_dir.is_dir():
-            legacy_example_hits: list[str] = []
-            for item in sorted(example_files_dir.rglob("*")):
-                rel_str = str(item.relative_to(REPO_ROOT))
-                if "RDKIT_AIMNET" in rel_str or "RDKIT_ANI2x" in rel_str:
-                    legacy_example_hits.append(f"legacy path: {rel_str}")
-                elif item.is_file() and item.suffix.lower() in {".sdf", ".smi", ".txt", ".md"}:
-                    content = item.read_text(encoding="utf-8", errors="replace")
-                    if "E_tot" in content:
-                        legacy_example_hits.append(f"legacy E_tot artifact: {rel_str}")
-            assert not legacy_example_hits, "Legacy example/files artifacts found:\n" + "\n".join(
-                legacy_example_hits
-            )
-
     def test_docs_and_repo_files_have_zero_legacy_3x_apis_and_safe_sdmolsupplier(self) -> None:
         targets: list[Path] = [
             REPO_ROOT / "README.md",

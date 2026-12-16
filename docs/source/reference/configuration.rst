@@ -1,6 +1,8 @@
 Configuration and SDF Property Reference
 ========================================
 
+.. py:module:: Auto3D.foundation.config
+
 All Auto3D 4.0 configuration classes are frozen, extra-forbidding Pydantic v2
 models in :mod:`Auto3D.foundation.config` (re-exported directly from
 :mod:`Auto3D`). Unknown keys, wrong types, booleans passed where numbers are
@@ -59,8 +61,9 @@ and :func:`~Auto3D.generate_tautomers`.
    * - ``job_name``
      - ``str | None``
      - ``None``
-     - Custom job-directory suffix (must not contain path separators, ``..``,
-       or control characters; defaults to microsecond timestamp).
+     - Custom job-directory suffix (must not be empty/whitespace-only, bare
+       ``"."``, or contain path separators, ``".."``, or control characters;
+       defaults to microsecond timestamp).
    * - ``keep_intermediates``
      - ``bool``
      - ``False``
@@ -72,7 +75,8 @@ and :func:`~Auto3D.generate_tautomers`.
 
 Mutually exclusive conformer selection strategy. Setting ``window_kcal_mol``
 automatically clears ``top_k`` (both at construction and via
-``with_overrides``); specifying both or neither raises
+``with_overrides``), and setting ``top_k`` via ``with_overrides`` automatically
+clears ``window_kcal_mol``; specifying both or neither raises
 :class:`~Auto3D.ConfigurationError`.
 
 .. list-table::
@@ -294,7 +298,8 @@ automatically clears ``top_k`` (both at construction and via
    * - ``batch_atoms_per_gb``
      - ``int`` (≥ 1)
      - ``1024``
-     - Atoms per optimization batch per GB of memory (scaled up to ``16384``).
+     - Atoms per optimization batch per GB of memory, scaled as
+       ``max(batch_atoms_per_gb, min(batch_atoms_per_gb * memory_gb, 16384))``.
    * - ``molecules_per_gb``
      - ``int`` (≥ 1)
      - ``42``
@@ -317,7 +322,7 @@ automatically clears ``top_k`` (both at construction and via
      - Toggle ``torch.use_deterministic_algorithms`` (``None`` leaves global
        PyTorch state untouched).
    * - ``random_seed``
-     - ``int | None``
+     - ``int | None`` (:math:`0 \le x < 2^{32}`)
      - ``None``
      - Optional PyTorch/NumPy/Python RNG seed applied before evaluation.
    * - ``offline``
@@ -352,7 +357,10 @@ Canonical SDF Property Keys (``PropertyKey``)
 
 Auto3D reads and writes every SD tag exclusively through the
 :class:`~Auto3D.PropertyKey` string enumeration (all lowercase ``snake_case``
-keys with explicit units in the key name):
+keys with explicit units in the key name). Boolean SDF tags are written as
+capitalized ``"True"`` / ``"False"`` strings (parsed case-insensitively from
+``"true"``/``"false"``/``"1"``/``"0"``/``"yes"``/``"no"`` on read; JSON
+exports serialize lowercase ``true``/``false``):
 
 .. list-table::
    :header-rows: 1
@@ -397,20 +405,20 @@ keys with explicit units in the key name):
      - Final maximum atomic force norm after optimization or relaxation.
    * - ``converged``
      - ``bool``
-     - ``true`` when optimization/relaxation reached ``force_tol`` within
-       ``max_steps``.
+     - ``"True"`` when optimization/relaxation reached ``force_tol`` within
+       ``max_steps`` (``"False"`` otherwise).
    * - ``stereo_changed``
      - ``bool``
-     - ``true`` if 3D tetrahedral (including P(III)/As(III)) or E/Z
+     - ``"True"`` if 3D tetrahedral (including P(III)/As(III)) or E/Z
        stereochemistry inverted during optimization or relaxation.
    * - ``oscillating``
      - ``bool``
-     - ``true`` if optimization dropped the structure after ``patience``
+     - ``"True"`` if optimization dropped the structure after ``patience``
        non-improving steps.
    * - ``opt_failed``
      - ``str``
      - Non-empty failure tag when geometry optimization failed (e.g.
-       ``"non_finite"``).
+       ``"non_finite_energy"``).
    * - ``multiplicity``
      - ``int``
      - Spin multiplicity :math:`2S + 1` (read on input and respected by
@@ -462,7 +470,7 @@ keys with explicit units in the key name):
        (Truhlar qRRHO).
    * - ``is_transition_state``
      - ``bool``
-     - ``true`` when at least one imaginary mode has
+     - ``"True"`` when at least one imaginary mode has
        :math:`|\nu| \ge \text{imag\_cutoff\_cm}`.
    * - ``thermo_failed``
      - ``str``

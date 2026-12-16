@@ -4,13 +4,13 @@ Self-contained, runnable notebooks and scripts covering the Auto3D 4.0 Python AP
 
 ## Prerequisites & Optional Extras
 
-- **Base installation (`pip install Auto3D`)**: includes PyTorch, RDKit, `aimnet` (`aimnet2`, `aimnet2-2025`, `aimnet2-nse`, `aimnet2-pd`), native CODATA 2018 thermochemistry (`compute_thermo`), Pydantic v2 configuration (`Auto3DConfig`), Rich CLI (`auto3d`), and the plugin SDK (`Auto3D.plugins`).
+- **Base installation (`pip install "Auto3D>=4.0"`)**: includes PyTorch, RDKit, `aimnet` on Python 3.11–3.14 (`aimnet2`, `aimnet2-2025`, `aimnet2-nse`, `aimnet2-pd`), native CODATA 2018 thermochemistry (`compute_thermo`), Pydantic v2 configuration (`Auto3DConfig`), Rich CLI (`auto3d`), and the plugin SDK (`Auto3D.plugins`).
   - The first call to an AIMNet2 potential downloads SHA-256-verified weights into `~/.cache/aimnet` (pre-fetch with `auto3d potentials fetch aimnet2` for offline environments).
   - By default (`device="auto"`), Auto3D selects CUDA when available and CPU otherwise. Pass `device="cpu"` or `device="cuda:0"` to pin hardware explicitly.
 - **Optional extras**:
   - `pip install "Auto3D[ani]"` — TorchANI potentials (`ani2x`, `ani2xt`).
   - `pip install "Auto3D[ase]"` — Optional ASE interoperability (`Auto3D.ase`: `Auto3DCalculator`, `ASEBFGSRelaxer`, `mol_to_atoms`). Native thermochemistry (`compute_thermo`) is completely ASE-free.
-  - `pip install "Auto3D[tui]"` — Interactive Textual terminal UI (`auto3d tui`, `auto3d inspect -i`).
+  - `pip install "Auto3D[tui]"` — Interactive Textual terminal UI (`auto3d tui`, `auto3d inspect <file.sdf> -i`).
 
 ## Notebooks
 

@@ -3418,10 +3418,7 @@ blocking `mypy` across all 108+ source modules.
 
 ---
 
-## Migration Guide
+## Documentation & Reporting Issues
 
-For detailed migration instructions from v2.x to v3.0, see the [Migration Guide](https://auto3d.readthedocs.io/en/latest/migration.html).
-
-## Reporting Issues
-
-Please report bugs and feature requests on [GitHub Issues](https://github.com/isayevlab/Auto3D_pkg/issues).
+- Documentation: [auto3d.readthedocs.io](https://auto3d.readthedocs.io/)
+- Bugs & feature requests: [GitHub Issues](https://github.com/isayevlab/Auto3D_pkg/issues)

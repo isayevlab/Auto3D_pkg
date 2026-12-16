@@ -63,14 +63,18 @@ Auto3D probes available memory automatically:
   (``memory.limit_in_bytes``) headroom. This ensures SLURM and container RAM
   limits are respected automatically.
 - **GPU VRAM**: queries free memory on each requested GPU via ``nvidia-smi``
-  (respecting ``CUDA_VISIBLE_DEVICES``) and uses the minimum across devices.
+  (respecting ``CUDA_VISIBLE_DEVICES``) and uses the minimum across devices
+  (falling back to ``1`` GB if ``nvidia-smi`` is unavailable on a GPU run).
 - **Chunk & atom batch scaling**:
 
   - Chunk size defaults to ``chunk_memory_gb * compute.molecules_per_gb``
-    (default ``42`` molecules/GB, capped by host/cgroup RAM).
-  - Atom batch size scales ``compute.batch_atoms_per_gb`` (default ``1024``
-    atoms/GB) by ``memory_gb``, capped at ``16384`` atoms
-    (``MAX_SCALED_BATCH_ATOMS``).
+    (default ``42`` molecules/GB). For auto-detected GPU budgets,
+    ``chunk_memory_gb`` is capped by available host/cgroup RAM; an explicit
+    ``compute.memory_gb`` overrides this budget directly.
+  - Atom batch size scales as
+    ``max(batch_atoms_per_gb, min(batch_atoms_per_gb * memory_gb, 16384))``
+    (default ``batch_atoms_per_gb=1024`` atoms/GB, capped at ``16384`` atoms /
+    ``MAX_SCALED_BATCH_ATOMS``).
 
 Override auto-detected budgets explicitly when tuning for shared nodes or
 unusually large molecules:
@@ -100,9 +104,11 @@ unusually large molecules:
 Air-Gapped Compute Nodes (Prefetch & Offline Mode)
 --------------------------------------------------
 
-HPC compute nodes typically block outbound internet traffic. Prefetch and
-SHA-256 verify potential weights once on a login node onto shared storage, then
-run compute jobs strictly offline:
+HPC compute nodes typically block outbound internet traffic. Prefetch potential
+weights once on a login node onto shared storage, then run compute jobs strictly
+offline. ``auto3d potentials fetch`` SHA-256 verifies AIMNet2 weight files,
+delegates ``ani2x`` downloads to TorchANI, and uses bundled weights for
+``ani2xt``:
 
 .. tab-set::
 
@@ -119,6 +125,8 @@ run compute jobs strictly offline:
          # 2. Compute node (air-gapped)
          export AIMNET_CACHE_DIR=/shared/cache/aimnet
          auto3d run library.smi -k 1 --offline
+         # Or enforce offline mode for all CLI commands via environment variable:
+         # export AUTO3D_OFFLINE=1
 
    .. tab-item:: Python
 
@@ -134,14 +142,18 @@ run compute jobs strictly offline:
          cfg = Auto3DConfig(compute=ComputeConfig(offline=True))
          result = generate_conformers(Path("library.smi"), config=cfg)
 
-If TorchANI potentials (``ani2x``) are also used offline, point
-``TORCHANI_DATA_DIR`` to the pre-populated shared TorchANI directory.
+Default cache locations are ``~/.cache/aimnet`` (override with
+``AIMNET_CACHE_DIR``) and ``~/.local/share/Torchani`` (override with
+``TORCHANI_DATA_DIR`` when using ``ani2x`` offline). Note that
+``AUTO3D_OFFLINE=1`` is a CLI-only convenience variable; in Python workflows,
+pass ``ComputeConfig(offline=True)`` (or ``offline=True``).
 
 SLURM and PBS Job Scripts with ``SIGTERM`` Handling
 ---------------------------------------------------
 
-Auto3D intercepts ``SIGTERM`` on the main thread (converting it to exit code
-``143``) so cleanup blocks run and child workers terminate cleanly without
+Auto3D installs a ``SIGTERM`` handler on the main thread when ``SIGTERM`` is at
+its default disposition (``signal.SIG_DFL``), converting it to exit code
+``143`` so cleanup blocks run and child workers terminate cleanly without
 orphaning GPU processes (via Linux ``prctl(PR_SET_PDEATHSIG, SIGTERM)`` and a
 parent-exit watchdog thread). On SLURM, request an early ``SIGTERM`` before
 walltime using ``--signal=B:TERM@60``.
@@ -242,17 +254,22 @@ Hardware Tuning Options
   acceptable for screening workloads. Default is ``False`` (strict IEEE FP32).
 - **``torch.compile``**: opt in with ``--compile`` or
   ``ComputeConfig(compile_model=True)`` on long runs where the once-per-process
-  compile overhead amortizes. Auto3D verifies compiled outputs against eager
-  evaluation on a probe batch before accepting the compiled graph. ``ani2x``
-  and TorchScript custom models skip compilation with a warning.
+  compile overhead amortizes. On :class:`~Auto3D.plugins.BaseAutogradPotential`
+  backends (``ani2xt``, eager custom ``nn.Module`` checkpoints, and autograd
+  plugins), Auto3D runs ``verify_compiled_potential`` on a probe batch against
+  eager evaluation before accepting the compiled graph; ``AIMNet2Potential``
+  delegates ``compile_model`` directly to ``AIMNet2Calculator``; ``ani2x`` and
+  TorchScript custom models skip compilation with a warning.
 - **Potential selection**: ``ani2x`` evaluates an 8-network ensemble per step,
   whereas ``aimnet2``, ``aimnet2-2025``, ``aimnet2-nse``, ``aimnet2-pd``, and
   ``ani2xt`` evaluate a single network per step. Benchmark on your own hardware
   and target chemical space before locking in production settings.
 - **Non-TTY progress logs**: on batch schedulers (non-TTY stderr), Auto3D
   automatically degrades from the live Rich dashboard to compact, throttled
-  plain-text progress updates (or disable progress completely with
-  ``--progress off`` / ``-q``).
+  plain-text progress updates. Passing ``--progress off`` (or setting
+  ``AUTO3D_PROGRESS=off``, ``CI=true``, or ``TERM=dumb``) forces compact
+  plain-text progress even on a TTY; to suppress progress output completely,
+  pass ``-q`` / ``--quiet`` (or ``--json``).
 
 Monitoring GPU Memory Externally
 --------------------------------

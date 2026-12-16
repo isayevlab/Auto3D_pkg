@@ -65,7 +65,10 @@ conformers using a built-in configuration preset (``quick``, ``balanced``, or
          # Fast preflight check (zero PyTorch import)
          validate_input(smi_path, potential="aimnet2").raise_if_invalid()
 
-         # Presets: "quick" (top_k=1), "balanced" (top_k=5), "thorough" (window=5.0 kcal/mol)
+         # Presets:
+         #   "quick":    top_k=1, max_steps=1000, force_tol=0.02
+         #   "balanced": top_k=5 (keeps defaults max_steps=2000, force_tol=0.01)
+         #   "thorough": window_kcal_mol=5.0, max_steps=5000, force_tol=0.005
          config = Auto3DConfig.preset("balanced", potential="aimnet2")
          result = generate_conformers(smi_path, config=config, output="mols_out.sdf", overwrite=True)
 
@@ -126,9 +129,16 @@ Unicode Braille structures, and exports filtered CSV/TSV/SDF/JSON tables:
 
          dataset = load_sdf_dataset(Path("mols_out.sdf"))
          for group in dataset.groups:
+             # n_eff and energy_span_kcal_mol may be None if a group lacks finite energies
+             n_eff_str = f"{group.n_eff:.2f}" if group.n_eff is not None else "n/a"
+             span_str = (
+                 f"{group.energy_span_kcal_mol:.2f} kcal/mol"
+                 if group.energy_span_kcal_mol is not None
+                 else "n/a"
+             )
              print(
                  f"{group.mol_id}: {len(group.records)} confs, "
-                 f"N_eff={group.n_eff:.2f}, span={group.energy_span_kcal_mol:.2f} kcal/mol"
+                 f"N_eff={n_eff_str}, span={span_str}"
              )
 
          top95 = filter_dataset(dataset, boltzmann_cutoff=0.95)
@@ -156,11 +166,14 @@ ASE:
              model="truhlar",
              temperature_k=298.15,
              relative_gibbs=True,
+             output="mols_G.sdf",
+             overwrite=True,
          )
          gibbs_ranked = rank_conformers(
              thermo,
              window_kcal_mol=3.0,
              basis=EnergyBasis.GIBBS,
+             overwrite=True,
          )
          print(gibbs_ranked.summary())
 

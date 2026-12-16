@@ -12,7 +12,6 @@ __all__ = [
     # Torch configuration & device resolution
     "TorchConfig",
     "apply_torch_config",
-    "configure_torch",
     "resolve_devices",
     "resolve_single_device",
     # Potentials
@@ -41,6 +40,7 @@ __all__ = [
     "register_potential_family",
     "resolve_potential",
     "unregister_potential",
+    "unregister_potential_family",
     "validate_molecules",
     # Thermochemistry
     "THERMO_MODELS",
@@ -78,7 +78,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Torch configuration
     "TorchConfig": ("Auto3D.engines.torch_config", "TorchConfig"),
     "apply_torch_config": ("Auto3D.engines.torch_config", "apply_torch_config"),
-    "configure_torch": ("Auto3D.engines.torch_config", "configure_torch"),
     "resolve_devices": ("Auto3D.engines.torch_config", "resolve_devices"),
     "resolve_single_device": ("Auto3D.engines.torch_config", "resolve_single_device"),
     # Potentials
@@ -113,6 +112,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "resolve_potential": ("Auto3D.engines.potentials.registry", "resolve_potential"),
     "unregister_potential": ("Auto3D.engines.potentials.registry", "unregister_potential"),
+    "unregister_potential_family": (
+        "Auto3D.engines.potentials.registry",
+        "unregister_potential_family",
+    ),
     "validate_molecules": ("Auto3D.engines.potentials.policy", "validate_molecules"),
     # Thermochemistry
     "THERMO_MODELS": ("Auto3D.engines.thermo.rrho", "THERMO_MODELS"),
@@ -176,6 +179,9 @@ if TYPE_CHECKING:
     )
     from Auto3D.engines.potentials.registry import resolve_potential as resolve_potential
     from Auto3D.engines.potentials.registry import unregister_potential as unregister_potential
+    from Auto3D.engines.potentials.registry import (
+        unregister_potential_family as unregister_potential_family,
+    )
     from Auto3D.engines.potentials.spec import CacheStatus as CacheStatus
     from Auto3D.engines.potentials.spec import Capabilities as Capabilities
     from Auto3D.engines.potentials.spec import DependencySpec as DependencySpec
@@ -209,7 +215,6 @@ if TYPE_CHECKING:
     from Auto3D.engines.thermo.vibrations import project_hessian as project_hessian
     from Auto3D.engines.torch_config import TorchConfig as TorchConfig
     from Auto3D.engines.torch_config import apply_torch_config as apply_torch_config
-    from Auto3D.engines.torch_config import configure_torch as configure_torch
     from Auto3D.engines.torch_config import resolve_devices as resolve_devices
     from Auto3D.engines.torch_config import resolve_single_device as resolve_single_device
 else:
