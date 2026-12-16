@@ -7,7 +7,7 @@
 [![Docs](https://img.shields.io/readthedocs/auto3d)](https://auto3d.readthedocs.io/)
 [![Tests](https://github.com/isayevlab/Auto3D_pkg/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/isayevlab/Auto3D_pkg/actions/workflows/tests.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/pypi/l/Auto3D)](LICENSE)
+[![License: MIT](https://img.shields.io/pypi/l/Auto3D)](https://github.com/isayevlab/Auto3D_pkg/blob/main/LICENSE)
 
 ![Auto3D](https://github.com/user-attachments/assets/3184d31b-fb21-42d5-a1e0-611ccbf66ad2)
 
@@ -34,7 +34,7 @@ Most 3D structure generators rely on classical force fields (MMFF94, UFF) that o
 1. **Enumerates** unspecified stereoisomers (including P(III)/As(III) centers) and, optionally, tautomers
 2. **Generates & optimizes** 3D conformers in batches using DFT-trained neural network potentials (`aimnet2`, `ani2x`, `ani2xt`, or your own model)
 3. **Checks chemistry** after optimization — catching broken bonds, stereochemistry inversions, and saddle points
-4. **Deduplicates & ranks** conformers by RMSD and electronic energy or ideal-gas **Gibbs free energy** ($\Delta G$)
+4. **Deduplicates & ranks** conformers by RMSD and electronic energy or ideal-gas **Gibbs free energy** (ΔG)
 5. **Exports** ready-to-use 3D SDFs (for PyMOL, ChimeraX, Maestro, MOE, AutoDock Vina, ORCA, Gaussian, or Psi4), CSV tables, or interactive views in Jupyter and your terminal
 
 ```bash
@@ -48,7 +48,7 @@ auto3d run molecules.smi -k 3
 
 - **Friendly for both beginners and large-scale CADD**: Run a single drug molecule in memory with zero scratch files (`generate_conformers("CC(=O)Oc1ccccc1C(=O)O")`), or stream thousands of ligands across multiple GPUs from a `.smi` file.
 - **Covers real medicinal & organometallic chemistry**: Built-in `aimnet2` handles **14 elements** (H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I) and **charged species** (protonated amines, carboxylates, ions); `aimnet2-nse` handles **radicals & open-shell spin states**; `aimnet2-pd` handles **palladium complexes & catalytic intermediates**.
-- **Gibbs free energies out of the box**: Compute ZPE, enthalpy ($H$), entropy ($S$), and Gibbs free energy ($G$) with Truhlar or Grimme qRRHO thermochemistry directly inside Auto3D — no ASE or external QM wrapper required.
+- **Gibbs free energies out of the box**: Compute ZPE, enthalpy (*H*), entropy (*S*), and Gibbs free energy (*G*) with Truhlar or Grimme qRRHO thermochemistry directly inside Auto3D — no ASE or external QM wrapper required.
 - **Interactive molecule exploration in your terminal & notebooks**: Inspect Boltzmann populations, relative energies, and 2D/3D molecular structures right in your terminal (`auto3d inspect`, `auto3d tui`) or as rich HTML tables in Jupyter.
 - **Drop-in ready for docking, MD & QM workflows**: Standard explicit-H 3D SDF output with clean lowercase property tags (`e_hartree`, `e_rel_kcal_mol`, `g_hartree`, `g_rel_kcal_mol`, `fmax_ev_a`, `converged`, `is_transition_state`).
 
@@ -121,7 +121,7 @@ res.to_sdf("aspirin_3d.sdf", overwrite=True)
 best_mol = res.lowest_energy()
 ```
 
-Passing a chiral SMILES with unspecified stereochemistry (like ibuprofen, `"CC(C)Cc1ccc(C(C)C(=O)O)cc1"`) automatically enumerates both enantiomers so no stereoisomer is silently dropped.
+Passing a SMILES with unspecified stereochemistry (such as 2,3-butanediol, `"CC(O)C(O)C"`, or an unspecified *E*/*Z* alkene) automatically enumerates distinct diastereomers and *E*/*Z* isomers while deduplicating isoenergetic mirror-image enantiomers.
 
 ---
 
@@ -173,7 +173,7 @@ auto3d tautomers generate -s "Oc1ccccn1" -k 2 -o pyridone_tautomers.sdf
 
 ---
 
-### 4. Gibbs Free Energies & Conformational Thermochemistry ($\Delta H$, $\Delta G$)
+### 4. Gibbs Free Energies & Conformational Thermochemistry (ΔH, ΔG)
 
 Electronic energy alone ignores zero-point energy and entropy — which can invert the stability order of flexible molecules or reactions. Auto3D computes **ideal-gas RRHO and Truhlar/Grimme qRRHO thermochemistry** natively (checking for imaginary frequencies and transition states automatically):
 
@@ -212,8 +212,8 @@ Need chemistry beyond neutral C/H/N/O molecules? Switch potentials with `-p` / `
 ```python
 from Auto3D import generate_conformers
 
-# Protonated / charged drug-like molecules (formal charges handled automatically by aimnet2)
-zwitterion = generate_conformers("C[C@@H]([NH3+])C(=O)[O-]", potential="aimnet2")
+# Charged drug-like cation: acetylcholine (formal charges handled automatically by aimnet2)
+ach = generate_conformers("CC(=O)OCC[N+](C)(C)C", potential="aimnet2")
 
 # Open-shell radical: TEMPO (doublet multiplicity auto-perceived from radical electron)
 tempo = generate_conformers("CC1(C)CCCC(C)(C)N1[O]", potential="aimnet2-nse")
@@ -222,7 +222,7 @@ tempo = generate_conformers("CC1(C)CCCC(C)(C)N1[O]", potential="aimnet2-nse")
 pd_complex = generate_conformers("Cl[Pd@SP1](Cl)(<-N)<-N", potential="aimnet2-pd")
 ```
 
-For closed-shell-drawn triplets such as $\text{O}_2$ (`O=O`), pass `--multiplicity 3` on the CLI or set `mol.SetIntProp("multiplicity", 3)` in Python. You can also preview exact element coverage for any potential directly in your terminal:
+For closed-shell-drawn triplets such as O₂ (`O=O`), pass `--multiplicity 3` on the CLI or set `mol.SetIntProp("multiplicity", 3)` in Python. You can also preview exact element coverage for any potential directly in your terminal:
 
 ```bash
 auto3d potentials info aimnet2-pd --periodic-table
@@ -258,14 +258,14 @@ Run `auto3d potentials list --all` to see all registered potentials and addition
 
 ## Learn by Example: 12 Jupyter Notebooks
 
-Every major chemistry workflow has a self-contained tutorial notebook in [`example/`](example/):
+Every major chemistry workflow has a self-contained tutorial notebook in [`example/`](https://github.com/isayevlab/Auto3D_pkg/tree/main/example):
 
 | Topic | Notebooks |
 |---|---|
-| **Getting started** | [Quick Start](example/quickstart.ipynb) · [Single-Point Energies](example/single_point_energy.ipynb) · [Geometry Optimization](example/geometry_optimization.ipynb) |
-| **Medicinal chemistry & CADD** | [Drug Discovery & 3D Descriptors](example/drug_discovery_and_descriptors.ipynb) · [Tautomer Analysis](example/tautomer_analysis.ipynb) · [Stereochemistry & Strain](example/stereochemistry_and_strain.ipynb) |
-| **Physical organic & thermo** | [Boltzmann Populations](example/boltzmann_populations.ipynb) · [Thermodynamic Calculations](example/thermodynamic_calculation.ipynb) · [Reaction Thermodynamics ($\Delta H$, $\Delta G$)](example/reaction_thermodynamics.ipynb) |
-| **Specialty chemistry & scaling** | [Open-Shell & Pd Organometallics](example/open_shell_and_organometallics.ipynb) · [HPC Scaling & Docking/QM/MD Integrations](example/performance_and_integrations.ipynb) · [Custom Potentials & Plugins](example/custom_potentials_and_plugins.ipynb) |
+| **Getting started** | [Quick Start](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/quickstart.ipynb) · [Single-Point Energies](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/single_point_energy.ipynb) · [Geometry Optimization](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/geometry_optimization.ipynb) |
+| **Medicinal chemistry & CADD** | [Drug Discovery & 3D Descriptors](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/drug_discovery_and_descriptors.ipynb) · [Tautomer Analysis](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/tautomer_analysis.ipynb) · [Stereochemistry & Strain](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/stereochemistry_and_strain.ipynb) |
+| **Physical organic & thermo** | [Boltzmann Populations](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/boltzmann_populations.ipynb) · [Thermodynamic Calculations](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/thermodynamic_calculation.ipynb) · [Reaction Thermodynamics (ΔH, ΔG)](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/reaction_thermodynamics.ipynb) |
+| **Specialty chemistry & scaling** | [Open-Shell & Pd Organometallics](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/open_shell_and_organometallics.ipynb) · [HPC Scaling & Docking/QM/MD Integrations](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/performance_and_integrations.ipynb) · [Custom Potentials & Plugins](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/custom_potentials_and_plugins.ipynb) |
 
 ---
 
@@ -280,7 +280,7 @@ Every workflow works identically from the terminal (`auto3d` / `python -m Auto3D
 | Optimize existing 3D structures | `auto3d optimize poses.sdf` | `optimize_geometry(...)` |
 | RRHO / qRRHO thermochemistry | `auto3d thermo confs.sdf --model grimme` | `compute_thermo(...)` |
 | Enumerate, build & rank tautomers | `auto3d tautomers generate\|select\|enumerate` | `generate_tautomers`, `select_tautomers`, `enumerate_tautomers` |
-| Deduplicate & re-rank conformers | `auto3d inspect confs.sdf --top 3 --export top.sdf` | `rank_conformers(...)` |
+| Filter / deduplicate & re-rank conformers | `auto3d inspect confs.sdf --top 3 --export top.sdf` *(filter/re-rank)* | `rank_conformers(...)` *(with RMSD dedup)* |
 | Inspect energies, Boltzmann weights & CSV export | `auto3d inspect confs.sdf --export out.csv` | `res.boltzmann_weights()`, `res.to_records()` |
 | Interactive 2D/3D terminal workbench | `auto3d tui confs.sdf` *(needs `[tui]`)* | — |
 | Check inputs before a long HPC run | `auto3d validate library.smi -p aimnet2` | `validate_input(...)` |
@@ -311,7 +311,7 @@ All output properties use clean lowercase keys (`PropertyKey`; booleans are writ
 | `e_hartree`, `e_rel_kcal_mol` | Electronic energy (Hartree) and relative energy (kcal/mol) |
 | `fmax_ev_a`, `converged`, `oscillating`, `opt_failed` | Max atomic force norm (eV/Å) and convergence status |
 | `stereo_changed` | Whether 3D stereochemistry changed during optimization |
-| `zpe_hartree`, `h_hartree`, `s_hartree_per_k`, `g_hartree`, `g_rel_kcal_mol` | ZPE, enthalpy, entropy, Gibbs free energy, and relative $\Delta G$ |
+| `zpe_hartree`, `h_hartree`, `s_hartree_per_k`, `g_hartree`, `g_rel_kcal_mol` | ZPE, enthalpy, entropy, Gibbs free energy, and relative ΔG |
 | `temperature_k`, `pressure_pa`, `thermo_model`, `thermo_convention` | Thermochemistry conditions and qRRHO convention string |
 | `n_imaginary_modes`, `is_transition_state`, `thermo_failed` | Vibrational stationary-point diagnostics |
 | `tautomer_rel_kcal_mol` | Relative energy among ranked tautomers (kcal/mol) |
@@ -324,7 +324,7 @@ See the [full 29-key SDF schema](https://auto3d.readthedocs.io/en/latest/referen
 <details>
 <summary><b>Configuration files (<code>Auto3DConfig</code>) & presets</b></summary>
 
-Configure reproducible runs in Python, YAML, JSON, or TOML (`Auto3DConfig.from_file()` reads `.yaml`/`.yml`/`.json`/`.toml`; `to_file()` writes `.yaml`/`.json`):
+Configure reproducible runs in Python, YAML, JSON, or TOML (`Auto3DConfig.from_file()` reads `.yaml`/`.yml`/`.json`/`.toml`; `to_file()` writes `.yaml`/`.yml`/`.json`):
 
 ```python
 from pathlib import Path
@@ -354,7 +354,7 @@ Create a starter YAML config anytime with `auto3d config init --preset balanced`
 <details>
 <summary><b>Custom PyTorch models, ASE bridge &amp; plugin SDK (for method developers)</b></summary>
 
-- **Use your own PyTorch NNP**: Export a **TorchScript** `.pt` module implementing `forward(self, coords, species, charges) -> energies` (in eV, with `coord_pad` and `species_pad` attributes) and pass `potential="./my_model.pt"` (see [`example/userNNP.py`](example/userNNP.py) and the [Custom Potentials Guide](https://auto3d.readthedocs.io/en/latest/guides/custom_potentials.html)).
+- **Use your own PyTorch NNP**: Export a **TorchScript** `.pt` module implementing `forward(self, coords, species, charges) -> energies` (in eV, with `coord_pad` and `species_pad` attributes) and pass `potential="./my_model.pt"` (see [`example/userNNP.py`](https://github.com/isayevlab/Auto3D_pkg/blob/main/example/userNNP.py) and the [Custom Potentials Guide](https://auto3d.readthedocs.io/en/latest/guides/custom_potentials.html)).
 - **ASE interoperability**: Install `Auto3D[ase]` to use `Auto3DCalculator`, `ASEBFGSRelaxer`, and `mol_to_atoms` from `Auto3D.ase`.
 - **Entry-point plugins (`Auto3D.plugins`)**: External packages can plug into all five stages via `importlib.metadata` entry points (`auto3d.potentials`, `auto3d.optimizers`, `auto3d.isomers`, `auto3d.tautomers`, `auto3d.thermo`) — see the [Plugin Guide](https://auto3d.readthedocs.io/en/latest/guides/plugins.html).
 
@@ -383,10 +383,10 @@ Create a starter YAML config anytime with `auto3d config init --preset balanced`
 ## Documentation & Community
 
 [**Full Documentation**](https://auto3d.readthedocs.io/) ·
-[**12 Example Notebooks**](example/) ·
-[**Changelog**](CHANGELOG.md) ·
-[**Contributing**](CONTRIBUTING.md) ·
-[**Security**](SECURITY.md) ·
+[**12 Example Notebooks**](https://github.com/isayevlab/Auto3D_pkg/tree/main/example) ·
+[**Changelog**](https://github.com/isayevlab/Auto3D_pkg/blob/main/CHANGELOG.md) ·
+[**Contributing**](https://github.com/isayevlab/Auto3D_pkg/blob/main/CONTRIBUTING.md) ·
+[**Security**](https://github.com/isayevlab/Auto3D_pkg/blob/main/SECURITY.md) ·
 [**Report a Bug**](https://github.com/isayevlab/Auto3D_pkg/issues) ·
 [**Ask a Question**](https://github.com/isayevlab/Auto3D_pkg/discussions)
 
@@ -396,7 +396,7 @@ If Auto3D helps your research, please cite:
 
 ```bibtex
 @article{liu2022auto3d,
-    title={Auto3D: Automatic generation of the low-energy 3D structures with ANI neural network potentials},
+    title={{Auto3D}: Automatic generation of the low-energy {3D} structures with {ANI} neural network potentials},
     author={Liu, Zhen and Zubatiuk, Tetiana and Roitberg, Adrian and Isayev, Olexandr},
     journal={Journal of Chemical Information and Modeling},
     volume={62},
@@ -412,4 +412,4 @@ Citations for AIMNet2, AIMNet2-NSE, AIMNet2-Pd, ANI-2x/2xt, and Truhlar/Grimme q
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/isayevlab/Auto3D_pkg/blob/main/LICENSE).

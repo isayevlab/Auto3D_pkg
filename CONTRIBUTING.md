@@ -63,7 +63,7 @@ brief proposal so we can review the approach early.
 3. **Install in editable mode with developer and optional extras**:
 
    ```bash
-   pip install -e ".[ani,ase,tui,dev,docs]"
+   pip install -e ".[all]"    # equivalent to .[ani,ase,tui,dev,docs]
    ```
 
    For a minimal fast-test environment without `torchani` or docs tools,

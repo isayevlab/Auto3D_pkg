@@ -109,13 +109,17 @@ def generate_conformers(
     mirror_stderr: bool = True,
     allow_unsafe_pickle: bool = False,
 ) -> ConformerResult:
-    """Generate low-energy 3D conformers from a ``Path`` file or in-memory inputs.
+    """Generate low-energy 3D conformers from a :class:`pathlib.Path` file or in-memory inputs.
 
-    ``Path`` inputs are executed through :meth:`ConformerPipeline.run_file` (supporting
-    ``.smi`` and ``.sdf`` files). Bare ``str`` values are parsed as single SMILES strings
-    (never file paths); ``Chem.Mol``, sequences of ``Chem.Mol`` or SMILES, and
-    ``{id: smiles}`` mappings execute directly in memory without disk I/O unless
-    ``output`` is explicitly provided.
+    :class:`pathlib.Path` inputs run the disk-backed conformer pipeline (supporting
+    ``.smi`` and ``.sdf`` files; file-based tautomer generation requires ``.smi``). Bare
+    ``str`` values are parsed as single SMILES strings (never file paths); ``Chem.Mol``,
+    sequences of ``Chem.Mol`` or SMILES, and ``{id: smiles}`` mappings execute directly in
+    memory without disk I/O unless ``output`` is explicitly provided.
+
+    Custom ``.pt`` potential files must be TorchScript archives by default; pass
+    ``allow_unsafe_pickle=True`` only for trusted eager pickled PyTorch checkpoints
+    (enables ``torch.load(..., weights_only=False)`` and emits a ``UserWarning``).
     """
     cfg, loaded_potential = _build_conformer_setup(
         config,

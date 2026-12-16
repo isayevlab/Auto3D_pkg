@@ -71,8 +71,8 @@ default environment name is ``auto3D`` if ``--name`` is omitted):
 
    git clone https://github.com/isayevlab/Auto3D_pkg.git
    cd Auto3D_pkg
-   conda env create --file installation.yml --name auto3d
-   conda activate auto3d
+   conda env create --file installation.yml --name auto3D
+   conda activate auto3D
 
 Optional Extras
 ---------------

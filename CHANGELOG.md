@@ -5,7 +5,7 @@ All notable changes to Auto3D will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [4.0.0] - Unreleased
+## [4.0.0] - 2026-12-16
 
 Auto3D 4.0.0 is a clean-slate architectural release with zero legacy 2.x/3.x
 compatibility shims, canonical `potential` and `PropertyKey` naming end to end,
@@ -14,12 +14,12 @@ a lean 8-package core dependency footprint, native ASE-free thermochemistry
 (`Auto3D.plugins`), an optional ASE facade (`Auto3D.ase`), a two-tier Terminal
 UX (Rich Live Dashboard + optional `Auto3D[tui]` Textual workbench), Furo
 Diátaxis documentation, 12 clean zero-pandas example notebooks, and 0-error
-blocking `mypy` across all 108+ source modules.
+blocking `mypy` across all 112 source modules.
 
 ### Breaking Changes
 
 - **Unified Python API** (all exported lazily from `Auto3D` via PEP 562):
-  - `generate_conformers(inputs, *, config=None, potential=None, top_k=None, window_kcal_mol=None, device=None, execution=None, conformer_filter=None, stepper_factory=None, output=None, overwrite=False, progress=None, on_event=None, mirror_stderr=True) -> ConformerResult` replaces `main()` and `smiles2mols()`. `Path` designates `.smi`/`.sdf` files on disk, while bare `str` is parsed as a single SMILES string; `Chem.Mol`, sequences of SMILES/`Chem.Mol`, and `{id: smiles}` mappings execute in memory with zero disk I/O unless `output` is provided.
+  - `generate_conformers(inputs, *, config=None, potential=None, top_k=None, window_kcal_mol=None, device=None, execution=None, conformer_filter=None, stepper_factory=None, output=None, overwrite=False, progress=None, on_event=None, mirror_stderr=True, allow_unsafe_pickle=False) -> ConformerResult` replaces `main()` and `smiles2mols()`. `Path` designates `.smi`/`.sdf` files on disk, while bare `str` is parsed as a single SMILES string; `Chem.Mol`, sequences of SMILES/`Chem.Mol`, and `{id: smiles}` mappings execute in memory with zero disk I/O unless `output` is provided.
   - `compute_energy(...) -> EnergyResult` replaces `calc_spe()`.
   - `optimize_geometry(...) -> OptimizeResult` replaces `opt_geometry()`.
   - `compute_thermo(...) -> ThermoResult` replaces `calc_thermo()`.
@@ -31,7 +31,7 @@ blocking `mypy` across all 108+ source modules.
   - All SDF properties follow the lowercase `PropertyKey` (`StrEnum`) schema (`id`, `e_hartree`, `e_rel_kcal_mol`, `g_hartree`, `g_rel_kcal_mol`, `h_hartree`, `s_hartree_per_k`, `zpe_hartree`, `tautomer_rel_kcal_mol`, `fmax_ev_a`, `converged`, `stereo_changed`, `oscillating`, `opt_failed`, `multiplicity`, `symmetry_number`, `temperature_k`, `pressure_pa`, `thermo_model`, `thermo_convention`, `n_imaginary_modes`, `is_transition_state`, `thermo_failed`, etc.) alongside `EnergyBasis` (`electronic`, `gibbs`).
 - **Valid-by-default structured immutable configuration**:
   - `Auto3DConfig()` is valid out of the box (`potential="aimnet2"`, `SelectionConfig(top_k=1)`) and composes frozen, `extra="forbid"` Pydantic v2 sub-configs (`SelectionConfig`, `IsomerConfig`, `TautomerConfig`, `OptimizationConfig`, `ThermoConfig`, `ComputeConfig`). Setting `window_kcal_mol` automatically clears `top_k` via smart substitution.
-  - Supports `Auto3DConfig.preset(Preset.QUICK | Preset.BALANCED | Preset.THOROUGH)`, `.with_overrides(...)`, `.json_schema()`, and `.from_file()` / `.to_file()` for `.yaml`, `.yml`, `.json`, and `.toml`.
+  - Supports `Auto3DConfig.preset(Preset.QUICK | Preset.BALANCED | Preset.THOROUGH)`, `.with_overrides(...)`, `.json_schema()`, `.from_file()` (`.yaml`, `.yml`, `.json`, `.toml`), and `.to_file()` (`.yaml`, `.yml`, `.json`).
   - Unified device specification: `device="auto"` (default: `cuda:0` if available, else `cpu`), `"cpu"`, `"cuda"`, `"cuda:N"`, or tuple of `"cuda:N"` replaces `use_gpu` + `gpu_idx`. Explicit CUDA requests remain fatal (`GPUError`, exit 4) when unavailable.
 - **Unified custom NNP contract**: `CustomModule` uses `forward(self, coords, species, charges) -> energies` (`coords` first, matching `Potential`). `load_custom_module` requires TorchScript (`torch.jit.load`) by default and raises `PotentialLoadError` for eager pickled checkpoints unless the caller explicitly opts in with `allow_unsafe_pickle=True` (emitting a `UserWarning`), and rejects wrong argument ordering with `PotentialLoadError`. Potential resolution (`PotentialRegistry.resolve`) is CWD-hijack-safe.
 - **Clean 4.0 CLI (`Auto3D.cli.app:app`)**:
@@ -42,16 +42,17 @@ blocking `mypy` across all 108+ source modules.
 
 ### Added
 
-- **Pythonic immutable result objects**: `ConformerResult`, `EnergyResult`, `OptimizeResult`, `ThermoResult`, `TautomerResult`, and `ValidationResult` support `len()`, iteration, indexing, `.ok`, `.raise_for_failures()`, `.by_molecule()`, `.energies()`, `.relative_energies()`, `.boltzmann_weights()`, `.lowest_energy()`, `.lowest_by_molecule()`, `.to_records()`, `.to_mols()`, `.to_sdf()`, `.to_json()`, Rich `__rich__()`, and Jupyter `_repr_html_()`. `ThermoResult.records` preserves full `MolThermoResult` diagnostics (`terms`, `spectrum`, `projection`, `converged`, `failed_reason`).
+- **Pythonic immutable result objects**: `ConformerResult`, `EnergyResult`, `OptimizeResult`, `ThermoResult`, and `TautomerResult` support `len()`, iteration, indexing, `.ok`, `.raise_for_failures()`, `.by_molecule()`, `.energies()`, `.relative_energies()`, `.boltzmann_weights()`, `.lowest_energy()`, `.lowest_by_molecule()`, `.to_records()`, `.to_mols()`, `.to_sdf()`, `.to_json()`, Rich `__rich__()`, and Jupyter `_repr_html_()`. `ThermoResult.records` preserves full `MolThermoResult` diagnostics (`terms`, `spectrum`, `projection`, `converged`, `failed_reason`). `ValidationResult` provides `.valid`, `.issues`, `bool(...)`, `.raise_if_invalid()`, `.summary()`, `.to_dict()`, `.to_json()`, `__rich__()`, and `_repr_html_()`.
+- **Ensemble analysis helpers** (`Auto3D.domain.analysis`): `load_sdf_dataset`, `filter_dataset`, `boltzmann_weights_from_energies`, `effective_conformer_count`, `compute_group_rmsds`, `export_dataset_csv`, and `export_dataset_sdf`.
 - **Native ASE-free thermochemistry** (`Auto3D.engines.thermo`): pure NumPy/PyTorch BFGS relaxer (`NativeBFGSRelaxer`), analytic/autograd Hessian computation, Eckart/Sayvetz translation-rotation projection, and CODATA 2018 ideal-gas statistical mechanics supporting `truhlar` (default), `grimme` (Grimme 2012 damped free-rotor qRRHO), and `rrho` models without requiring ASE. Optional ASE interoperability (`Auto3DCalculator`, `ASEBFGSRelaxer`, `mol_to_atoms`) is exposed via `Auto3D.ase` under the `[ase]` extra.
-- **Dedicated plugin SDK (`Auto3D.plugins`)** backed by `Auto3D.foundation.registry.Registry` and Python `importlib.metadata` entry points across all five registries:
-  - `auto3d.potentials` (`Potential`, `BaseAutogradPotential`, `PotentialSpec`, `PotentialFamily`, `CustomModule`, `register_potential`, `register_potential_family`)
-  - `auto3d.optimizers` (`StepOptimizer`, `FIRE`, `register_optimizer`; built-in `fire` with `auto3d` and `bitzek2006` presets)
-  - `auto3d.isomers` (`IsomerBackend`, `register_isomer_backend`; built-in `rdkit`, `omega`)
-  - `auto3d.tautomers` (`TautomerBackend`, `register_tautomer_backend`; built-in `rdkit`, `oechem`)
-  - `auto3d.thermo` (`ThermoModel`, `register_thermo_model`; built-in `truhlar`, `grimme`, `rrho`)
+- **Dedicated plugin SDK (`Auto3D.plugins`)** backed by `Auto3D.foundation.registry.Registry` and Python `importlib.metadata` entry points across all five registries (with symmetric `register_*`, `unregister_*`, and `list_*` helpers):
+  - `auto3d.potentials` (`Potential`, `BaseAutogradPotential`, `PotentialSpec`, `PotentialFamily`, `CustomModule`, `register_potential`, `unregister_potential`, `register_potential_family`, `unregister_potential_family`)
+  - `auto3d.optimizers` (`StepOptimizer`, `FIRE`, `register_optimizer`, `unregister_optimizer`; built-in `fire` with `auto3d` and `bitzek2006` presets)
+  - `auto3d.isomers` (`IsomerBackend`, `register_isomer_backend`, `unregister_isomer_backend`; built-in `rdkit`, `omega`)
+  - `auto3d.tautomers` (`TautomerBackend`, `register_tautomer_backend`, `unregister_tautomer_backend`; built-in `rdkit`, `oechem`)
+  - `auto3d.thermo` (`ThermoModel`, `register_thermo_model`, `unregister_thermo_model`; built-in `truhlar`, `grimme`, `rrho`)
 - **Two-tier Terminal UX & structured events**:
-  - Core Rich Live Dashboard (`Auto3D.cli.dashboard`, `EventBus`, `RunStartedEvent`, `StageEvent`, `ItemProgressEvent`, `AdvisoryEvent`, `ProgressEvent`) that auto-degrades cleanly in pipes/CI/`AUTO3D_PROGRESS=off`.
+  - Core Rich Live Dashboard (`Auto3D.cli.dashboard`, `EventBus`, `RunStartedEvent`, `StageEvent`, `ItemProgressEvent`, `WorkerStatusEvent`, `AdvisoryEvent`, `ProgressEvent`) that auto-degrades cleanly in pipes/CI/`AUTO3D_PROGRESS=off`.
   - Optional interactive Textual workbench (`Auto3D[tui]`, `textual>=8.0.0`) launched via `auto3d tui` or `auto3d inspect <file.sdf> -i`.
   - New inspection and diagnostic CLI commands: `auto3d inspect` (Boltzmann populations, 2D Unicode Braille structure preview, `.sdf`/`.csv`/`.tsv`/`.json` export), `auto3d doctor` (zero-torch environment/GPU/cache check), `auto3d plugins`, `auto3d potentials fetch`, and `auto3d config schema`.
 - **In-process and multiprocess execution**: `generate_conformers(..., execution="auto" | "inprocess" | "multiprocess")` and `ComputeConfig.execution` support single-process execution for scripts, notebooks, and in-memory workloads alongside multi-GPU multiprocess execution for large files.
@@ -59,13 +60,13 @@ blocking `mypy` across all 108+ source modules.
 
 ### Changed
 
-- **Core dependency diet**: trimmed runtime dependencies from 13 to 8 (`numpy`, `rdkit`, `torch`, `aimnet`, `pyyaml`, `pydantic`, `typer`, `rich`), dropping `pandas`, `requests`, `tqdm`, `psutil`, and `Send2Trash`. Host/cgroup memory detection (`foundation/host_memory.py`) and AIMNet2 warm-cache SHA-256 preflight are stdlib-only.
+- **Core dependency diet**: trimmed runtime dependencies from 13 to 8 (`numpy`, `rdkit`, `torch`, `aimnet`, `pyyaml`, `pydantic`, `typer>=0.12.4`, `rich`), dropping `pandas`, `requests`, `tqdm`, `psutil`, and `Send2Trash`. Host/cgroup memory detection (`foundation/host_memory.py`) and AIMNet2 warm-cache SHA-256 preflight are stdlib-only.
 - **Documentation & examples**: migrated Sphinx documentation to Furo with Diátaxis structure, `sphinx-copybutton`, `sphinx-design`, `sphinx-autodoc-typehints`, and fatal warnings (`fail_on_warning: true` / `-W`); curated 12 self-contained zero-pandas notebooks under `example/`.
-- **Zero-error strict typing and linting**: `mypy --no-incremental src/Auto3D/` passes with 0 errors across all 108+ source modules under `check_untyped_defs`, `warn_redundant_casts`, and `warn_unused_ignores`, and is a blocking CI gate alongside `ruff check` and `ruff format --check`.
+- **Zero-error strict typing and linting**: `mypy --no-incremental src/Auto3D/` passes with 0 errors across all 112 source modules under `check_untyped_defs`, `warn_redundant_casts`, and `warn_unused_ignores`, and is a blocking CI gate alongside `ruff check` and `ruff format --check`.
 
 ### Removed
 
-- Removed legacy v3 benchmark scripts under `benchmarks/`; modernized `scripts/bench_optimizer.py` to Auto3D 4.0 APIs (`load_potential`, `optimize_mols`, `OptimizationConfig`).
+- Removed legacy v3 benchmark scripts under `benchmarks/` (modernized `scripts/bench_optimizer.py` to Auto3D 4.0 APIs: `load_potential`, `optimize_mols`, `OptimizationConfig`) and removed all 17 static legacy test fixtures under `tests/files/` (tests construct inputs programmatically via `tests/helpers.py` and `tmp_path`).
 
 ## [3.2.4] - 2026-11-17
 

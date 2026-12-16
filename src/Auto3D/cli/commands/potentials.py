@@ -332,7 +332,7 @@ def potentials_fetch_command(
     quiet: QuietOption = False,
     verbose: VerboseOption = False,
 ) -> None:
-    """Download and SHA-256 verify potential weights without loading PyTorch."""
+    """Download and verify potential weights (warm AIMNet2 caches verify SHA-256 without PyTorch)."""
     with run_cli_command(
         "potentials fetch",
         verbose=verbose,

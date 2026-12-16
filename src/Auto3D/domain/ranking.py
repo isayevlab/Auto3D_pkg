@@ -205,7 +205,7 @@ def rank_conformers(
 ) -> RankingResult:
     """Rank and select conformers per species group in pure Python (preserving group order).
 
-    Pre-skips ``converged=false``, ``opt_failed``, and ``thermo_failed`` records before
+    Pre-skips ``converged=False``, ``opt_failed``, and ``thermo_failed`` records before
     reading the ranking-basis energy, enforces uniform ``temperature_k`` per group under
     ``GIBBS``, uses exact Hartree differences with a 2-ULP inclusive window tolerance,
     and stamps ``e_rel_kcal_mol`` or ``g_rel_kcal_mol`` directly.

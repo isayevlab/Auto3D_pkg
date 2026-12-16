@@ -52,7 +52,7 @@ def compute_energy(
 ) -> EnergyResult:
     """Evaluate single-point electronic energies (Hartree) without computing forces.
 
-    Accepts a :class:`Path` to an ``.sdf`` file, a single 3D ``Chem.Mol``, or a sequence
+    Accepts a :class:`pathlib.Path` to an ``.sdf`` file, a single 3D ``Chem.Mol``, or a sequence
     of 3D ``Chem.Mol`` objects. Stamps canonical ``e_hartree`` on each evaluated molecule
     and writes atomically when given a file input or an explicit ``output`` path.
     """
